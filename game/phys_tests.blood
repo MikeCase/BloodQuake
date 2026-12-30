@@ -346,11 +346,12 @@ test "bq phys brush trace and drop" {
         assert (mfl & 512) != 0
         assert cb
 
-        // Spawn a box 40 above the player, drop it with the builtin body and
-        // check bottom: should land at the player's floor height.
+        // Spawn a box 40 above the floor beside the player (48 to the side so
+        // it does not start inside the player's new solid box), drop it with
+        // the builtin body and check bottom: should land on the floor.
         let e = game.vm.spawn_edict()?
         let pp = t_bq_porg(game.vm, game.srv)
-        bq_esv(mut game.vm, e, game.srv.fields.origin, [pp[0], pp[1], pp[2] + 40.0])
+        bq_esv(mut game.vm, e, game.srv.fields.origin, [pp[0], pp[1] - 48.0, pp[2] + 40.0])
         bq_esv(mut game.vm, e, game.srv.fields.mins, [-16.0, -16.0, -24.0])
         bq_esv(mut game.vm, e, game.srv.fields.maxs, [16.0, 16.0, 32.0])
         bq_esi(mut game.vm, e, game.srv.fields.flags, 0)
@@ -365,3 +366,260 @@ test "bq phys brush trace and drop" {
         assert ground_bottom
     }
 }
+
+//=============================================================================
+// Entity-vs-entity clipping (box SV_Move): hitscan, monster attacks, blocking
+//=============================================================================
+
+priv fn t_bq_yaw_to(from: [f32; 3], to: [f32; 3]) -> f32 {
+    std.f32.atan2(to[1] - from[1], to[0] - from[0]) * (180.0 / 3.141592653589793)
+}
+
+/// Put the player at `dist` from a monster edict in a direction where the
+/// player box is not stuck and a point trace from the player eye hits the
+/// monster box. Turns the player to face it and links. Returns the yaw.
+priv fn t_bq_place_vs_monster(mut game: Game, mon: u64, dist: f32, prefer_front: bool) -> Option<f32> {
+    let mo = bq_ev(game.vm, mon, game.srv.fields.origin)
+    let zero = [0.0f32, 0.0, 0.0]
+    let dirs: Vec<[f32; 3]> = Vec.with_capacity(9)
+    if prefer_front {
+        let ma = bq_ev(game.vm, mon, game.srv.fields.angles)
+        let fw = q1fs.angle_vectors(ma).0
+        let fl = std.f32.sqrt(fw[0] * fw[0] + fw[1] * fw[1])
+        if fl > 0.0 {
+            dirs.push([fw[0] / fl, fw[1] / fl, 0.0])
+        }
+    }
+    for k in 0..8u64 {
+        let ang = k.to_f32() * 45.0 * 3.141592653589793 / 180.0
+        dirs.push([std.f32.cos(ang), std.f32.sin(ang), 0.0])
+    }
+    let di = 0u64
+    while di < dirs.len() {
+        let d = dirs[di]
+        di += 1
+        let cand = [mo[0] + d[0] * dist, mo[1] + d[1] * dist, mo[2]]
+        bq_esv(mut game.vm, PLAYER_EDICT, game.srv.fields.origin, cand)
+        if bq_test_entity_position(game.vm, game.srv, PLAYER_EDICT) {
+            continue
+        }
+        let eye = [cand[0], cand[1], cand[2] + 22.0]
+        let t = bq_sv_move(game.srv, eye, zero, zero, mo, q1fs.MOVE_NORMAL, .Some(PLAYER_EDICT))
+        if t.ent != mon {
+            continue
+        }
+        let yaw = t_bq_yaw_to(cand, mo)
+        bq_esv(mut game.vm, PLAYER_EDICT, game.srv.fields.v_angle, [0.0, yaw, 0.0])
+        bq_esv(mut game.vm, PLAYER_EDICT, game.srv.fields.angles, [0.0, yaw, 0.0])
+        bq_esv(mut game.vm, PLAYER_EDICT, game.srv.fields.velocity, zero)
+        bq_link_edict(mut game.vm, mut game.srv, PLAYER_EDICT, false)
+        return .Some(yaw)
+    }
+    .None
+}
+
+/// First live monster_army with a valid player placement (returns (edict, yaw)).
+priv fn t_bq_pick_monster_spot(mut game: Game, dist: f32, prefer_front: bool) -> (u64, f32) {
+    let n = game.vm.num_edicts
+    let e = 1u64
+    while e < n {
+        if !game.vm.is_free(e)
+            && t_bq_class_of(game.vm, game.srv, e) == "monster_army"
+            && bq_ef(game.vm, e, game.srv.fields.health) > 0.0
+        {
+            match t_bq_place_vs_monster(mut game, e, dist, prefer_front) {
+                .Some(yaw) => return (e, yaw)
+                .None => {}
+            }
+        }
+        e += 1
+    }
+    (0, 0.0)
+}
+
+test "bq phys hitscan hurts monster e1m1" {
+    provide { std.sys.Host } {
+        let maybe = t_bq_p_id1()?
+        let .Some(dir) = maybe else {
+            return
+        }
+        let game = load_game(dir, "e1m1")?
+        let idle = t_bq_play_cmd(0.0, 0.0, 0.0, 0, 0, 90.0)
+        let f = 0u64
+        while f < 10 {
+            game.step(1.0 / 30.0, idle)
+            f += 1
+        }
+        let pick = t_bq_pick_monster_spot(mut game, 104.0, false)
+        let mon = pick.0
+        let yaw = pick.1
+        assert mon != 0
+        let h0 = bq_ef(game.vm, mon, game.srv.fields.health)
+        let ammo0 = bq_ef(game.vm, PLAYER_EDICT, game.srv.fields.currentammo)
+        let minh = h0
+        let deadflag = 0.0
+        let attack = t_bq_play_cmd(0.0, 0.0, 0.0, 1, 0, yaw)
+        let frames = 0u64
+        let first_hit = 0u64
+        while frames < 45 {
+            game.step(1.0 / 30.0, attack)
+            frames += 1
+            if !game.vm.is_free(mon) {
+                let h = bq_ef(game.vm, mon, game.srv.fields.health)
+                if h < minh {
+                    minh = h
+                    if first_hit == 0 {
+                        first_hit = frames
+                    }
+                }
+                deadflag = bq_ef(game.vm, mon, game.srv.fields.deadflag)
+            }
+        }
+        let ammo1 = bq_ef(game.vm, PLAYER_EDICT, game.srv.fields.currentammo)
+        let freed = game.vm.is_free(mon)
+        std.sys.Stdio.eprintln("hitscan: mon=${mon} hp ${h0}->${minh} first_hit_frame=${first_hit} deadflag=${deadflag} freed=${freed} ammo ${ammo0}->${ammo1} qcerr=${game.srv.stats.qc_errors} faulted=${game.srv.faulted}")
+        assert !game.srv.faulted
+        assert ammo1 < ammo0
+        assert minh < h0 || freed || deadflag != 0.0
+    }
+}
+
+test "bq phys monster hurts player e1m1" {
+    provide { std.sys.Host } {
+        let maybe = t_bq_p_id1()?
+        let .Some(dir) = maybe else {
+            return
+        }
+        let game = load_game(dir, "e1m1")?
+        let idle = t_bq_play_cmd(0.0, 0.0, 0.0, 0, 0, 90.0)
+        let f = 0u64
+        while f < 10 {
+            game.step(1.0 / 30.0, idle)
+            f += 1
+        }
+        let pick = t_bq_pick_monster_spot(mut game, 128.0, true)
+        let mon = pick.0
+        let yaw = pick.1
+        assert mon != 0
+        let hp0 = bq_ef(game.vm, PLAYER_EDICT, game.srv.fields.health)
+        let cmd = t_bq_play_cmd(0.0, 0.0, 0.0, 0, 0, yaw)
+        let minhp = hp0
+        let first_hurt = 0u64
+        let frames = 0u64
+        while frames < 240 {
+            game.step(1.0 / 30.0, cmd)
+            frames += 1
+            let hp = bq_ef(game.vm, PLAYER_EDICT, game.srv.fields.health)
+            if hp < minhp {
+                minhp = hp
+                if first_hurt == 0 {
+                    first_hurt = frames
+                }
+            }
+        }
+        std.sys.Stdio.eprintln("monster attack: mon=${mon} hp ${hp0}->min ${minhp} first_hurt_frame=${first_hurt} frames=${frames} qcerr=${game.srv.stats.qc_errors} faulted=${game.srv.faulted}")
+        assert !game.srv.faulted
+        assert minhp < hp0
+    }
+}
+
+test "bq phys traceline sees monster boxes e1m1" {
+    provide { std.sys.Host } {
+        let maybe = t_bq_p_id1()?
+        let .Some(dir) = maybe else {
+            return
+        }
+        let game = load_game(dir, "e1m1")?
+        let idle = t_bq_play_cmd(0.0, 0.0, 0.0, 0, 0, 90.0)
+        let f = 0u64
+        while f < 10 {
+            game.step(1.0 / 30.0, idle)
+            f += 1
+        }
+        let pick = t_bq_pick_monster_spot(mut game, 104.0, false)
+        let mon = pick.0
+        assert mon != 0
+        let p = t_bq_porg(game.vm, game.srv)
+        let mo = bq_ev(game.vm, mon, game.srv.fields.origin)
+        let v1 = q1qc.Vec3 { x: p[0], y: p[1], z: p[2] + 22.0 }
+        let v2 = q1qc.Vec3 { x: mo[0], y: mo[1], z: mo[2] }
+
+        // Host trace (PF_traceline body): passent = player -> hits monster box.
+        let tr = game.srv.trace(v1, v2, false, PLAYER_EDICT)
+        // passent = the monster itself -> skips it. Starting from the eye the
+        // start is inside the player's own box, which is now hit instead
+        // (passent is the monster, not self) -- so also trace from 24 units
+        // further forward, outside the player box: clear path, ent 0.
+        let tr2 = game.srv.trace(v1, v2, false, mon)
+        let dx = v2.x - v1.x
+        let dy = v2.y - v1.y
+        let dz = v2.z - v1.z
+        let dl = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+        let v1b = q1qc.Vec3 { x: v1.x + dx / dl * 24.0, y: v1.y + dy / dl * 24.0, z: v1.z + dz / dl * 24.0 }
+        let tr2b = game.srv.trace(v1b, v2, false, mon)
+        // nomonsters (MOVE_NOMONSTERS) -> boxes are skipped.
+        let tr3 = game.srv.trace(v1, v2, true, PLAYER_EDICT)
+        let tr3b = game.srv.trace(v1b, v2, true, PLAYER_EDICT)
+        std.sys.Stdio.eprintln("traceline: mon=${mon} hit_ent=${tr.ent} frac=${tr.fraction} end=(${tr.endpos.x},${tr.endpos.y},${tr.endpos.z}) n=(${tr.plane_normal.x},${tr.plane_normal.y},${tr.plane_normal.z}) | passent_ent=${tr2.ent} frac2=${tr2.fraction} | passent_shift_ent=${tr2b.ent} frac2b=${tr2b.fraction} | nomonsters_ent=${tr3.ent} frac3=${tr3.fraction} | nomonsters_shift_ent=${tr3b.ent} frac3b=${tr3b.fraction}")
+        assert tr.ent == mon && tr.fraction < 1.0 && !tr.startsolid && !tr.allsolid
+        assert tr2.ent != mon
+        assert tr2b.ent == 0 && tr2b.fraction == 1.0
+        assert tr3.ent != mon
+        assert tr3b.ent != mon && tr3b.fraction == 1.0
+    }
+}
+
+test "bq phys solid monster blocks player e1m1" {
+    provide { std.sys.Host } {
+        let maybe = t_bq_p_id1()?
+        let .Some(dir) = maybe else {
+            return
+        }
+        let game = load_game(dir, "e1m1")?
+        let idle = t_bq_play_cmd(0.0, 0.0, 0.0, 0, 0, 90.0)
+        let f = 0u64
+        while f < 10 {
+            game.step(1.0 / 30.0, idle)
+            f += 1
+        }
+        let pick = t_bq_pick_monster_spot(mut game, 96.0, false)
+        let mon = pick.0
+        let yaw = pick.1
+        assert mon != 0
+        // Freeze the monster so only the player moves.
+        bq_esf(mut game.vm, mon, game.srv.fields.nextthink, 0.0)
+        bq_esfn(mut game.vm, mon, game.srv.fields.think, 0)
+        let mo = bq_ev(game.vm, mon, game.srv.fields.origin)
+        let p0 = t_bq_porg(game.vm, game.srv)
+        let d0x = p0[0] - mo[0]
+        let d0y = p0[1] - mo[1]
+        let dist0 = std.f32.sqrt(d0x * d0x + d0y * d0y)
+        let mind = dist0
+        let cmd = t_bq_play_cmd(200.0, 0.0, 0.0, 0, 0, yaw)
+        let frames = 0u64
+        while frames < 60 {
+            game.step(1.0 / 30.0, cmd)
+            frames += 1
+            let p = t_bq_porg(game.vm, game.srv)
+            let mnow = bq_ev(game.vm, mon, game.srv.fields.origin)
+            let dx = p[0] - mnow[0]
+            let dy = p[1] - mnow[1]
+            let dd = std.f32.sqrt(dx * dx + dy * dy)
+            if dd < mind {
+                mind = dd
+            }
+        }
+        let pf = t_bq_porg(game.vm, game.srv)
+        let dxf = pf[0] - mo[0]
+        let dyf = pf[1] - mo[1]
+        let distf = std.f32.sqrt(dxf * dxf + dyf * dyf)
+        // still on the original side of the monster? (positive dot with p0-mo)
+        let side = dxf * d0x + dyf * d0y
+        std.sys.Stdio.eprintln("blocking: mon=${mon} start_dist=${dist0} end_dist=${distf} min_dist=${mind} side=${side} end=(${pf[0]},${pf[1]},${pf[2]}) qcerr=${game.srv.stats.qc_errors} faulted=${game.srv.faulted}")
+        assert !game.srv.faulted
+        assert distf > 28.0 && distf < 46.0
+        assert mind > 28.0
+        assert side > 0.0
+    }
+}
+

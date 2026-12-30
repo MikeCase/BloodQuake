@@ -37,7 +37,9 @@
 //
 // No engine/GL/QuakeC calls; no touch/impact callbacks (SV_Impact is a no-op
 // here) and no areanode broadphase: SV_ClipToLinks is a flat scan over
-// PhysWorld.brushes.  WinQuake has no brush-entity rotation support outside
+// PhysWorld.brushes and (sv_move_with_boxes) the caller's EntityBox list,
+// which covers SOLID_BBOX / SOLID_SLIDEBOX edicts with SV_HullForBox clipping
+// (trace_box).  WinQuake has no brush-entity rotation support outside
 // #ifdef QUAKE2, so BrushEntity.angles is stored but not used for clipping.
 //
 // Recursion: SV_RecursiveHullCheck is ported recursively, bounded by
@@ -214,6 +216,21 @@ pub struct BrushEntity {
     pub submodel: u64
     pub origin: [f32; 3]
     pub angles: [f32; 3]
+}
+
+/// One non-BSP solid entity for SV_ClipToLinks: world-space origin plus the
+/// entity's local v.mins/maxs, its solid (SOLID_BBOX/SOLID_SLIDEBOX), flags
+/// (FL_MONSTER select the +/-15 MOVE_MISSILE box) and owner (missile/owner
+/// skip in SV_ClipToLinks). `id` is the caller's edict number.
+@derive(Copy, Eq, Show)
+pub struct EntityBox {
+    pub id: u64
+    pub solid: i32
+    pub flags: u32
+    pub owner: u32
+    pub origin: [f32; 3]
+    pub mins: [f32; 3]
+    pub maxs: [f32; 3]
 }
 
 /// Owns the BSP and the list of brush entities clipped after the world.
@@ -762,11 +779,377 @@ pub fn clip_move_to_brush(
     trace
 }
 
-/// SV_Move: trace `start`..`end` with box `mins`/`maxs` through the world
-/// (submodel 0) and then every brush entity (SV_ClipToLinks).  The world is
-/// clipped first; if the start is inside the world solid (allsolid) no links
-/// are tested, matching `if (clip->trace.allsolid) return;`.  `passent` is
-/// the entity id to skip (self).  Touch/impact callbacks are not run.
+/// SV_ClipToLinks' trace merge: keep the nearest/all-solid candidate and
+/// propagate an already-startsolid trace, exactly like world.c: 860-872.
+priv fn phys_clip_merge(cur: Trace, t0: Trace, id: u64) -> Trace {
+    let t = t0
+    t.ent = id
+    if t.allsolid || t.startsolid || t.fraction < cur.fraction {
+        let out = t
+        if cur.startsolid {
+            out.startsolid = true
+        }
+        out
+    } else {
+        let out = cur
+        if t.startsolid {
+            out.startsolid = true
+        }
+        out
+    }
+}
+
+//=============================================================================
+// SV_HullForBox / SV_ClipMoveToEntity for non-BSP entities (AABB clipping)
+//=============================================================================
+
+// SV_HullForBox builds a 6-node clipnode chain (world.c:75-140):
+//   node i, axis i>>1, plane normal +axis, dist = maxs[axis] (even) or
+//   mins[axis] (odd); children[0] (d>=0) differs by parity:
+//     even: EMPTY, next node       odd: next node (i<5) / SOLID (i==5)
+//   children[1] (d<0): even next, odd EMPTY.
+priv fn box_hull_dist(node: i32, hmins: [f32; 3], hmaxs: [f32; 3]) -> (u64, f32) {
+    let n = node.to_u64()
+    let axis = n >> 1
+    let dist = if (n & 1) == 0 { hmaxs[axis] } else { hmins[axis] }
+    (axis, dist)
+}
+
+priv fn box_hull_child_ge(node: i32) -> i32 {
+    let n = node.to_u64()
+    if (n & 1) == 0 {
+        CONTENTS_EMPTY
+    } else if n == 5 {
+        CONTENTS_SOLID
+    } else {
+        node + 1
+    }
+}
+
+priv fn box_hull_child_lt(node: i32) -> i32 {
+    let n = node.to_u64()
+    if (n & 1) == 0 {
+        if n == 5 {
+            CONTENTS_SOLID
+        } else {
+            node + 1
+        }
+    } else {
+        CONTENTS_EMPTY
+    }
+}
+
+/// SV_HullPointContents on the 6-plane box hull.
+priv fn box_hull_point_contents(root: i32, p: [f32; 3], hmins: [f32; 3], hmaxs: [f32; 3]) -> i32 {
+    let num = root
+    while num >= 0 {
+        let pack = box_hull_dist(num, hmins, hmaxs)
+        let axis = pack.0
+        let dist = pack.1
+        let d = p[axis] - dist
+        if d < 0.0 {
+            num = box_hull_child_lt(num)
+        } else {
+            num = box_hull_child_ge(num)
+        }
+    }
+    num
+}
+
+/// SV_RecursiveHullCheck on the 6-plane box hull (same DIST_EPSILON, allsolid/
+/// startsolid/inopen/inwater, plane normal/dist, backup loop as world.c).
+priv fn box_hull_check(
+    hmins: [f32; 3],
+    hmaxs: [f32; 3],
+    num: i32,
+    p1f: f32,
+    p2f: f32,
+    p1: [f32; 3],
+    p2: [f32; 3],
+    mut trace: Trace,
+) -> bool {
+    if num < 0 {
+        if num != CONTENTS_SOLID {
+            trace.allsolid = false
+            if num == CONTENTS_EMPTY {
+                trace.inopen = true
+            } else {
+                trace.inwater = true
+            }
+        } else {
+            trace.startsolid = true
+        }
+        return true
+    }
+    let pack = box_hull_dist(num, hmins, hmaxs)
+    let axis = pack.0
+    let dist = pack.1
+    let t1 = p1[axis] - dist
+    let t2 = p2[axis] - dist
+    if t1 >= 0.0 && t2 >= 0.0 {
+        return box_hull_check(hmins, hmaxs, box_hull_child_ge(num), p1f, p2f, p1, p2, mut trace)
+    }
+    if t1 < 0.0 && t2 < 0.0 {
+        return box_hull_check(hmins, hmaxs, box_hull_child_lt(num), p1f, p2f, p1, p2, mut trace)
+    }
+    let frac0: f32 = if t1 < 0.0 {
+        (t1 + DIST_EPSILON) / (t1 - t2)
+    } else {
+        (t1 - DIST_EPSILON) / (t1 - t2)
+    }
+    let f = if frac0 < 0.0 {
+        0.0
+    } else if frac0 > 1.0 {
+        1.0
+    } else {
+        frac0
+    }
+    let mf0 = p1f + (p2f - p1f) * f
+    let mp0 = [
+        p1[0] + f * (p2[0] - p1[0]),
+        p1[1] + f * (p2[1] - p1[1]),
+        p1[2] + f * (p2[2] - p1[2]),
+    ]
+    let side: u64 = if t1 < 0.0 { 1 } else { 0 }
+    let child_side = if side == 0 { box_hull_child_ge(num) } else { box_hull_child_lt(num) }
+    let child_other = if side == 0 { box_hull_child_lt(num) } else { box_hull_child_ge(num) }
+    if !box_hull_check(hmins, hmaxs, child_side, p1f, mf0, p1, mp0, mut trace) {
+        return false
+    }
+    if box_hull_point_contents(child_other, mp0, hmins, hmaxs) != CONTENTS_SOLID {
+        return box_hull_check(hmins, hmaxs, child_other, mf0, p2f, mp0, p2, mut trace)
+    }
+    if trace.allsolid {
+        return false
+    }
+    let normal = [0.0f32, 0.0, 0.0]
+    if side == 0 {
+        normal[axis] = 1.0
+        trace.plane_normal = normal
+        trace.plane_dist = dist
+    } else {
+        normal[axis] = -1.0
+        trace.plane_normal = normal
+        trace.plane_dist = -dist
+    }
+    // "shouldn't really happen, but does occasionally"
+    let frac = f
+    let mf = mf0
+    let mp = mp0
+    while box_hull_point_contents(0, mp, hmins, hmaxs) == CONTENTS_SOLID {
+        frac -= 0.1
+        if frac < 0.0 {
+            trace.fraction = mf
+            trace.endpos = mp
+            return false
+        }
+        mf = p1f + (p2f - p1f) * frac
+        mp[0] = p1[0] + frac * (p2[0] - p1[0])
+        mp[1] = p1[1] + frac * (p2[1] - p1[1])
+        mp[2] = p1[2] + frac * (p2[2] - p1[2])
+    }
+    trace.fraction = mf
+    trace.endpos = mp
+    false
+}
+
+/// Minkowski-expanded AABB trace: segment start..end with moving box
+/// [mins,maxs] against static AABB [box_mins,box_maxs], all in the same
+/// coordinate space. This is SV_ClipMoveToEntity's non-BSP branch:
+/// hullmins = box_mins - maxs, hullmaxs = box_maxs - mins, then the
+/// SV_HullForBox clip (DIST_EPSILON etc). ent is left 0 (caller sets it).
+/// When the moving box starts inside the static box, startsolid=true and
+/// allsolid is true only if the end is also inside; fraction stays 1 and
+/// endpos = end (C leaves endpos untouched when no impact plane is recorded).
+pub fn trace_box(
+    start: [f32; 3],
+    mins: [f32; 3],
+    maxs: [f32; 3],
+    end: [f32; 3],
+    box_mins: [f32; 3],
+    box_maxs: [f32; 3],
+) -> Trace {
+    let hmins = [
+        box_mins[0] - maxs[0],
+        box_mins[1] - maxs[1],
+        box_mins[2] - maxs[2],
+    ]
+    let hmaxs = [
+        box_maxs[0] - mins[0],
+        box_maxs[1] - mins[1],
+        box_maxs[2] - mins[2],
+    ]
+    let trace = Trace.at_end(end)
+    let _ = box_hull_check(hmins, hmaxs, 0, 0.0, 1.0, start, end, mut trace)
+    trace
+}
+
+/// SV_ClipMoveToEntity for a non-BSP edict (AABB box at origin + mins/maxs).
+pub fn clip_move_to_box(
+    b: EntityBox,
+    start: [f32; 3],
+    mins: [f32; 3],
+    maxs: [f32; 3],
+    end: [f32; 3],
+) -> Trace {
+    let start_l = [
+        start[0] - b.origin[0],
+        start[1] - b.origin[1],
+        start[2] - b.origin[2],
+    ]
+    let end_l = [
+        end[0] - b.origin[0],
+        end[1] - b.origin[1],
+        end[2] - b.origin[2],
+    ]
+    let trace = trace_box(start_l, mins, maxs, end_l, b.mins, b.maxs)
+    // SV_ClipMoveToEntity adds the offset only when an impact was recorded;
+    // otherwise its endpos stayed at the original world `end`.
+    if trace.fraction != 1.0 {
+        trace.endpos = [
+            trace.endpos[0] + b.origin[0],
+            trace.endpos[1] + b.origin[1],
+            trace.endpos[2] + b.origin[2],
+        ]
+    } else {
+        trace.endpos = end
+    }
+    if trace.fraction < 1.0 || trace.startsolid {
+        trace.ent = b.id
+    }
+    trace
+}
+
+/// SV_Move with entity boxes: clip world (submodel 0), then SOLID_BSP brush
+/// entities, then the AABB `boxes` list (SV_ClipToLinks). Mirrors world.c:
+/// - world allsolid returns immediately (no links tested);
+/// - passent (by id) is skipped everywhere; passent's size[0] and owner come
+///   from its EntityBox (world 0 / not listed -> size 0, owner 0), with the
+///   C checks: sized passent skips point-sized boxes; touch.owner ==
+///   passedict and passedict.owner == touch are skipped;
+/// - SOLID_NOT / SOLID_TRIGGER boxes are ignored; SOLID_BSP boxes must be
+///   passed through PhysWorld.brushes instead;
+/// - MOVE_NOMONSTERS skips every box (only world + SOLID_BSP brushes are
+///   clipped) -- this is PF_traceline's `nomonsters` flag;
+/// - MOVE_MISSILE clips FL_MONSTER boxes with a +/-15 trace box (mins2/maxs2)
+///   and everything else with the real mins/maxs; world/brushes always use
+///   the real mins/maxs.
+/// `passent: None` behaves like C's NULL passedict (no skip/size/owner rules).
+pub fn sv_move_with_boxes(
+    world: PhysWorld,
+    boxes: [EntityBox],
+    start: [f32; 3],
+    mins: [f32; 3],
+    maxs: [f32; 3],
+    end: [f32; 3],
+    move_type: i32,
+    passent: Option<u64>,
+) -> Trace {
+    // clip to world
+    let cur = clip_move_to_brush(
+        world.bsp, WORLD_ENT, 0, [0.0f32, 0.0, 0.0], start, mins, maxs, end,
+    )
+    if cur.allsolid {
+        return cur
+    }
+    // SOLID_BSP brush entities
+    let n = world.brushes.len()
+    let i = 0u64
+    while i < n {
+        if cur.allsolid {
+            break
+        }
+        let br = world.brushes[i]
+        i += 1
+        let skipped = match passent {
+            .Some(pid) => pid == br.id,
+            .None => false,
+        }
+        if skipped {
+            continue
+        }
+        if br.submodel >= world.bsp.submodels.len() {
+            continue
+        }
+        let t = clip_move_to_brush(
+            world.bsp, br.id, br.submodel, br.origin, start, mins, maxs, end,
+        )
+        cur = phys_clip_merge(cur, t, br.id)
+    }
+    if cur.allsolid || move_type == MOVE_NOMONSTERS {
+        return cur
+    }
+    // passent size[0] / owner for SV_ClipToLinks' filters
+    let has_pass = match passent {
+        .Some(_) => true,
+        .None => false,
+    }
+    let pass_id: u64 = match passent {
+        .Some(p) => p,
+        .None => 0,
+    }
+    let pass_size0 = 0.0f32
+    let pass_owner = 0u64
+    if has_pass && pass_id != 0 {
+        let k = 0u64
+        while k < boxes.len() {
+            if boxes[k].id == pass_id {
+                pass_size0 = boxes[k].maxs[0] - boxes[k].mins[0]
+                pass_owner = boxes[k].owner.to_u64()
+                break
+            }
+            k += 1
+        }
+    }
+    let mins2 = if move_type == MOVE_MISSILE {
+        [-15.0f32, -15.0, -15.0]
+    } else {
+        mins
+    }
+    let maxs2 = if move_type == MOVE_MISSILE {
+        [15.0f32, 15.0, 15.0]
+    } else {
+        maxs
+    }
+    // non-BSP solid entities
+    let bi = 0u64
+    while bi < boxes.len() {
+        if cur.allsolid {
+            break
+        }
+        let b = boxes[bi]
+        bi += 1
+        if b.solid == SOLID_NOT || b.solid == SOLID_TRIGGER || b.solid == SOLID_BSP {
+            continue
+        }
+        if has_pass {
+            if b.id == pass_id {
+                continue
+            }
+            let b_size0 = b.maxs[0] - b.mins[0]
+            if pass_size0 != 0.0 && b_size0 == 0.0 {
+                continue // points never interact
+            }
+            if b.owner.to_u64() == pass_id {
+                continue // don't clip against own missiles
+            }
+            if pass_owner == b.id {
+                continue // don't clip against owner
+            }
+        }
+        let is_monster = (b.flags & (FL_MONSTER.to_u32())) != 0
+        let t = if is_monster {
+            clip_move_to_box(b, start, mins2, maxs2, end)
+        } else {
+            clip_move_to_box(b, start, mins, maxs, end)
+        }
+        cur = phys_clip_merge(cur, t, b.id)
+    }
+    cur
+}
+
+/// SV_Move over world + brush entities only (waves 1-2 contract; entity boxes
+/// are an additive list via sv_move_with_boxes).
 pub fn sv_move(
     world: PhysWorld,
     start: [f32; 3],
@@ -776,41 +1159,8 @@ pub fn sv_move(
     move_type: i32,
     passent: Option<u64>,
 ) -> Trace {
-    let _ = move_type
-    let clip_trace = clip_move_to_brush(
-        world.bsp, WORLD_ENT, 0, [0.0f32, 0.0, 0.0], start, mins, maxs, end,
-    )
-    let n = world.brushes.len()
-    for i in 0..n {
-        if clip_trace.allsolid {
-            break
-        }
-        let br = world.brushes[i]
-        if passent is .Some(pid) {
-            if pid == br.id {
-                continue
-            }
-        }
-        // MOVE_NOMONSTERS skips non-BSP solids; every BrushEntity here is
-        // SOLID_BSP, so nothing is skipped for that test.
-        if br.submodel >= world.bsp.submodels.len() {
-            continue
-        }
-        let t = clip_move_to_brush(
-            world.bsp, br.id, br.submodel, br.origin, start, mins, maxs, end,
-        )
-        if t.allsolid || t.startsolid || t.fraction < clip_trace.fraction {
-            if clip_trace.startsolid {
-                clip_trace = t
-                clip_trace.startsolid = true
-            } else {
-                clip_trace = t
-            }
-        } else if t.startsolid {
-            clip_trace.startsolid = true
-        }
-    }
-    clip_trace
+    let none: Vec<EntityBox> = Vec.new<EntityBox>()
+    sv_move_with_boxes(world, none.view_of(), start, mins, maxs, end, move_type, passent)
 }
 
 /// SV_TestEntityPosition: true when the box at origin starts in solid

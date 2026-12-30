@@ -4,8 +4,9 @@
 // through bq_exec, which catches VmError (log + srv.faulted + stats.qc_errors)
 // so a broken scriptor never takes the frame loop down. Edict fields are read
 // and written through the tolerant bq_* accessors in entity.blood; movement
-// collision is q1fs.sv_move over world + PhysWorld.brushes (SOLID_BSP only);
-// SOLID_BBOX/SLIDEBOX edicts are not in the clip list (known gap).
+// collision is bq_sv_move = q1fs.sv_move_with_boxes over world +
+// PhysWorld.brushes (SOLID_BSP) + Server.entity_boxes (SOLID_BBOX /
+// SOLID_SLIDEBOX), with WinQuake's SV_ClipToLinks rules.
 //
 // Mirrored from C (non-QUAKE2 branches):
 //   SV_RunClients -> SV_ClientThink (angles/fixangle, DropPunchAngle,
@@ -1293,10 +1294,11 @@ pub fn bq_movetogoal(mut vm: q1qc.Vm, mut srv: Server, self_ed: u64, goal: u64, 
 // PF_aim / PF_checkclient
 //=============================================================================
 
-/// PF_aim with a bbox-less SV_Move: the straight-shot check only sees BSP
-/// hits; candidate targets (takedamage == DAMAGE_AIM) are tested by tracing
-/// the point line to their center through the world/brush clip (clear iff
-/// fraction 1). Returns None for v_forward (straight-ahead/no target).
+/// PF_aim (pr_cmds.c 1333-1395): straight 2048 trace; if it hits a
+/// takedamage==DAMAGE_AIM edict (and teamplay allows) answer v_forward;
+/// otherwise pick the DAMAGE_AIM edict with the best v_forward alignment
+/// whose center is actually hit by a point trace (tr.ent == check). With
+/// entity boxes in bq_sv_move this now hits monsters/player directly.
 pub fn bq_aim(vm: q1qc.Vm, mut srv: Server, ed: u64, speed: f32) -> Option<q1qc.Vec3> {
     let _ = speed
     srv.stats.aims += 1
@@ -1340,7 +1342,7 @@ pub fn bq_aim(vm: q1qc.Vm, mut srv: Server, ed: u64, speed: f32) -> Option<q1qc.
                     let dist = bq_vdot(dir, forward)
                     if dist >= bestdist {
                         let t2 = bq_sv_move(srv, start, zero, zero, center, q1fs.MOVE_NORMAL, .Some(ed))
-                        if t2.fraction == 1.0 {
+                        if t2.ent == e {
                             bestdist = dist
                             bestent = e
                         }

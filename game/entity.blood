@@ -1,13 +1,15 @@
 // entity.blood — server edict accessors, SV_LinkEdict/SV_UnlinkEdict,
 // brush-entity list sync, SV_TouchLinks, SV_Impact and the QC-call helper.
 //
-// Flat-list model (no area nodes): the brush clip list is PhysWorld.brushes
-// (SOLID_BSP edicts with a "*N" model), trigger touches scan every edict.
-// SOLID_BBOX / SOLID_SLIDEBOX edicts (monsters, player, items) are NOT in the
-// clip list: q1fs.sv_move only clips world + PhysWorld.brushes, so bbox
-// entities neither block movement/hitscan nor are hit by traceline. Flat abs
-// boxes for those entities are still kept up to date (SV_LinkEdict) and used
-// by trigger overlap and pushmove.
+// Flat-list model (no area nodes): the BSP clip list is PhysWorld.brushes
+// (SOLID_BSP edicts with a "*N" model); non-BSP solids (SOLID_BBOX /
+// SOLID_SLIDEBOX: player, monsters, crates, rockets) are in
+// Server.entity_boxes, synced from live edicts on every LinkEdict/unlink and
+// rebuilt at frame start. bq_sv_move feeds both lists to
+// q1fs.sv_move_with_boxes so SV_Move clips world + brushes + entity boxes
+// with WinQuake's SV_ClipToLinks rules (passent, owner, point-size,
+// MOVE_NOMONSTERS, MOVE_MISSILE FL_MONSTER +/-15). Trigger touches still scan
+// flat abs boxes.
 
 namespace bqgame
 
@@ -194,10 +196,70 @@ pub fn bq_sync_brush(vm: q1qc.Vm, mut srv: Server, ed: u64) {
     }
 }
 
-/// Rebuild `srv.phys.brushes` from every live SOLID_BSP edict (cheap: ~30
-/// entries; called at frame start and once after load).
+priv fn bq_remove_box(mut srv: Server, ed: u64) {
+    let n = srv.entity_boxes.len()
+    let at = n
+    for i in 0..n {
+        if srv.entity_boxes[i].id == ed {
+            at = i
+            break
+        }
+    }
+    if at < n {
+        let last = n - 1
+        if at != last {
+            let b = srv.entity_boxes[last]
+            srv.entity_boxes[at] = b
+        }
+        srv.entity_boxes.truncate(last)
+    }
+}
+
+/// Keep `srv.entity_boxes` in sync for one edict: insert/update when it is a
+/// live SOLID_BBOX / SOLID_SLIDEBOX (SV_ClipToLinks' non-BSP solid list),
+/// remove otherwise. Uses origin + local mins/maxs for the clip hull and the
+/// edict flags/owner for the missile/owner filters (abs padding from
+/// SV_LinkEdict is only for touch/broadphase, not the clip hull).
+pub fn bq_sync_box(vm: q1qc.Vm, mut srv: Server, ed: u64) {
+    if ed == 0 || vm.is_free(ed) {
+        bq_remove_box(mut srv, ed)
+        return
+    }
+    let solid = bq_ei(vm, ed, srv.fields.solid)
+    let is_box = solid == q1fs.SOLID_BBOX || solid == q1fs.SOLID_SLIDEBOX
+    if !is_box {
+        bq_remove_box(mut srv, ed)
+        return
+    }
+    let box = q1fs.EntityBox {
+        id: ed
+        solid
+        flags: bq_ei(vm, ed, srv.fields.flags).to_u32()
+        owner: bq_ee(vm, ed, srv.fields.owner).to_u32()
+        origin: bq_ev(vm, ed, srv.fields.origin)
+        mins: bq_ev(vm, ed, srv.fields.mins)
+        maxs: bq_ev(vm, ed, srv.fields.maxs)
+    }
+    let n = srv.entity_boxes.len()
+    let found = for i in 0..n {
+        if srv.entity_boxes[i].id == ed {
+            srv.entity_boxes[i] = box
+            break true
+        }
+    } else {
+        false
+    }
+    if !found {
+        srv.entity_boxes.push(box)
+    }
+}
+
+/// Rebuild `srv.phys.brushes` and `srv.entity_boxes` from every live edict
+/// (called at frame start and once after load; also a safety net for any
+/// entity that changed solid/origin without a LinkEdict).
 pub fn refresh_brush_entities(vm: q1qc.Vm, mut srv: Server) {
     let fresh: Vec<q1fs.BrushEntity> = Vec.with_capacity(64)
+    let fresh_boxes: Vec<q1fs.EntityBox> = Vec.with_capacity(64)
     let n = vm.num_edicts
     for e in 1..n {
         if !vm.is_free(e) {
@@ -214,10 +276,21 @@ pub fn refresh_brush_entities(vm: q1qc.Vm, mut srv: Server) {
                         .None => {}
                     }
                 }
+            } else if solid == q1fs.SOLID_BBOX || solid == q1fs.SOLID_SLIDEBOX {
+                fresh_boxes.push(q1fs.EntityBox {
+                    id: e
+                    solid
+                    flags: bq_ei(vm, e, srv.fields.flags).to_u32()
+                    owner: bq_ee(vm, e, srv.fields.owner).to_u32()
+                    origin: bq_ev(vm, e, srv.fields.origin)
+                    mins: bq_ev(vm, e, srv.fields.mins)
+                    maxs: bq_ev(vm, e, srv.fields.maxs)
+                })
             }
         }
     }
     srv.phys.brushes = fresh
+    srv.entity_boxes = fresh_boxes
 }
 
 //=============================================================================
@@ -233,7 +306,9 @@ pub fn bq_sv_move(
     mtype: i32,
     passent: Option<u64>,
 ) -> q1fs.Trace {
-    q1fs.sv_move(srv.phys, start, mins, maxs, end, mtype, passent)
+    q1fs.sv_move_with_boxes(
+        srv.phys, srv.entity_boxes.view_of(), start, mins, maxs, end, mtype, passent,
+    )
 }
 
 pub fn bq_trace_result(t: q1fs.Trace) -> q1qc.TraceResult {
@@ -334,6 +409,7 @@ pub fn bq_link_edict(mut vm: q1qc.Vm, mut srv: Server, ed: u64, touch_triggers: 
 
     let solid = bq_ei(vm, ed, srv.fields.solid)
     bq_sync_brush(vm, mut srv, ed)
+    bq_sync_box(vm, mut srv, ed)
     if solid == q1fs.SOLID_NOT {
         return
     }
@@ -346,6 +422,7 @@ pub fn bq_link_edict(mut vm: q1qc.Vm, mut srv: Server, ed: u64, touch_triggers: 
 pub fn bq_unlink_edict(vm: q1qc.Vm, mut srv: Server, ed: u64) {
     let _ = vm
     bq_remove_brush(mut srv, ed)
+    bq_remove_box(mut srv, ed)
 }
 
 //=============================================================================

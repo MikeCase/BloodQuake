@@ -23,14 +23,15 @@
 //
 // Wave 2: every HostOps callback runs real code. trace/pointcontents/walkmove/
 // droptofloor/checkbottom/aim/checkclient/movetogoal and the link/unlink
-// notifications delegate to entity.blood + phys.blood (brush-entity aware
-// SV_Move over world + PhysWorld.brushes, flat-list SV_TouchLinks/Impact,
-// SV_Physics/SV_ClientThink ports). setmodel applies mins/maxs/size and links
-// immediately (zero bounds + queued re-fix only when the model is still in
-// pending_models during a same-execute precache); trace is a point hull;
-// pointcontents is WinQuake's world-hull-only SV_PointContents.
-// Known gaps: no SOLID_BBOX/SOLID_SLIDEBOX clipping (see entity.blood), no PVS
-// (checkclient returns the live player), makestatic only logs.
+// notifications delegate to entity.blood + phys.blood (SV_Move over world +
+// PhysWorld.brushes + Server.entity_boxes via q1fs.sv_move_with_boxes,
+// flat-list SV_TouchLinks/Impact, SV_Physics/SV_ClientThink ports). setmodel
+// applies mins/maxs/size and links immediately (zero bounds + queued re-fix
+// only when the model is still in pending_models during a same-execute
+// precache); trace is a point hull; pointcontents is WinQuake's
+// world-hull-only SV_PointContents.
+// Known gaps: no PVS (checkclient returns the live player), makestatic only
+// logs.
 
 namespace bqgame
 
@@ -231,6 +232,10 @@ pub struct Server {
     pub pending_setmodels: Vec<PendingSetModel> = Vec.new<PendingSetModel>()
     /// SV_LinkEdict solid list placeholder (flat scans don't need it).
     pub solid_list: Vec<u64> = Vec.new<u64>()
+    /// Non-BSP solid entities (SOLID_BBOX / SOLID_SLIDEBOX) for SV_Move box
+    /// clipping; kept in sync by bq_link_edict/bq_unlink_edict and rebuilt by
+    /// refresh_brush_entities.
+    pub entity_boxes: Vec<q1fs.EntityBox> = Vec.new<q1fs.EntityBox>()
     /// Deterministic rng for SV_MoveToGoal / SV_NewChaseDir rand() bits.
     pub nav_rand: u64 = 0x9e3779b97f4a7c15
     /// PF_checkclient state (sv.lastcheck / sv.lastchecktime).
@@ -313,15 +318,16 @@ pub fn flush_pending(mut v: q1qc.Vm, mut s: Server) needs { std.sys.Fs, std.sys.
 
 /// SV_Move for a point hull: the body of HostOps.trace. Kept as an inherent
 /// method with no Vm parameter so callers without a VM (boot tests) can trace
-/// directly; HostOps.trace forwards here. Clips world + PhysWorld.brushes.
+/// directly; HostOps.trace forwards here. Clips world + PhysWorld.brushes +
+/// Server.entity_boxes (q1fs.sv_move_with_boxes).
 pub fn Server.trace(mut h: Server, v1: q1qc.Vec3, v2: q1qc.Vec3, nomonsters: bool, ent: u64) -> q1qc.TraceResult {
     let start = [v1.x, v1.y, v1.z]
     let end = [v2.x, v2.y, v2.z]
     let zero = [0.0f32, 0.0, 0.0]
     let mt: i32 = if nomonsters { q1fs.MOVE_NOMONSTERS } else { q1fs.MOVE_NORMAL }
-    // SV_Move with a point hull: world first, then brush entities
-    // (PhysWorld.brushes is empty until the physics lane links them).
-    let t = q1fs.sv_move(h.phys, start, zero, zero, end, mt, .Some(ent))
+    // SV_Move with a point hull: world, then brush entities, then entity
+    // boxes (monsters/player/etc), with passent = ent.
+    let t = bq_sv_move(h, start, zero, zero, end, mt, .Some(ent))
     h.stats.trace_requests += 1
     q1qc.TraceResult {
         allsolid: t.allsolid

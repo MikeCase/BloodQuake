@@ -5,23 +5,27 @@ and `blood lint` in `game/` or the workspace root after edits.
 
 Library package `bqgame` (no entry point), depends on `q1fs` (pilot) + `q1qc` (VM).
 Wave 1: boot `progs.dat` + `maps/<map>.bsp` from an id1 dir or single PAK, SV_SpawnServer +
-ED_LoadFromFile + connect/spawn, HostOps, snapshot. Wave 2: brush-entity collision, link/touch/
-impact, SV_Physics/SV_ClientThink frame loop (`Game.step`), movers, monster step physics,
-step-aware HostOps builtins. No GL, no networking, no save/load.
+ED_LoadFromFile + connect/spawn, HostOps, snapshot. Wave 2: link/touch/impact, SV_Physics /
+SV_ClientThink frame loop (`Game.step`), movers, monster step physics, step-aware HostOps.
+Wave 3: entity-vs-entity box clipping (SV_HullForBox / SV_ClipToLinks in pilot) so hitscan,
+monster attacks, sight/aim checks and solid blocking involve monsters/player/crates/rockets.
 
 | File | What |
 |---|---|
 | `fields.blood` | `Fields` (77 entvars offsets), `G` (globals incl. `force_retouch`, `parm1..16`), `Funcs`, `FieldsError`, typed offset accessors, `bq_vec`/`bq_parse_f32` |
-| `entity.blood` | tolerant edict/global accessors (`bq_ef`, `bq_esv`, ...), `bq_exec` (catch VmError -> log+faulted), `Server.submodel_for_modelindex`, `refresh_brush_entities`, `bq_sync_brush`/`bq_link_edict`/`bq_unlink_edict`, `bq_sv_move`, `bq_point_contents`, `bq_test_entity_position`, `bq_touch_links`, `bq_impact`, `bq_emit_sound`, `bq_anglemod` |
-| `phys.blood` | `bq_movevars`, `bq_read_ps`/`bq_write_ps`, `bq_check_velocity`, `bq_add_gravity`, `bq_check_water`, `bq_check_water_transition`, `bq_check_stuck`, `bq_push_entity`, `bq_fly_move`, `bq_walk_move`, `bq_check_bottom`, `bq_drop_to_floor`, `bq_movestep`, `bq_step_direction`, `bq_changeyaw`, `bq_new_chase_dir`, `bq_close_enough`, `bq_movetogoal`, `bq_aim`, `bq_checkclient`, `bq_run_think`, `bq_physics_client`/`pusher`/`push_move`/`toss`/`step`/`noclip`, `bq_sv_physics`, `bq_apply_cmd`, `bq_client_think` |
+| `entity.blood` | tolerant edict/global accessors, `bq_exec` (catch VmError), `refresh_brush_entities` (rebuilds brushes + entity boxes), `bq_sync_brush`/`bq_sync_box`, `bq_link_edict`/`bq_unlink_edict`, `bq_sv_move` (= `q1fs.sv_move_with_boxes` over world + brushes + `Server.entity_boxes`), `bq_point_contents`, `bq_test_entity_position`, `bq_touch_links`, `bq_impact`, `bq_emit_sound`, `bq_anglemod` |
+| `phys.blood` | `bq_movevars`, PlayerState read/write, velocity/water/stuck checks, `bq_push_entity`, `bq_fly_move`, `bq_walk_move`, CheckBottom/DropToFloor, `bq_movestep`/`bq_step_direction`/`bq_changeyaw`/`bq_new_chase_dir`/`bq_movetogoal`, `bq_aim` (exact PF_aim now that boxes are hit), `bq_checkclient`, `bq_run_think`, `bq_physics_*`, `bq_sv_physics`, `bq_apply_cmd`, `bq_client_think` |
 | `frame.blood` | **`Game.step(mut g: Game, dt: f32, cmd: Cmd)`** — frozen engine entry point |
-| `server.blood` | `Cvars`, `Stats`, `Server`, `impl q1qc.HostOps for Server`, `flush_models`/`flush_pending`, `Server.trace`/`pointcontents` inherent, `open_fs`/pack probing |
+| `server.blood` | `Cvars`, `Stats`, `Server` (+ `entity_boxes`), `impl q1qc.HostOps for Server`, `flush_models`/`flush_pending`, `Server.trace`/`pointcontents`, `open_fs`/pack probing |
 | `spawn.blood` | `Game`, `EntLexer`, ED_LoadFromFile/ParseEdict `load_entities`, `spawn_player`, `load_game`, `fill_snapshot`/`Game.fill_snapshot` |
-| `snapshot.blood` | frozen contracts: `RenderEntity`, `ViewState`, `Cmd`, `Snapshot` (unchanged in Wave 2) |
+| `snapshot.blood` | frozen contracts: `RenderEntity`, `ViewState`, `Cmd`, `Snapshot` (unchanged) |
 | `boot_tests.blood` | cvars + lexer/parser; real e1m1 boot (dir + single-PAK + snapshot/trace) |
-| `phys_tests.blood` | real e1m1 frames: walk, jump, fire, trigger/door walk, brush trace + drop |
+| `phys_tests.blood` | real e1m1: walk, jump, fire, trigger/door walk, brush trace + drop, hitscan-vs-monster, monster-hurts-player, traceline boxes, solid monster blocking |
+| `pilot/phys.blood` (additive) | `EntityBox`, `trace_box` (SV_HullForBox 6-plane hull + DIST_EPSILON), `clip_move_to_box`, `sv_move_with_boxes(world, boxes, ...)`; `sv_move` is now `sv_move_with_boxes` with an empty box list |
+| `pilot/phys_box_tests.blood` (new) | trace_box faces/edges/corners/startsolid/expansion; sv_move_with_boxes nearest/passent/NOMONSTERS/MISSILE/owner/size filters |
 
-Gates: `blood test` (138 pass in workspace), `blood check`, `blood lint` (0 findings).
+Gates: `blood test` (game + pilot suites pass; engine lane's own `viewmodel_attach` test was
+mid-edit and failed transiently, unrelated), `blood check`, `blood lint` (0 findings).
 
 ## API in one screen
 
@@ -33,143 +37,154 @@ game.step(dt, cmd)                                 // no needs; clamp dt to 0.00
 game.fill_snapshot(mut snap)                       // after step
 ```
 
-`Game { pub vm, pub srv }` stays a pair of owned values; `Server` keeps the `fs`, `models`,
-`phys`, cvars, precache tables, logs, stats and physics scratch (`nav_rand`, `check_edict`,
-`check_lasttime`, `cmd_fixangle`). Boot uses `flush_pending` (needs Fs+Stdio) after each
-execute; `Game.step` has **no** `needs` because everything runtime is pure state work.
+`Game { pub vm, pub srv }`; `Server` owns `fs`, `models`, `phys`, `entity_boxes` (Vec<q1fs.
+EntityBox>), cvars, precache tables, logs, stats and physics scratch. Boot flushes pending
+models; `Game.step` needs nothing.
 
-`Cmd`: `forwardmove/sidemove/upmove` units/s; `buttons` bit 0 = attack -> `button0`, bit 1 =
-jump -> `button2` (button1 untouched); nonzero `impulse` -> `v.impulse`; `view_angles`
-(pitch, yaw, roll degrees, pitch negative up) -> `v.v_angle` each frame **unless** `fixangle`
-is set: then `v_angle = v.angles` for that frame and fixangle is cleared (see deviations).
-`spawn_player` copies PutClientInServer's `angles` into `v_angle` and clears `fixangle` so
-the initial snapshot faces the spawn yaw and the engine can seed its camera from it.
+`Cmd`: forward/side/up units/s; buttons bit0=attack→`button0`, bit1=jump→`button2`; nonzero
+impulse→`v.impulse`; view_angles→`v_angle` unless `fixangle` (snaps to `edict.angles` and
+clears). `spawn_player` copies PutClientInServer angles into `v_angle` and clears fixangle.
 
-## HostOps (all implemented; all take `mut v: Vm` where q1qc passes it)
+## HostOps (all implemented; `mut v: Vm` where q1qc passes it)
 
 | Callback | Behaviour |
 |---|---|
 | `print` | append stripped text to `log`, `stats.prints` |
-| `cvar`/`cvar_set` | `Cvars` (unknown -> fx line / 0.0) |
-| `precache` | MODEL: append to `model_precache`/`model_ids` + queue `pending_models` (flushed in boot); SOUND: `sound_precache` |
-| `setmodel` | finds slot; writes mins/maxs/size from `models.info` (`SV_SetMinMaxSize`, rotate=false), links; if the model is still queued (same-execute precache) also queues `pending_setmodels` so `flush_pending` re-applies real bounds |
-| `link_edict`/`unlink_edict` | `SV_LinkEdict(ed, false)` / brush-list removal |
-| `trace` | point hull over world + `PhysWorld.brushes` (MOVE_NOMONSTERS iff nomonsters, passent = ent) -> `TraceResult` (ent 0 = world) |
-| `pointcontents` | WinQuake `SV_PointContents`: world hull 0 only |
-| `walkmove` | `PF_walkmove`: FL_ONGROUND/FLY/SWIM gate, `SV_movestep(..., relink=true)` |
-| `droptofloor` | `PF_droptofloor`: 256 down with box (MOVE_NORMAL), writes origin/flags/groundentity + links, returns `DropResult` |
-| `checkbottom` | `SV_CheckBottom` (world point contents corners + down traces MOVE_NOMONSTERS) |
-| `aim` | `PF_aim`: straight 2048 trace; candidate loop `DAMAGE_AIM` + teamplay; sees only BSP hits (bbox gap) |
-| `checkclient` | cycles client slot every 0.1s; returns edict 1 if alive else 0 (no PVS) |
-| `movetogoal` | `SV_MoveToGoal` + `SV_StepDirection`/`SV_NewChaseDir`; OFS_RETURN write not mirrored (VM ignores ret) |
+| `cvar`/`cvar_set` | `Cvars` (unknown -> fx / 0.0) |
+| `precache` | MODEL: `model_precache`/`model_ids` + queue `pending_models`; SOUND: `sound_precache` |
+| `setmodel` | bounds from `models.info` (`SV_SetMinMaxSize`), links; queues `pending_setmodels` only while the model is still pending load |
+| `link_edict`/`unlink_edict` | `SV_LinkEdict(ed,false)` / brush + box removal |
+| `trace` | PF_traceline body: point hull, `nomonsters`→MOVE_NOMONSTERS, passent=`Some(ent)`; world + brushes + entity boxes; `TraceResult` (ent 0 = world) |
+| `pointcontents` | WinQuake world-hull-only `SV_PointContents` |
+| `walkmove` | `PF_walkmove`: flag gate + `SV_movestep(..., relink=true)` (now blocked by solid entities) |
+| `droptofloor` | 256 down with the edict box (MOVE_NORMAL, boxes clip), writes origin/flags/ground + links |
+| `checkbottom` | `SV_CheckBottom` (world contents corners + MOVE_NOMONSTERS traces, boxes skipped like C) |
+| `aim` | exact `PF_aim`: 2048 trace (`tr.ent` can now be a monster); candidates `takedamage==DAMAGE_AIM` + teamplay; trace-to-center `tr.ent == check` |
+| `checkclient` | cycles client slot every 0.1s; edict 1 if alive else 0 (no PVS) |
+| `movetogoal` | `SV_MoveToGoal` + StepDirection/NewChaseDir (C OFS_RETURN not mirrored; VM ignores ret) |
 | `sound`/`ambientsound`/`particle`/`lightstyle`/`stuffcmd`/`localcmd`/`write_message`/`makestatic`/`changelevel`/`on_break` | fx line + counter; `changelevel` sets `pending_changelevel`; `makestatic` logs only |
+
+## Collision / entity boxes (Wave 3)
+
+- `EntityBox { id, solid, flags, owner, origin, mins, maxs }` (local v.mins/maxs + origin).
+  `bq_sync_box` maintains `Server.entity_boxes` for `solid == SOLID_BBOX || SOLID_SLIDEBOX`
+  (SOLID_NOT/SOLID_TRIGGER/SOLID_BSP are excluded; BSP entities are `PhysWorld.brushes`);
+  updated on every `bq_link_edict`/`bq_unlink_edict` and rebuilt from live edicts by
+  `refresh_brush_entities` at frame start and after load.
+- `q1fs.trace_box(start, mins, maxs, end, box_mins, box_maxs)` = SV_ClipMoveToEntity's non-BSP
+  branch: `hullmins = box_mins - maxs`, `hullmaxs = box_maxs - mins`, 6-plane SV_HullForBox
+  clipnode walk with C's DIST_EPSILON, allsolid/startsolid/inopen/inwater, backup loop, plane
+  normal axis ±1 and plane_dist in the box's local coords. `clip_move_to_box` subtracts/adds
+  the entity origin (endpos + origin only when fraction != 1) and sets `ent = box.id` when
+  `fraction < 1 || startsolid`.
+- `q1fs.sv_move_with_boxes` = world first (allsolid returns before links), then brushes, then
+  boxes, merging via SV_ClipToLinks' rule (allsolid||startsolid||fraction<cur). Boxes:
+  skip SOLID_NOT/TRIGGER/BSP; skip passent id; sized passent (size[0]=maxs.x-mins.x from its
+  box; world=0) skips zero-size boxes ("points never interact"); skip `b.owner == passent` and
+  `passent.owner == b.id`; **MOVE_NOMONSTERS skips all boxes** (PF_traceline's nomonsters);
+  **MOVE_MISSILE** uses ±15 trace box for FL_MONSTER boxes only; passent None == C NULL
+  passedict (no skip/owner/size rules); passent world (`Some(0)`) reproduces the C quirk that
+  owner-0 boxes are skipped (PROG_TO_EDICT(0) == world == passedict).
+- C references matched: world.c:99-118/121-167 SV_HullForBox/SV_HullForEntity, world.c:
+  722-790 SV_ClipMoveToEntity, world.c:814-885 SV_ClipToLinks (solid 825, NOMONSTERS 832,
+  points 844, owner 851-854, FL_MONSTER ±15 857), world.c:923-960 SV_Move; PF_traceline
+  pr_cmds.c:609-634 (`SV_Move(v1, zero, zero, v2, nomonsters, ent)`; writes trace_* globals,
+  trace_ent = world if 0); SV_PushEntity sv_phys.c:408-429 (MOVETYPE_FLYMISSILE→MOVE_MISSILE,
+  NOT/TRIGGER→MOVE_NOMONSTERS); SV_CheckBottom/UserFriction/movestep use MOVE_NOMONSTERS or
+  MOVE_NORMAL as in the C.
 
 ## Frame order (WinQuake non-QUAKE2, `Game.step`)
 
-1. clamp dt; `refresh_brush_entities`; `G.frametime = dt`.
-2. `bq_apply_cmd`: fixangle/v_angle, button0/button2, impulse.
-3. `SV_ClientThink`: DropPunchAngle; dead check; `angles[ROLL]=V_CalcRoll*4`, if not fixangle
-   `angles[PITCH]=-va[PITCH]/3, [YAW]=va[YAW]`; FL_WATERJUMP -> SV_WaterJump; waterlevel>=2 ->
-   SV_WaterMove (pilot `water_move`); else SV_AirMove (pilot `air_move`, last frame's ONGROUND).
-4. `SV_Physics`: StartFrame (self=other=0, time=sv.time); for i in 0..num_edicts (re-read each
-   iteration): free skip; force_retouch -> LinkEdict(i,true); client (1..maxclients) ->
-   `SV_Physics_Client` (PlayerPreThink, CheckVelocity, WALK: RunThink/CheckWater/AddGravity
-   unless FL_WATERJUMP/CheckStuck/WalkMove; TOSS|BOUNCE: Physics_Toss; FLY: RunThink+FlyMove;
-   NOCLIP; then LinkEdict(true), PlayerPostThink); PUSH -> Physics_Pusher; NONE -> RunThink;
-   NOCLIP; STEP -> Physics_Step (freefall FlyMove if not ONGROUND|FLY|SWIM, RunThink,
-   CheckWaterTransition); TOSS/BOUNCE/FLY/FLYMISSILE -> Physics_Toss. force_retouch--.
+1. clamp dt; `refresh_brush_entities` (brushes + boxes); `G.frametime = dt`.
+2. `bq_apply_cmd` (fixangle/v_angle, buttons, impulse).
+3. `SV_ClientThink`: DropPunchAngle; dead check; roll/pitch/yaw angles; waterjump; water/air move.
+4. `SV_Physics`: StartFrame; per edict (re-read num_edicts): force_retouch link; client ->
+   PlayerPreThink, CheckVelocity, RunThink/CheckWater/AddGravity/CheckStuck/WalkMove (WALK),
+   Toss, FlyMove, Noclip, LinkEdict(true), PlayerPostThink; PUSH -> Pusher/PushMove (pushes
+   solids incl. boxes, blocked restores); NONE -> RunThink; STEP -> freefall FlyMove +
+   RunThink + CheckWaterTransition; TOSS/BOUNCE/FLY/FLYMISSILE -> Toss. force_retouch--;
    `srv.time += dt`; `vm.set_time(srv.time)`.
-5. Every QC call goes through `bq_exec`: VmError -> `qc error in <tag>: <e>` in `log`,
-   `srv.faulted = true`, `stats.qc_errors++`; frame continues.
+5. Every QC call through `bq_exec` (VmError -> log + `faulted` + qc_errors; frame continues).
 
-Pusher: ltime/nextthink movetime; `SV_PushMove` moves brush, pushes overlapping non-PUSH/NONE/
-NOCLIP edicts (temporarily removing pusher from the clip list), blocked -> restore check +
-pusher + moved set, ltime -= movetime, `blocked` callback; think when thinktime <= ltime.
-Touch: `SV_LinkEdict(...,true)` -> flat `SV_TouchLinks` over all live SOLID_TRIGGER edicts with
-`touch` and overlapping abs bounds; `SV_Impact` runs e1.touch then e2.touch. All callbacks are
-re-read/re-checked for freed edicts; flat lists instead of area nodes.
-
-## Real e1m1 numbers (tests)
+## Real e1m1 numbers
 
 - Boot: 369 parsed / 336 spawned / 33 inhibited; edicts 163; models 100 / sounds 103; drops 1;
-  unimplemented 0; fx 36 (22 lightstyle + 14 ambient); initial snapshot 78 entities, view
-  origin (480,-352,111), angles (0,90,0).
-- Walk 120 frames (dt 1/30, forward 200, yaw 90): (480,-352,89) -> (480,434.55,24.03),
-  not stuck, snapshot 72 entities (6 items removed by touch pickups), `(0,90,0)` view.
-- Jump: ground z 88.03125 -> max z 127.96875 (+39.94), airborne 16 frames, lands 88.03125,
-  flags 4616 (FL_CLIENT|FL_ONGROUND|FL_JUMPRELEASED); jump itself is QC PlayerPreThink.
-- Fire (5 idle + 30 attack): ammo 25 -> 23 (2 shotgun shots), weapon 1, weaponframe 0 -> 5,
-  guncock sounds; qc_errors 0.
-- Walk 300 frames: end (480,687.97,24.03); doors 14/15 (models *5/*6) open 94/92 units and
-  auto-close (final origin restored); touches 436, impacts 2288, thinks 2393, pushers 9000,
-  pushmoved 30, pushblocked 0, walkmove 23, movesteps 614, movetogoals 593, checkclients 2259,
-  hp 100; dprint logs: 2x walkmonster in wall, 2x bonus item fell out of level.
-- Brush trace: point trace through door 8 (abs 208,512,0..256,616,128 at y=516) hits ent 8,
-  frac 0.1996; passent Some(8) -> ent 0, frac 1.0. Grounded monster (10 frames): 17/18
-  monster_army FL_ONGROUND (one is placed in wall per QC), flags 544, checkbottom true.
-  Test box 40 above player: air checkbottom false, droptofloor hit at z 88.03125 (= player),
-  ground 0 (world), checkbottom true.
+  unimplemented 0; fx 36; snapshot 78, view (480,-352,111) (0,90,0).
+- Walk 120 frames: (480,-352,89)->(480,434.55,24.03), not stuck, snapshot 72 (touch pickups).
+- Jump: 88.03125 -> max 127.96875, airborne 16, lands 88.03125, flags 4616.
+- Fire (30 attack): ammo 25->23, weapon 1, weaponframe 0->5, 6 sounds, qc_errors 0.
+- Walk 300 frames: end (480,687.97,24.03); doors 14/15 (*5/*6) open 94/92 then auto-close;
+  touches 432, impacts 2287, thinks 2393, pushers 9000, pushmoved 30, walkmove 23,
+  movesteps 515, movetogoals 593, checkclients 2259, hp 100; logs +27 (3x walkmonster in
+  wall, bonus items fell out): 16/18 monster_army grounded after 10 idle frames (boxes
+  change spawn settling vs 17/18 before boxes).
+- Brush trace: door 8 hit ent 8 frac 0.1996; passent skip 1.0. Drop box 40 above floor beside
+  player: air checkbottom false, droptofloor lands z 88.03125 = player z, ground 0, bottom true.
+- **Hitscan vs monster** (player 104 in front of grounded monster 88, 45 frames attack):
+  monster hp 30 -> -18; first hit frame 1; ammo 25 -> 22 (3 shotgun shots); qc_errors 0.
+- **Monster hurts player** (128 in front of monster 88, idle 240 frames): player hp 100 ->
+  min 36, first hurt frame 48 (~1.6 s); qc_errors 0.
+- **Traceline vs monster**: trace eye->monster origin: ent=88, frac 0.8459, end (16.03,576,
+  27.42), normal (1,0,0). passent=monster from a point outside the player box: ent 0 frac 1;
+  passent=monster straight from the eye hits the player's own box (ent 1) — use passent=self
+  like QC does. nomonsters: ent 0 frac 1 (boxes skipped).
+- **Solid blocking**: player starts 96 from frozen monster, holds forward 60 frames; ends
+  32.03125 away (16+16+DIST_EPSILON), min distance 32.03125, never crosses to the far side.
+- Pilot box tests: 8 tests cover all six faces, min/max edge asymmetry, diagonal corner,
+  misses, startsolid both/inside-out, zero length, Minkowski expansion (`PLAYER_MINS/MAXS`
+  floor hit z 24+eps), two-box nearest, passent, NOMONSTERS (boxes skipped, brushes still
+  clip), MISSILE monster ±15 vs non-monster/point, owner and point-size filters.
 
 ## Deviations / known gaps
 
-- **No SOLID_BBOX/SOLID_SLIDEBOX clipping.** `q1fs.sv_move` clips world + `PhysWorld.brushes`
-  (SOLID_BSP `*N` only); pilot has no arbitrary box-hull trace. Consequences: player and
-  monsters pass through each other, `traceline`/weapons only hit world/brush (hitscan cannot
-  damage monsters or the player), `aim` approximates targets with a clear-line-to-center test
-  instead of a bbox hit. Triggers/items still touch via flat abs boxes.
-- **Modelindex convention** (from Wave 1): `model_precache`/`model_ids` are 0-based parallel to
-  `vm.precache_models` (slot 0 = world map); `model_for_modelindex` maps it.
-- **fixangle**: WinQuake stores cmd angles into v_angle every frame and uses fixangle only to
-  freeze edict.angles. Our snapshot reads v_angle+punchangle, so `bq_apply_cmd` snaps v_angle
-  to edict.angles on a fixangle frame and clears it; spawn_player consumes PutClientInServer's
-  fixangle by copying angles -> v_angle.
-- **CheckWaterTransition** in air writes `waterlevel = contents` (WinQuake quirk mirrored).
-- **makestatic** only logs (no static record in the snapshot; e1m1 has no static-producing
-  entities). **changelevel** only records `pending_changelevel` (no reload).
-- **checkclient** omits the PVS check (no PVS in pilot). **movetogoal** does not write the C
-  OFS_RETURN 0 on its early exit (VM builtin ignores the return word).
-- **Not exercised by tests**: swimming/WaterMove, waterjump, push-blocked callback path,
-  force_retouch, non-player TOSS/BOUNCE (grenades/corpses) beyond items' PlaceItem, fly
-  movetype, `aim` returns, `checkclient` visibility.
-- **Two e1m1 items fail PlaceItem droptofloor** ("Bonus item fell out of level at"): their
-  `maps/b_*.bsp` models are ModelStore kind-0 placeholders with ±16 bounds (pilot has no
-  standalone BSP loader); the box bottom starts inside the floor (allsolid). World point trace
-  hits the floor at both spots, so it is placeholder-bounds, not physics.
-- **One e1m1 monster_army is placed in wall** per QC's own `walkmonster in wall at` dprint;
-  the other 17 ground correctly.
-- `Cvars` keeps its Wave 1 14 fields (Copy <= 64 B). `sv_maxvelocity` (2000), `edgefriction`
-  (2), `sv_aim` (0.93), `cl_rollangle` (2), `cl_rollspeed` (200) are constants in
-  `bq_movevars`/`bq_aim`, not cvars in the table; QC `cvar("sv_maxvelocity")` would log
-  unknown and return 0.0.
+- **EntityBox fields are a snapshot** (solid/flags/owner/origin/mins/maxs) refreshed on
+  link/unlink and each frame. C's SV_ClipToLinks reads the live edict fields, so a QC
+  assignment like `self.solid = SOLID_NOT` takes effect next frame here (until refresh) unless
+  a link follows. No area-node broadphase or SV_MoveBounds cull (flat scans).
+- `fixangle`: our `apply_cmd` snaps `v_angle = edict.angles` on a fixangle frame and clears it
+  (snapshot reads v_angle+punchangle; C only freezes edict.angles). spawn consumes
+  PutClientInServer's fixangle.
+- `PF_traceline`'s `nomonsters` arg arrives as a bool from q1qc (0/1); a mod passing 2 would
+  be MOVE_MISSILE in C but MOVE_NOMONSTERS here. Retail QC uses FALSE/TRUE only.
+- `trace_plane_dist` in entity-box hits stays in the entity's local hull coordinates (C does
+  not add the entity origin to plane.dist); world/brush hits are world coordinates.
+- Point-size boxes: a point trace (mins=maxs=0) misses a zero-size box; a finite trace box
+  hits it (hull expansion). C's "points never interact" filter still skips zero-size touches
+  for sized passents.
+- `pointcontents` stays world-hull only (WinQuake); no brush/box contents sampling.
+- `makestatic` logs only; `changelevel` records `pending_changelevel` only; `checkclient`
+  omits PVS; `movetogoal` ignores the C OFS_RETURN write.
+- Not exercised end-to-end: MOVE_MISSILE in-game rockets/grenades (unit tested only),
+  explosions/T_RadiusDamage (uses `CanDamage` with nomonsters, i.e. world/BSP sight like C,
+  then findradius + T_Damage, which now works through boxes), monster-vs-monster pushing
+  during door push moves, WaterMove/waterjump, force_retouch.
+- e1m1 physics logs QC dprints: `walkmonster in wall at` for monsters placed in/at walls
+  (at least one monster_army), and `Bonus item fell out of level at` for an item whose
+  PlaceItem droptofloor misses (item model box/placement; a world point trace hits floor
+  there). Neither faults the server.
+- Collision/broadphase is flat scans (no area nodes/SV_MoveBounds); ~45 boxes/frame is fine.
+- Cvars keep 14 fields; sv_maxvelocity/edgefriction/sv_aim/cl_roll* are constants in
+  `bq_movevars`/`bq_aim`.
 
 ## Scars (blood 0.0.23)
 
-- **`move` is a keyword** (`use r#move`); `mv` is the local name of choice. Watch `move pack`
-  and `let mut` refusals (locals are mutable by default).
-- HostOps methods with the `mut v: Vm` handle can call `vm.execute(mut h, ...)` re-entrantly
-  (q1qc saves/restores frames, self/other); our callbacks do it from `bq_exec`. Helpers that
-  take `(mut vm: Vm, mut srv: Server)` are calleable from both host callbacks and frame code;
-  write `mut` at call sites (`bq_apply_cmd(mut g.vm, mut g.srv, cmd)`).
-- `v.execute(...)` restores self/other but NOT the `time` global; every callback site sets
-  `G.time = sv.time` (or the thinktime) explicitly, and `bq_sv_physics` ends with
-  `vm.set_time(srv.time)` so `vm.time` (ED_Alloc reuse/freetime) tracks sv.time.
-- `q1fs.sv_move` reports a world hit as `ent == 0`; "did it hit" is `fraction < 1 ||
-  startsolid`, not `ent != 0` (world is a valid impact target, e.g. missiles hitting floor).
-- In `bq_fly_move`/`bq_walk_move` edict fields are read/written directly (not through a
-  PlayerState copy) because touch/impact callbacks can run mid-move and must see current
-  origin/velocity; pilot's `air_move`/`water_move`/`check_stuck`/`check_water` are pure and
-  still reused via `bq_read_ps`.
-- `bq_sync_brush` temporary removal: while testing a pushed entity the pusher's solid is set
-  SOLID_NOT and it must leave `PhysWorld.brushes` (pilot clips every list entry regardless of
-  solid), then be re-added at its moved origin. `refresh_brush_entities` also runs once per
-  frame as a safety net.
-- `bq_link_edict` applies the FL_ITEM ±15 x/y expansion and the 1-unit pad; trigger overlap
-  relies on those boxes, and item pickup range comes from them.
-- Blood: `for ... else { false }` for searched loops (lint manual_for_else); annotate numeric
-  locals when `+=`/`|=` would leave the type open; `"${f32}"` for fx lines; `??` needs a
-  fallback; `Vec.truncate(n)` trims; `s[a..b].clone()` owns a slice.
-- `phys_tests` helpers must stay out of `boot_tests` names (`t_bq_*` only, `bq_` free fns).
-  `phys_tests` loads e1m1 five times (~2 s total).
-- Other lanes editing `pilot/`/`engine/`/`qc/` can transiently break whole-workspace check;
-  scoped `blood check`, `blood test -k "bq " game/boot_tests.blood game/phys_tests.blood`,
-  `blood lint` still work.
+- `move` is a keyword (`mv` local name); no `let mut`; annotate numeric locals before `+=`/`|=`.
+- HostOps with `mut v: Vm` can call `vm.execute(mut h, ...)` re-entrantly; helpers taking
+  `(mut vm: Vm, mut srv: Server)` work from callbacks and frame code; write `mut` at calls.
+- `vm.execute` restores self/other but not global `time`: set it at callback sites, and
+  `bq_sv_physics` ends with `vm.set_time(srv.time)`.
+- q1fs world hits are `ent == 0`; "hit" is `fraction < 1 || startsolid`.
+- Box hull quirks (C-mirrored): SV_HullForBox orients +axis planes at max on even nodes and
+  min on odd; grazing a *min* edge counts solid while a *max* edge grazes empty. plane_dist
+  is local ±hull extent (negated for -axis normals). Startsolid keeps fraction 1 and records
+  no plane; inside->outside clears allsolid/inopen but stays startsolid.
+- `sv_move_with_boxes` passent world (0) skips owner-0 boxes (C owner filter against world);
+  passent None has no filters. Missile ±15 applies only to FL_MONSTER boxes; world/brushes
+  always use the real trace box.
+- `bq_link_edict` also removes a non-SOLID_BSP edict from the brush list and vice versa via
+  `bq_sync_brush`/`bq_sync_box`; temporary pusher SOLID_NOT toggle must call `bq_sync_brush`
+  to leave/return the clip list (pilot clips every brush entry regardless of solid).
+- `for ... else { false }` for searched loops (lint); `Vec.truncate(n)` trims; `??` needs a
+  fallback; `"${f32}"` formats; `t_bq_*` test helpers, keep names unique in package.
+- Scoped checks while other lanes edit engine/pilot: `blood test -k "bq " game/...`,
+  `blood test pilot/phys_tests.blood pilot/phys_box_tests.blood`, `blood lint`.
