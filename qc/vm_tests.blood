@@ -1568,9 +1568,14 @@ priv struct TestGame {
     link_calls: u64 = 0
     linked: Vec<u64> = Vec.new<u64>()
     prints: Vec<str> = Vec.new<str>()
-    /// Requests a host method could not run re-entrantly (nested QC calls
-    /// are deferred to the driver, which drains this after execute returns).
+    /// Requests recorded for the driver to drain after execute returns.
     pending: Vec<u64> = Vec.new<u64>()
+    /// Inner QC function a nested-execute test arms (0 = do not nest).
+    nested_fn: u64 = 0
+    /// Return value of the last nested execute run from movetogoal.
+    nested_result: f32 = 0.0
+    /// Edict health read through the Vm handle during each nested call.
+    nested_reads: Vec<f32> = Vec.new<f32>()
 }
 
 impl HostOps for TestGame {
@@ -1591,15 +1596,26 @@ impl HostOps for TestGame {
         }
     }
 
-    fn link_edict(mut h: TestGame, edict: u64) {
+    fn link_edict(mut h: TestGame, mut v: Vm, edict: u64) {
+        let _ = v
         h.link_calls += 1
         h.linked.push(edict)
     }
 
-    fn movetogoal(mut h: TestGame, self_ed: u64, goal: u64, dist: f32) {
+    fn movetogoal(mut h: TestGame, mut v: Vm, self_ed: u64, goal: u64, dist: f32) {
         let _ = dist
-        // Deferred request: record it instead of calling back into the VM.
         h.pending.push(self_ed * 1000 + goal)
+        if h.nested_fn != 0 {
+            // Nested QC call from inside a host callback: reborrow self as
+            // the host and run Inner(2.0) on the same VM. execute saves and
+            // restores the outer call state, so this returns to our caller
+            // with its frame and self/other intact.
+            let inner = h.nested_fn
+            let r = v.execute(mut h, inner, 0, 0, [QcValue.Float(2.0)]) ?? QcResult { w0: 0, w1: 0, w2: 0, entity_size: 0 }
+            h.nested_result = r.as_float()
+            // The Vm handle also lets the callback read/write world state.
+            h.nested_reads.push(v.edict_float(goal, "health") ?? -1.0)
+        }
     }
 }
 
@@ -1679,6 +1695,62 @@ test "custom HostOps impl: mutating host state and a deferred request" {
     // the first one has returned (the VM is not re-entrant).
     let queued = game.pending[0]
     assert queued == 2003
+}
+
+test "nested QC call from a HostOps callback (re-entrant execute)" {
+    // Inner(x) = x * 3 + ++g_counter
+    // Outer(x): movetogoal(x) -> host callback runs Inner(2.0) nested -> return x
+    let m = Mini.std()
+    let f_health = m.add_field("health", EV_FLOAT.to_i32(), 1)
+    let f_goal = m.add_field("goalentity", EV_ENTITY.to_i32(), 1)
+    let _ = m.global_entity("self", 0)
+    let g_counter = m.global_f32("g_counter", 0.0)
+    let k1 = m.global_f32("k1", 1.0)
+    let k3 = m.global_f32("k3", 3.0)
+    let inner_p = m.alloc(1)
+    let inner_tmp = m.alloc(3)
+    let f_inner = m.add_fn("Inner")
+    m.set_parms(f_inner, inner_p, 1, 1, [1, 0, 0, 0, 0, 0, 0, 0])
+    m.begin(f_inner)
+    m.emit(OP_ADD_F, g_counter.to_i64(), k1.to_i64(), g_counter.to_i64())
+    m.emit(OP_MUL_F, inner_p.to_i64(), k3.to_i64(), inner_tmp.to_i64())
+    m.emit(OP_ADD_F, inner_tmp.to_i64(), g_counter.to_i64(), inner_tmp.to_i64())
+    m.emit(OP_RETURN, inner_tmp.to_i64(), 0, 0)
+    m.emit(OP_DONE, 0, 0, 0)
+    let mt_slot = m.slot_bits(m.add_builtin("movetogoal_b", BI_MOVETOGOAL).to_u32())
+    let outer_p = m.alloc(1)
+    let f_outer = m.add_fn("Outer")
+    m.set_parms(f_outer, outer_p, 1, 1, [1, 0, 0, 0, 0, 0, 0, 0])
+    m.begin(f_outer)
+    m.emit(OP_CALL1, mt_slot.to_i64(), 0, 0)
+    m.emit(OP_RETURN, outer_p.to_i64(), 0, 0)
+    m.emit(OP_DONE, 0, 0, 0)
+
+    let vm = Vm.new(mini_progs(m)?)
+    let game = TestGame { nested_fn: f_inner }
+    let e = vm.spawn_edict()?
+    let goal = vm.spawn_edict()?
+    vm.set_edict_edict(e, f_goal, goal)?
+    vm.set_edict_float(goal, f_health, 77.0)?
+    let r = vm.execute(mut game, f_outer, e, 0, [QcValue.Float(10.0)])?
+    // Outer's frame word (x) survived the nested execute and is returned.
+    assert r.as_float() == 10.0
+    // Inner ran on the shared VM: counter incremented, result = 2*3 + 1 = 7.
+    assert game.nested_result == 7.0
+    assert vm.global_float("g_counter")? == 1.0
+    // The callback read edict state through the Vm handle.
+    assert game.nested_reads.len() == 1
+    assert game.nested_reads[0] == 77.0
+    assert vm.frames.len() == 0
+    assert vm.xfunction == 0
+    assert game.pending[0] == e * 1000 + goal
+    // A second outer call nests again: counter 2, Inner = 8.
+    let r2 = vm.execute(mut game, f_outer, e, 0, [QcValue.Float(4.0)])?
+    assert r2.as_float() == 4.0
+    assert game.nested_result == 8.0
+    assert vm.global_float("g_counter")? == 2.0
+    assert game.nested_reads[1] == 77.0
+    assert vm.frames.len() == 0
 }
 
 //=============================================================================

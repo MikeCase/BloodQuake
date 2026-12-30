@@ -1134,21 +1134,88 @@ priv fn Vm.load_field_vec(v: Vm, raw: u32, fu: u64) -> Vec3 fails { VmError } {
 /// placed in OFS_PARM0... Reading/returning the value is via QcResult.
 /// `host` receives the world-dependent builtin callbacks as `mut` reference
 /// (`HostOps`, host.blood); anything it does not override takes the trait's
-/// safe default.
+/// safe default, and the world-dependent callbacks also get `mut v: Vm`.
 ///
 /// Mirrors PR_ExecuteProgram: runaway budget of 100000 statements per call,
 /// MAX_STACK_DEPTH 32 (error on the 32nd nested frame), LOCALSTACK_SIZE 2048
 /// saved local words, builtins dispatched when first_statement < 0.
-/// The call stack is cleared on entry, so a previous failure does not poison
-/// the next call; `xstatement`/`xfunction` keep pointing at the failure site
-/// until the next execute.
 ///
 /// CALL SITE: `vm.execute(mut host, func, self_edict, other_edict, args)`.
-/// Not re-entrant: `execute` clears the call stack on entry, and while it
-/// runs it holds both `vm` and `host` mutably, so a host callback cannot call
-/// `execute` again on the same VM. Defer nested QC calls (e.g. think/touch
-/// triggers) to a queue on the host and run them after execute returns.
+///
+/// RE-ENTRANT (host callbacks may call back into the VM): a HostOps method
+/// that received `mut v: Vm` can run another QC function with
+/// `v.execute(mut h, func, self, other, args)`. The wrapper below swaps in a
+/// fresh frame stack/localstack and saves xfunction/xstatement, runs the body
+/// (`execute_inner`), then restores the outer state before returning, so the
+/// outer loop keeps its frames, saved locals, function pointer and the
+/// `self`/`other` globals. Globals, edicts, the string table, `time`,
+/// `host_requests` and the rng are shared, which is the point. Trait methods cannot fail, so a host callback handles a
+/// nested failure itself (`match try v.execute(...) { .Ok(r) => .., .Err(e) => .. }`
+/// or `?? default`); the outer frame is intact either way. After the call
+/// returns, `xstatement`/`xfunction` again describe the outer call (at top
+/// level they keep pointing at the failing statement, or the last statement on
+/// success, until the next execute). Recursion depth through host callbacks is
+/// bounded only by the host's own native stack, not by MAX_STACK_DEPTH.
 pub fn Vm.execute<H: HostOps>(
+    mut v: Vm,
+    mut host: H,
+    func: u64,
+    self_edict: u64,
+    other_edict: u64,
+    args: [QcValue],
+) -> QcResult fails { VmError } {
+    // Save the outer call state: empty at top level, the outer frame(s) when a
+    // host callback runs a nested execute. Restored before returning on every
+    // path so a failure never poisons the outer (or next) call.
+    let nested = v.frames.len() > 0
+    let self_g = v.syms.self_g
+    let other_g = v.syms.other_g
+    // Outer self/other words (only put back for a nested call; a top-level
+    // execute leaves the globals stamped with its arguments, as before).
+    let saved_self = match self_g {
+        .Some(o) => v.gword(o.to_i64()) ?? 0,
+        .None => 0
+    }
+    let saved_other = match other_g {
+        .Some(o) => v.gword(o.to_i64()) ?? 0,
+        .None => 0
+    }
+    let saved_frames = std.mem.replace(mut v.frames, Vec.new<Frame>())
+    let saved_stack = std.mem.replace(mut v.localstack, Vec.new<i32>())
+    let saved_xfunction = v.xfunction
+    let saved_xstatement = v.xstatement
+    v.xfunction = 0
+    v.xstatement = 0
+    let res = try v.execute_inner(mut host, func, self_edict, other_edict, args)
+    v.frames = saved_frames
+    v.localstack = saved_stack
+    if nested {
+        // Report the outer call's position and self/other again, not the
+        // inner call's.
+        v.xfunction = saved_xfunction
+        v.xstatement = saved_xstatement
+        match self_g {
+            .Some(o) => {
+                let _ = v.set_gword(o.to_i64(), saved_self) ?? ()
+            }
+            .None => {}
+        }
+        match other_g {
+            .Some(o) => {
+                let _ = v.set_gword(o.to_i64(), saved_other) ?? ()
+            }
+            .None => {}
+        }
+    }
+    match res {
+        .Ok(r) => r,
+        .Err(e) => fail e,
+    }
+}
+
+/// Body of `execute` (see its docs): runs one QC call on the freshly swapped
+/// frame stack. Top-level and nested calls both land here.
+priv fn Vm.execute_inner<H: HostOps>(
     mut v: Vm,
     mut host: H,
     func: u64,
@@ -1171,10 +1238,6 @@ pub fn Vm.execute<H: HostOps>(
     if args.len() > MAX_PARMS {
         fail VmError.TooManyArgs
     }
-    v.frames.clear()
-    v.localstack.clear()
-    v.xfunction = 0
-    v.xstatement = 0
     let esz = v.entity_size()
 
     let self_g = v.syms.self_g

@@ -278,6 +278,44 @@ pub fn flush_pending(mut v: q1qc.Vm, mut s: Server) needs { std.sys.Fs, std.sys.
 }
 
 //=============================================================================
+// Inherent trace/pointcontents (no Vm handle)
+//=============================================================================
+
+/// SV_Move for a point hull: the body of HostOps.trace. Kept as an inherent
+/// method with the pre-Vm-handle signature so callers without a VM (boot
+/// tests) can trace directly; HostOps.trace forwards here. World only until
+/// PhysWorld.brushes is linked.
+pub fn Server.trace(mut h: Server, v1: q1qc.Vec3, v2: q1qc.Vec3, nomonsters: bool, ent: u64) -> q1qc.TraceResult {
+    let start = [v1.x, v1.y, v1.z]
+    let end = [v2.x, v2.y, v2.z]
+    let zero = [0.0f32, 0.0, 0.0]
+    let mt: i32 = if nomonsters { q1fs.MOVE_NOMONSTERS } else { q1fs.MOVE_NORMAL }
+    // SV_Move with a point hull: world first, then brush entities
+    // (PhysWorld.brushes is empty until the physics lane links them).
+    let t = q1fs.sv_move(h.phys, start, zero, zero, end, mt, .Some(ent))
+    h.stats.trace_requests += 1
+    q1qc.TraceResult {
+        allsolid: t.allsolid
+        startsolid: t.startsolid
+        fraction: t.fraction
+        endpos: bq_vec(t.endpos)
+        plane_normal: bq_vec(t.plane_normal)
+        plane_dist: t.plane_dist
+        inwater: t.inwater
+        inopen: t.inopen
+        ent: t.ent
+    }
+}
+
+/// SV_PointContents: the body of HostOps.pointcontents; the trait method
+/// forwards here after receiving the VM handle.
+pub fn Server.pointcontents(mut h: Server, point: q1qc.Vec3) -> f32 {
+    h.stats.pointcontents_requests += 1
+    let c = q1fs.point_contents(h.phys, [point.x, point.y, point.z])
+    c.to_f32()
+}
+
+//=============================================================================
 // HostOps for Server
 //=============================================================================
 
@@ -369,7 +407,7 @@ impl q1qc.HostOps for Server {
         }
     }
 
-    fn setmodel(mut h: Server, edict: u64, model: str) {
+    fn setmodel(mut h: Server, mut v: q1qc.Vm, edict: u64, model: str) {
         h.stats.setmodels += 1
         match h.find_model_slot(model) {
             .Some(slot) => {
@@ -386,39 +424,22 @@ impl q1qc.HostOps for Server {
         }
     }
 
-    fn link_edict(mut h: Server, edict: u64) {
+    fn link_edict(mut h: Server, mut v: q1qc.Vm, edict: u64) {
         let _ = edict
         h.stats.link_notifications += 1
     }
 
-    fn unlink_edict(mut h: Server, edict: u64) {
+    fn unlink_edict(mut h: Server, mut v: q1qc.Vm, edict: u64) {
         let _ = edict
         h.stats.unlink_notifications += 1
     }
 
-    fn trace(mut h: Server, v1: q1qc.Vec3, v2: q1qc.Vec3, nomonsters: bool, ent: u64) -> q1qc.TraceResult {
-        let start = [v1.x, v1.y, v1.z]
-        let end = [v2.x, v2.y, v2.z]
-        let zero = [0.0f32, 0.0, 0.0]
-        let mt: i32 = if nomonsters { q1fs.MOVE_NOMONSTERS } else { q1fs.MOVE_NORMAL }
-        // SV_Move with a point hull: world first, then brush entities
-        // (PhysWorld.brushes is empty until the physics lane links them).
-        let t = q1fs.sv_move(h.phys, start, zero, zero, end, mt, .Some(ent))
-        h.stats.trace_requests += 1
-        q1qc.TraceResult {
-            allsolid: t.allsolid
-            startsolid: t.startsolid
-            fraction: t.fraction
-            endpos: bq_vec(t.endpos)
-            plane_normal: bq_vec(t.plane_normal)
-            plane_dist: t.plane_dist
-            inwater: t.inwater
-            inopen: t.inopen
-            ent: t.ent
-        }
+    fn trace(mut h: Server, mut v: q1qc.Vm, v1: q1qc.Vec3, v2: q1qc.Vec3, nomonsters: bool, ent: u64) -> q1qc.TraceResult {
+        let _ = v
+        h.trace(v1, v2, nomonsters, ent)
     }
 
-    fn walkmove(mut h: Server, self_ed: u64, yaw: f32, dist: f32) -> f32 {
+    fn walkmove(mut h: Server, mut v: q1qc.Vm, self_ed: u64, yaw: f32, dist: f32) -> f32 {
         let _ = self_ed
         let _ = yaw
         let _ = dist
@@ -426,32 +447,31 @@ impl q1qc.HostOps for Server {
         0.0
     }
 
-    fn droptofloor(mut h: Server, edict: u64) -> q1qc.DropResult {
+    fn droptofloor(mut h: Server, mut v: q1qc.Vm, edict: u64) -> q1qc.DropResult {
         let _ = edict
         h.note_missing("droptofloor")
         q1qc.DropResult { hit: false, origin: q1qc.vec3_zero(), ground: 0 }
     }
 
-    fn checkbottom(mut h: Server, edict: u64) -> f32 {
+    fn checkbottom(mut h: Server, mut v: q1qc.Vm, edict: u64) -> f32 {
         let _ = edict
         h.note_missing("checkbottom")
         0.0
     }
 
-    fn pointcontents(mut h: Server, point: q1qc.Vec3) -> f32 {
-        h.stats.pointcontents_requests += 1
-        let c = q1fs.point_contents(h.phys, [point.x, point.y, point.z])
-        c.to_f32()
+    fn pointcontents(mut h: Server, mut v: q1qc.Vm, point: q1qc.Vec3) -> f32 {
+        let _ = v
+        h.pointcontents(point)
     }
 
-    fn aim(mut h: Server, edict: u64, speed: f32) -> Option<q1qc.Vec3> {
+    fn aim(mut h: Server, mut v: q1qc.Vm, edict: u64, speed: f32) -> Option<q1qc.Vec3> {
         let _ = edict
         let _ = speed
         h.note_missing("aim")
         .None
     }
 
-    fn checkclient(mut h: Server) -> u64 {
+    fn checkclient(mut h: Server, mut v: q1qc.Vm) -> u64 {
         match h.state {
             .Loading => {}
             .Active => h.note_missing("checkclient"),
@@ -467,7 +487,7 @@ impl q1qc.HostOps for Server {
         h.pending_changelevel = .Some(level.clone())
     }
 
-    fn makestatic(mut h: Server, modelindex: u64, frame: u64, colormap: u64, skin: u64, origin: q1qc.Vec3, angles: q1qc.Vec3) {
+    fn makestatic(mut h: Server, mut v: q1qc.Vm, modelindex: u64, frame: u64, colormap: u64, skin: u64, origin: q1qc.Vec3, angles: q1qc.Vec3) {
         h.stats.makestatic_requests += 1
         let line = "makestatic: model=${modelindex} frame=${frame} colormap=${colormap} skin=${skin} origin=${origin.x},${origin.y},${origin.z} angles=${angles.x},${angles.y},${angles.z}"
         h.fx.push(line)
@@ -479,7 +499,7 @@ impl q1qc.HostOps for Server {
         h.fx.push(line)
     }
 
-    fn movetogoal(mut h: Server, self_ed: u64, goal: u64, dist: f32) {
+    fn movetogoal(mut h: Server, mut v: q1qc.Vm, self_ed: u64, goal: u64, dist: f32) {
         let _ = self_ed
         let _ = goal
         let _ = dist

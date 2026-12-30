@@ -143,11 +143,14 @@ pub fn Vm.call_builtin<H: HostOps>(mut v: Vm, mut host: H, id: u64, argc: u64) -
 
 `HostOps` has one method per world-dependent builtin, every one with `mut h: Self`
 and a **safe default**, so `impl HostOps for Game` overrides only what it supports and
-its methods can mutate its own fields (timers, entity links, counters) — no globals,
-no capturing closures. `Host` (the old fn-pointer table) is kept as a ready-made
-HostOps with `Option<fn ...>` fields, counters and a print log.
+its methods can mutate its own state — no globals, no capturing closures. The 12
+edict/world-facing methods additionally take `mut v: Vm` right after the receiver, so
+a callback can read/write the VM (typed field/global helpers) and run nested QC
+functions (`v.execute(mut h, ...)`, see below). The value-only methods get no VM
+handle. `Host` (the old fn-pointer table) is kept as a ready-made HostOps with
+`Option<fn ...>` fields, counters and a print log; it ignores `v`.
 
-| HostOps method | default |
+| HostOps method (`v` = `mut v: Vm` first arg; `h` is the receiver) | default |
 |---|---|
 | `print(kind, client, text)` | drop text |
 | `sound(edict, channel, sample, volume, attn)` | no-op |
@@ -158,20 +161,26 @@ HostOps with `Option<fn ...>` fields, counters and a print log.
 | `cvar(name) -> f32` | 0.0 |
 | `cvar_set(name, value)` | no-op |
 | `precache(kind, name)` | no-op (VM already updated `precache_models`/`precache_sounds`) |
-| `setmodel(edict, model)` | no-op (VM already set `model`/`modelindex`) |
-| `link_edict(edict)` / `unlink_edict(edict)` | no-op notifications |
-| `trace(v1, v2, nomonsters, ent) -> TraceResult` | fraction 1, endpos = v2, normal (0,0,1), ent world |
-| `walkmove(self, yaw, dist) -> f32` | 0.0 |
-| `droptofloor(edict) -> DropResult` | hit=false |
-| `checkbottom(edict) -> f32` | 0.0 |
-| `pointcontents(point) -> f32` | 0.0 |
-| `aim(edict, speed) -> Option<Vec3>` | `.None` -> VM answers with `v_forward` |
-| `checkclient() -> u64` | 0 (world) |
+| `setmodel(v, edict, model)` | no-op (VM already set `model`/`modelindex`) |
+| `link_edict(v, edict)` / `unlink_edict(v, edict)` | no-op notifications |
+| `trace(v, v1, v2, nomonsters, ent) -> TraceResult` | fraction 1, endpos = v2, normal (0,0,1), ent world |
+| `walkmove(v, self, yaw, dist) -> f32` | 0.0 |
+| `droptofloor(v, edict) -> DropResult` | hit=false |
+| `checkbottom(v, edict) -> f32` | 0.0 |
+| `pointcontents(v, point) -> f32` | 0.0 |
+| `aim(v, edict, speed) -> Option<Vec3>` | `.None` -> VM answers with `v_forward` |
+| `checkclient(v) -> u64` | 0 (world) |
 | `changelevel(level)` | no-op |
-| `makestatic(modelindex, frame, colormap, skin, origin, angles)` | no-op (VM frees edict after) |
+| `makestatic(v, modelindex, frame, colormap, skin, origin, angles)` | no-op (VM frees edict after) |
 | `write_message(dest MSG_*, kind WRITE_*, num, text)` | no-op |
-| `movetogoal(self, goal, dist)` | no-op |
+| `movetogoal(v, self, goal, dist)` | no-op |
 | `on_break()` | no-op |
+
+Methods WITH the VM handle (`mut v: Vm` right after `mut h: Self`): setmodel,
+link_edict, unlink_edict, trace, walkmove, droptofloor, checkbottom, pointcontents,
+aim, checkclient, makestatic, movetogoal. Methods WITHOUT it: print, sound, particle,
+ambientsound, lightstyle, stuffcmd, localcmd, cvar, cvar_set, precache, changelevel,
+write_message, on_break.
 
 Kinds (`PRINT_BPRINT/SPRINT/CENTERPRINT/DPRINT/EPRINT/COREDUMP/ERROR/WARNING`,
 `WRITE_*`, `MSG_*`, `PRECACHE_*`), `TraceResult` and `DropResult` live in host.blood.
@@ -182,15 +191,15 @@ Counting: `Vm.host_requests` counts every host-dependent builtin call — the `h
 bridges in builtins.blood bump it before calling the HostOps method. `link_edict`/
 `unlink_edict` are notifications and are not counted. `Host`'s `impl HostOps` counts
 its own `requests` (same set of calls) and `missing` (callback field was `.None`);
-the VM no longer has `host_missing`, `host`, `set_host`, `clear_host` or logging
-state. `Host` owns the print log (`log_enabled`, `log`) used by tests; the VM itself
-only calls `host.print(...)`.
+the VM has no `host_missing`, `host`, `set_host`, `clear_host` or logging state.
+`Host` owns the print log (`log_enabled`, `log`) used by tests; the VM itself only
+calls `host.print(...)`.
 
 Builtins that fail with `ScriptError` (`error`, `objerror`, `setmodel` no-precache,
 `PR_CheckEmptyString`, precache overflow, `WriteDest`, `Parm 0 not a client`, ...)
 emit `PRINT_ERROR` through the host first. `unlink_edict` fires in the remove,
 objerror and makestatic builtins just before `free_edict`; `free_edict` itself is
-now pure VM state (an embedder calling it directly unlinks first if it tracks links).
+pure VM state (an embedder calling it directly unlinks first if it tracks links).
 
 Pure builtins (never touch the host, never counted): makevectors, setsize (math +
 fields), spawn, remove, find, findradius, normalize, vlen, vectoyaw, vectoangles,
@@ -199,20 +208,51 @@ precache_file(2), setspawnparms. Precache tables live in the VM so setmodel /
 ambientsound checks work before the host is involved; a duplicate precache returns
 before calling `precache`.
 
-### Nested QC calls from a host callback: NOT supported — defer them
+### Nested QC calls from a host callback: supported (re-entrant execute)
 
-`execute` holds `vm` and `host` mutably for the whole run and a HostOps method only
-sees `&mut self` (the host), so it has no handle on the VM to call `execute` again.
-The VM is also not re-entrant by construction: `execute` clears `frames`/
-`localstack` on entry and stores its call stack on the `Vm`, so a re-entrant execute
-on the same VM would clobber the outer frame. A host callback therefore cannot run
-another QC function synchronously. Pattern (demonstrated by `TestGame` in
-`vm_tests.blood`): record the request on the host (e.g. `pending` queue) and let the
-driver drain it with fresh `vm.execute(mut host, ...)` calls after the current call
-returns. Think/touch/use functions are invoked from game code between `execute`
-calls rather than from inside builtins, so that is the natural shape; a future
-synchronous nested-call feature would need execute to save/restore the frame stack
-and a host API that passes the VM back in.
+A HostOps method that received `mut v: Vm` can run another QC function
+synchronously:
+
+```blood
+fn movetogoal(mut h: Game, mut v: Vm, self_ed: u64, goal: u64, dist: f32) {
+    let inner = h.pending_think            // copy host fields out first
+    let r = v.execute(mut h, inner, 0, 0, [QcValue.Float(2.0)])
+        ?? QcResult { w0: 0, w1: 0, w2: 0, entity_size: 0 }
+    h.last_think = r.as_float()
+    h.goal_health = v.edict_float(goal, "health") ?? -1.0
+}
+```
+
+`Vm.execute` is a thin wrapper around `execute_inner`: it swaps in a fresh
+`frames`/`localstack` (`std.mem.replace`), saves `xfunction`/`xstatement` and the
+outer `self`/`other` global words, runs the inner call, then restores all of it
+before returning. The outer loop therefore keeps its frame words, saved locals,
+function pointer, `self`/`other` and (on failure) its failing-site position. Without
+this save/restore a nested call wiped the frame stack and the outer OP_RETURN failed
+with `LocalsOverflow`; the nested test in vm_tests.blood (`Outer(x)` CALLs
+movetogoal, `TestGame.movetogoal` runs `Inner(2.0)`, `Outer` returns x) exercises
+both the restored frame and the shared VM state (Inner bumps a global that Outer's
+caller reads afterwards).
+
+Caveats:
+- Shared: globals (including `self`/`other`, which are stamped for the inner call
+  and restored afterwards), edicts, string table, `time`, rng, `host_requests`, the
+  `trace` flag. One VM, one world.
+- Failure handling: HostOps methods have no `fails` row, so the callback must handle
+  the inner `VmError` itself (`match try v.execute(...) { .Ok(r) => .., .Err(e) => .. }`
+  or `?? default`). The outer frame state is restored whether the inner call
+  succeeded or failed. `xstatement`/`xfunction` describe the outer call again once
+  the nested execute has returned (the inner failing site is not kept).
+- Budgets: each execute call has its own 100000-statement runaway budget and its own
+  MAX_STACK_DEPTH 32 / LOCALSTACK_SIZE 2048. Recursion depth across nested
+  host-callback executes is bounded only by the host's native stack.
+- Inside the callback `v` and `h` are distinct locals, so `v.execute(mut h, ...)`
+  reborrows cleanly. If a host field is also an argument, copy it to a local first
+  (`let inner = h.nested_fn`) so the call site does not read `h` while `mut h` is
+  reserved.
+- Deferring via a host queue (driver drains with fresh `vm.execute(mut host, ...)`
+  calls after the outer execute returns) still works and avoids unbounded
+  re-entrancy; `TestGame.pending` keeps doing that alongside the nested call.
 
 ## Retail progs.dat (PAK0.PAK, 413,116 bytes) — numbers tests assert
 
@@ -280,6 +320,22 @@ Actually executed (tests in `vm_tests.blood`):
   fail on pilot files (a transient `pilot/*_tmp.blood` once broke the load; retry);
   `blood check progs.blood vm.blood builtins.blood host.blood progs_tests.blood
   vm_tests.blood` from `qc/` scopes the check.
+- VM handle in host callbacks (second follow-up): the 12 edict/world methods take
+  `mut v: Vm` after the receiver. Bridges on `Vm` (`h_trace`, `h_setmodel`, ...) pass
+  `mut v` (their own receiver reborrow) into `h.trace(mut v, ...)`; direct calls in
+  builtins (`h.link_edict(mut v, e)`) have `v` and `h` as separate locals.
+  `std.mem.replace(mut v.frames, Vec.new<Frame>())` swaps and returns the old Vec;
+  execute saves/restores frames, localstack, xfunction/xstatement and self/other for
+  nested calls (`nested = saved_frames.len() > 0`; top level keeps its post-run
+  xstatement semantics).
+- Inherent struct methods are top-level `fn S.m(...)` (Blood has no `impl S {}`
+  blocks) and shadow same-named trait methods on dot calls. `game/server.blood` now
+  keeps the real body in inherent `Server.trace(mut h, v1, v2, nomonsters, ent)` /
+  `Server.pointcontents(mut h, point)` (4-/1-arg callers such as boot_tests keep
+  working) and `impl HostOps for Server` forwards with the `v` handle ignored.
+  Inside the trait method `h.trace(v1, v2, ...)` resolves to the inherent one.
+- 33 qc tests now (added the nested-execute test); TestGame gained `nested_fn`,
+  `nested_result`, `nested_reads` and its `link_edict`/`movetogoal` take `mut v: Vm`.
 - Host refactor (follow-up): tests construct `let host = Host {}` at the top of each
   test and pass `mut host` to every `execute`; `Host` fields are mutated directly
   (`host.cvar = .Some(...)`, `host.log_enabled = true`) instead of `vm.set_host`;

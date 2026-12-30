@@ -7,11 +7,22 @@
 // no capturing closures. Every method takes `mut h: Self` so an implementation
 // can mutate itself (timers, links, entity lists, counters).
 //
+// VM handle: the world-dependent methods (setmodel, link_edict, unlink_edict,
+// trace, walkmove, droptofloor, checkbottom, pointcontents, aim, checkclient,
+// makestatic, movetogoal) take `mut v: Vm` right after the receiver, so a
+// callback can read/write edicts and globals (v.edict_float, v.gfield, ...)
+// and even run another QC function with `v.execute(mut h, func, self, other,
+// args)`; execute saves/restores the outer call state, so nested calls work.
+// The value-only methods (print, sound, particle, ambientsound, lightstyle,
+// stuffcmd, localcmd, cvar, cvar_set, precache, changelevel, write_message,
+// on_break) get no VM handle.
+//
 // Counting: `Vm.host_requests` counts every host-dependent builtin call; the VM
 // bumps it before calling the HostOps method. `link_edict`/`unlink_edict` are
 // optional notifications and are NOT counted. `Host` (below) is the ready-made
 // fn-pointer table: `impl HostOps for Host` calls the pointer or falls back to
-// the trait's safe default, counting `requests` and `missing` for its caller.
+// the trait's safe default, counting `requests` and `missing` for its caller;
+// it ignores the `v` handle.
 //
 // `aim` is the one method whose default is computed by the VM: returning
 // `.None` makes the builtin answer with `v_forward` (C's no-target result).
@@ -119,19 +130,19 @@ pub trait HostOps {
     /// setmodel(edict, model): resolve the model (sv.models[i], bounds via
     /// SetMinMaxSize). The VM already set the model string offset and
     /// modelindex fields.
-    fn setmodel(mut h: Self, edict: u64, model: str) {}
+    fn setmodel(mut h: Self, mut v: Vm, edict: u64, model: str) {}
 
     /// SV_LinkEdict notification from setorigin/setsize. Optional; not counted
     /// in request/missing totals.
-    fn link_edict(mut h: Self, edict: u64) {}
+    fn link_edict(mut h: Self, mut v: Vm, edict: u64) {}
 
     /// SV_UnlinkEdict notification from remove/objerror/makestatic. Optional;
     /// not counted.
-    fn unlink_edict(mut h: Self, edict: u64) {}
+    fn unlink_edict(mut h: Self, mut v: Vm, edict: u64) {}
 
     /// trace(v1, v2, nomonsters, ent) -> TraceResult (SV_Move, bbox-less).
     /// Default: clear path — fraction 1, endpos = v2, normal (0,0,1), ent = world.
-    fn trace(mut h: Self, v1: Vec3, v2: Vec3, nomonsters: bool, ent: u64) -> TraceResult {
+    fn trace(mut h: Self, mut v: Vm, v1: Vec3, v2: Vec3, nomonsters: bool, ent: u64) -> TraceResult {
         TraceResult {
             allsolid: false
             startsolid: false
@@ -146,33 +157,33 @@ pub trait HostOps {
     }
 
     /// walkmove(self, yaw, dist) -> SV_movestep result. Default 0.0.
-    fn walkmove(mut h: Self, self_ed: u64, yaw: f32, dist: f32) -> f32 {
+    fn walkmove(mut h: Self, mut v: Vm, self_ed: u64, yaw: f32, dist: f32) -> f32 {
         0.0
     }
 
     /// droptofloor(self) -> DropResult. Default: miss.
-    fn droptofloor(mut h: Self, edict: u64) -> DropResult {
+    fn droptofloor(mut h: Self, mut v: Vm, edict: u64) -> DropResult {
         DropResult { hit: false, origin: vec3_zero(), ground: 0 }
     }
 
     /// checkbottom(edict) -> SV_CheckBottom. Default 0.0.
-    fn checkbottom(mut h: Self, edict: u64) -> f32 {
+    fn checkbottom(mut h: Self, mut v: Vm, edict: u64) -> f32 {
         0.0
     }
 
     /// pointcontents(point) -> SV_PointContents. Default 0.0 (CONTENTS_EMPTY).
-    fn pointcontents(mut h: Self, point: Vec3) -> f32 {
+    fn pointcontents(mut h: Self, mut v: Vm, point: Vec3) -> f32 {
         0.0
     }
 
     /// aim(edict, missilespeed) -> fire direction. `.None` (the default) makes
     /// the VM answer with v_forward, C's no-target result.
-    fn aim(mut h: Self, edict: u64, speed: f32) -> Option<Vec3> {
+    fn aim(mut h: Self, mut v: Vm, edict: u64, speed: f32) -> Option<Vec3> {
         .None
     }
 
     /// checkclient() -> edict number. Default 0 (world).
-    fn checkclient(mut h: Self) -> u64 {
+    fn checkclient(mut h: Self, mut v: Vm) -> u64 {
         0
     }
 
@@ -182,7 +193,7 @@ pub trait HostOps {
     /// makestatic(modelindex, frame, colormap, skin, origin, angles): write
     /// the svc_spawnstatic signon message. The VM unlinks and frees the edict
     /// afterwards.
-    fn makestatic(mut h: Self, modelindex: u64, frame: u64, colormap: u64, skin: u64, origin: Vec3, angles: Vec3) {}
+    fn makestatic(mut h: Self, mut v: Vm, modelindex: u64, frame: u64, colormap: u64, skin: u64, origin: Vec3, angles: Vec3) {}
 
     /// write_message(dest MSG_*, kind WRITE_*, number, text): WriteByte ..
     /// WriteString. `number` is the float arg, the edict number for
@@ -190,7 +201,7 @@ pub trait HostOps {
     fn write_message(mut h: Self, dest: u64, kind: u64, num: f32, text: str) {}
 
     /// movetogoal(self, goal, dist): SV_MoveToGoal (#67).
-    fn movetogoal(mut h: Self, self_ed: u64, goal: u64, dist: f32) {}
+    fn movetogoal(mut h: Self, mut v: Vm, self_ed: u64, goal: u64, dist: f32) {}
 
     /// break() (#6): debugger break. Default no-op.
     fn on_break(mut h: Self) {}
@@ -352,7 +363,7 @@ impl HostOps for Host {
         }
     }
 
-    fn setmodel(mut h: Host, edict: u64, model: str) {
+    fn setmodel(mut h: Host, mut v: Vm, edict: u64, model: str) {
         h.requests += 1
         match h.setmodel {
             .Some(f) => f(edict, model),
@@ -360,21 +371,21 @@ impl HostOps for Host {
         }
     }
 
-    fn link_edict(mut h: Host, edict: u64) {
+    fn link_edict(mut h: Host, mut v: Vm, edict: u64) {
         match h.link_edict {
             .Some(f) => f(edict),
             .None => {}
         }
     }
 
-    fn unlink_edict(mut h: Host, edict: u64) {
+    fn unlink_edict(mut h: Host, mut v: Vm, edict: u64) {
         match h.unlink_edict {
             .Some(f) => f(edict),
             .None => {}
         }
     }
 
-    fn trace(mut h: Host, v1: Vec3, v2: Vec3, nomonsters: bool, ent: u64) -> TraceResult {
+    fn trace(mut h: Host, mut v: Vm, v1: Vec3, v2: Vec3, nomonsters: bool, ent: u64) -> TraceResult {
         h.requests += 1
         match h.trace {
             .Some(f) => f(v1, v2, nomonsters, ent),
@@ -395,7 +406,7 @@ impl HostOps for Host {
         }
     }
 
-    fn walkmove(mut h: Host, self_ed: u64, yaw: f32, dist: f32) -> f32 {
+    fn walkmove(mut h: Host, mut v: Vm, self_ed: u64, yaw: f32, dist: f32) -> f32 {
         h.requests += 1
         match h.walkmove {
             .Some(f) => f(self_ed, yaw, dist),
@@ -403,7 +414,7 @@ impl HostOps for Host {
         }
     }
 
-    fn droptofloor(mut h: Host, edict: u64) -> DropResult {
+    fn droptofloor(mut h: Host, mut v: Vm, edict: u64) -> DropResult {
         h.requests += 1
         match h.droptofloor {
             .Some(f) => f(edict),
@@ -414,7 +425,7 @@ impl HostOps for Host {
         }
     }
 
-    fn checkbottom(mut h: Host, edict: u64) -> f32 {
+    fn checkbottom(mut h: Host, mut v: Vm, edict: u64) -> f32 {
         h.requests += 1
         match h.checkbottom {
             .Some(f) => f(edict),
@@ -422,7 +433,7 @@ impl HostOps for Host {
         }
     }
 
-    fn pointcontents(mut h: Host, point: Vec3) -> f32 {
+    fn pointcontents(mut h: Host, mut v: Vm, point: Vec3) -> f32 {
         h.requests += 1
         match h.pointcontents {
             .Some(f) => f(point),
@@ -430,7 +441,7 @@ impl HostOps for Host {
         }
     }
 
-    fn aim(mut h: Host, edict: u64, speed: f32) -> Option<Vec3> {
+    fn aim(mut h: Host, mut v: Vm, edict: u64, speed: f32) -> Option<Vec3> {
         h.requests += 1
         match h.aim {
             .Some(f) => .Some(f(edict, speed)),
@@ -438,7 +449,7 @@ impl HostOps for Host {
         }
     }
 
-    fn checkclient(mut h: Host) -> u64 {
+    fn checkclient(mut h: Host, mut v: Vm) -> u64 {
         h.requests += 1
         match h.checkclient {
             .Some(f) => f(),
@@ -454,7 +465,7 @@ impl HostOps for Host {
         }
     }
 
-    fn makestatic(mut h: Host, modelindex: u64, frame: u64, colormap: u64, skin: u64, origin: Vec3, angles: Vec3) {
+    fn makestatic(mut h: Host, mut v: Vm, modelindex: u64, frame: u64, colormap: u64, skin: u64, origin: Vec3, angles: Vec3) {
         h.requests += 1
         match h.makestatic {
             .Some(f) => f(modelindex, frame, colormap, skin, origin, angles),
@@ -470,7 +481,7 @@ impl HostOps for Host {
         }
     }
 
-    fn movetogoal(mut h: Host, self_ed: u64, goal: u64, dist: f32) {
+    fn movetogoal(mut h: Host, mut v: Vm, self_ed: u64, goal: u64, dist: f32) {
         h.requests += 1
         match h.movetogoal {
             .Some(f) => f(self_ed, goal, dist),

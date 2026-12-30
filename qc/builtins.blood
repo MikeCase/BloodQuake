@@ -382,42 +382,42 @@ priv fn Vm.h_precache<H: HostOps>(mut v: Vm, mut h: H, kind: u64, name: str) {
 
 priv fn Vm.h_setmodel<H: HostOps>(mut v: Vm, mut h: H, edict: u64, model: str) {
     v.host_requests += 1
-    h.setmodel(edict, model)
+    h.setmodel(mut v, edict, model)
 }
 
 priv fn Vm.h_trace<H: HostOps>(mut v: Vm, mut h: H, v1: Vec3, v2: Vec3, nomonsters: bool, ent: u64) -> TraceResult {
     v.host_requests += 1
-    h.trace(v1, v2, nomonsters, ent)
+    h.trace(mut v, v1, v2, nomonsters, ent)
 }
 
 priv fn Vm.h_walkmove<H: HostOps>(mut v: Vm, mut h: H, self_ed: u64, yaw: f32, dist: f32) -> f32 {
     v.host_requests += 1
-    h.walkmove(self_ed, yaw, dist)
+    h.walkmove(mut v, self_ed, yaw, dist)
 }
 
 priv fn Vm.h_droptofloor<H: HostOps>(mut v: Vm, mut h: H, edict: u64) -> DropResult {
     v.host_requests += 1
-    h.droptofloor(edict)
+    h.droptofloor(mut v, edict)
 }
 
 priv fn Vm.h_checkbottom<H: HostOps>(mut v: Vm, mut h: H, edict: u64) -> f32 {
     v.host_requests += 1
-    h.checkbottom(edict)
+    h.checkbottom(mut v, edict)
 }
 
 priv fn Vm.h_pointcontents<H: HostOps>(mut v: Vm, mut h: H, point: Vec3) -> f32 {
     v.host_requests += 1
-    h.pointcontents(point)
+    h.pointcontents(mut v, point)
 }
 
 priv fn Vm.h_aim<H: HostOps>(mut v: Vm, mut h: H, edict: u64, speed: f32) -> Option<Vec3> {
     v.host_requests += 1
-    h.aim(edict, speed)
+    h.aim(mut v, edict, speed)
 }
 
 priv fn Vm.h_checkclient<H: HostOps>(mut v: Vm, mut h: H) -> u64 {
     v.host_requests += 1
-    h.checkclient()
+    h.checkclient(mut v)
 }
 
 priv fn Vm.h_changelevel<H: HostOps>(mut v: Vm, mut h: H, level: str) {
@@ -436,7 +436,7 @@ priv fn Vm.h_makestatic<H: HostOps>(
     angles: Vec3,
 ) {
     v.host_requests += 1
-    h.makestatic(modelindex, frame, colormap, skin, origin, angles)
+    h.makestatic(mut v, modelindex, frame, colormap, skin, origin, angles)
 }
 
 priv fn Vm.h_write_message<H: HostOps>(mut v: Vm, mut h: H, dest: u64, kind: u64, num: f32, text: str) {
@@ -446,7 +446,7 @@ priv fn Vm.h_write_message<H: HostOps>(mut v: Vm, mut h: H, dest: u64, kind: u64
 
 priv fn Vm.h_movetogoal<H: HostOps>(mut v: Vm, mut h: H, self_ed: u64, goal: u64, dist: f32) {
     v.host_requests += 1
-    h.movetogoal(self_ed, goal, dist)
+    h.movetogoal(mut v, self_ed, goal, dist)
 }
 
 priv fn Vm.h_break<H: HostOps>(mut v: Vm, mut h: H) {
@@ -571,7 +571,7 @@ priv fn Vm.bi_setorigin<H: HostOps>(mut v: Vm, mut h: H) -> () fails { VmError }
         .None => { fail VmError.MissingField }
     }
     v.set_edict_vec(e, f_origin, org)?
-    h.link_edict(e)
+    h.link_edict(mut v, e)
 }
 
 priv fn Vm.bi_setmodel<H: HostOps>(mut v: Vm, mut h: H) -> () fails { VmError } {
@@ -626,7 +626,7 @@ priv fn Vm.bi_setsize<H: HostOps>(mut v: Vm, mut h: H) -> () fails { VmError } {
     v.set_edict_vec(e, f_mins, mn)?
     v.set_edict_vec(e, f_maxs, mx)?
     v.set_edict_vec(e, f_size, vec3_sub(mx, mn))?
-    h.link_edict(e)
+    h.link_edict(mut v, e)
 }
 
 priv fn Vm.bi_random(mut v: Vm) -> () fails { VmError } {
@@ -670,7 +670,7 @@ priv fn Vm.bi_error<H: HostOps>(mut v: Vm, mut h: H, obj: i32, argc: u64) -> () 
     if obj != 0 {
         // PF_objerror frees self before Host_Error (ED_Free unlinks first).
         let ed = v.self_edict()?
-        h.unlink_edict(ed)
+        h.unlink_edict(mut v, ed)
         let _ = v.free_edict(ed) ?? ()
     }
     fail VmError.ScriptError
@@ -730,7 +730,7 @@ priv fn Vm.bi_spawn(mut v: Vm) -> () fails { VmError } {
 priv fn Vm.bi_remove<H: HostOps>(mut v: Vm, mut h: H) -> () fails { VmError } {
     let e = v.parm_edict(0)?
     // ED_Free: SV_UnlinkEdict first (host notification), then the field clear.
-    h.unlink_edict(e)
+    h.unlink_edict(mut v, e)
     v.free_edict(e)?
 }
 
@@ -1245,7 +1245,7 @@ priv fn Vm.bi_makestatic<H: HostOps>(mut v: Vm, mut h: H) -> () fails { VmError 
     let angles = v.get_edict_vec(ent, f_angles)?
     v.h_makestatic(mut h, idx, frame, colormap, skin, origin, angles)
     // ED_Free(ent): unlink notification, then the field clear.
-    h.unlink_edict(ent)
+    h.unlink_edict(mut v, ent)
     v.free_edict(ent)?
 }
 
