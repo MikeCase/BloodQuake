@@ -1,0 +1,573 @@
+// server.blood — headless Quake server state and the q1qc HostOps bridge.
+//
+// `Server` owns every non-VM piece of server state: the filesystem, the model
+// store, the physics world (BSP + brush list), cvars, precache tables, logs,
+// the resolved field/global tables and the host-request stats. The `Vm` stays
+// separate and is passed to `vm.execute(mut server, ...)`; the Game wrapper
+// (spawn.blood) holds the pair.
+//
+// Precache slot convention (deviation from C's 1-based sv.model_precache):
+// `model_precache` / `model_ids` mirror `vm.precache_models` index for index:
+// slot 0 is the world map (seeded with Vm.add_precached_model), then `*1`..
+// `*N-1` submodels, then whatever worldspawn/entities precache. q1qc's
+// PF_setmodel writes that same index into `edict.modelindex` before calling
+// HostOps.setmodel, and a HostOps method gets no Vm handle to rewrite it, so
+// the VM's index IS the modelindex; `model_for_modelindex(idx)` maps it.
+//
+// HostOps methods carry no `needs`, so anything needing std.sys.Fs/Stdio
+// (ModelStore.load_named) cannot run inside a callback. `precache` and
+// `setmodel` queue work (`pending_models`, `pending_setmodels`); the driver
+// drains it after each execute with `flush_pending(vm, mut srv)` which has
+// the capabilities. Checked `ModelStore.info`/`sv_move`/`point_contents` are
+// pure and run inline.
+//
+// Unimplemented builtins (log to `missing_ops`, counted in stats.unimplemented):
+//   droptofloor, checkbottom, walkmove, movetogoal (need the edict's
+//   origin/mins/maxs, which the HostOps signature does not pass),
+//   aim, checkclient while active. trace and pointcontents are real, world
+//   only (PhysWorld.brushes is empty until the physics lane links brush
+//   entities).
+
+namespace bqgame
+
+// SPAWNFLAG_NOT_* from quakedef.h (entity spawnflags bits).
+pub const SPAWNFLAG_NOT_EASY: i32 = 256
+pub const SPAWNFLAG_NOT_MEDIUM: i32 = 512
+pub const SPAWNFLAG_NOT_HARD: i32 = 1024
+pub const SPAWNFLAG_NOT_DEATHMATCH: i32 = 2048
+
+/// Quake player edict number (world is 0, single client slot is 1).
+pub const PLAYER_EDICT: u64 = 1
+pub const NUM_SPAWN_PARMS_HOST: u64 = 16
+
+//=============================================================================
+// Cvars
+//=============================================================================
+
+/// The server-side cvar table WinQuake registers with these defaults.
+@derive(Copy)
+pub struct Cvars {
+    pub skill: f32 = 1.0
+    pub deathmatch: f32 = 0.0
+    pub coop: f32 = 0.0
+    pub teamplay: f32 = 0.0
+    pub nomonsters: f32 = 0.0
+    pub sv_gravity: f32 = 800.0
+    pub sv_friction: f32 = 4.0
+    pub sv_stopspeed: f32 = 100.0
+    pub sv_accelerate: f32 = 10.0
+    pub sv_maxspeed: f32 = 320.0
+    pub sv_waterfriction: f32 = 1.0
+    pub sv_wateraccelerate: f32 = 10.0
+    pub sv_idealpitchscale: f32 = 0.8
+    pub sv_nostep: f32 = 0.0
+}
+
+pub fn Cvars.new() -> Cvars {
+    Cvars {}
+}
+
+/// Value of cvar `name`, or None for an unknown name.
+pub fn Cvars.get(c: Cvars, name: str) -> Option<f32> {
+    if name == "skill" { return .Some(c.skill) }
+    if name == "deathmatch" { return .Some(c.deathmatch) }
+    if name == "coop" { return .Some(c.coop) }
+    if name == "teamplay" { return .Some(c.teamplay) }
+    if name == "nomonsters" { return .Some(c.nomonsters) }
+    if name == "sv_gravity" { return .Some(c.sv_gravity) }
+    if name == "sv_friction" { return .Some(c.sv_friction) }
+    if name == "sv_stopspeed" { return .Some(c.sv_stopspeed) }
+    if name == "sv_accelerate" { return .Some(c.sv_accelerate) }
+    if name == "sv_maxspeed" { return .Some(c.sv_maxspeed) }
+    if name == "sv_waterfriction" { return .Some(c.sv_waterfriction) }
+    if name == "sv_wateraccelerate" { return .Some(c.sv_wateraccelerate) }
+    if name == "sv_idealpitchscale" { return .Some(c.sv_idealpitchscale) }
+    if name == "sv_nostep" { return .Some(c.sv_nostep) }
+    .None
+}
+
+/// Set cvar `name`; false when the name is not in the table.
+pub fn Cvars.set(mut c: Cvars, name: str, value: f32) -> bool {
+    if name == "skill" { c.skill = value; return true }
+    if name == "deathmatch" { c.deathmatch = value; return true }
+    if name == "coop" { c.coop = value; return true }
+    if name == "teamplay" { c.teamplay = value; return true }
+    if name == "nomonsters" { c.nomonsters = value; return true }
+    if name == "sv_gravity" { c.sv_gravity = value; return true }
+    if name == "sv_friction" { c.sv_friction = value; return true }
+    if name == "sv_stopspeed" { c.sv_stopspeed = value; return true }
+    if name == "sv_accelerate" { c.sv_accelerate = value; return true }
+    if name == "sv_maxspeed" { c.sv_maxspeed = value; return true }
+    if name == "sv_waterfriction" { c.sv_waterfriction = value; return true }
+    if name == "sv_wateraccelerate" { c.sv_wateraccelerate = value; return true }
+    if name == "sv_idealpitchscale" { c.sv_idealpitchscale = value; return true }
+    if name == "sv_nostep" { c.sv_nostep = value; return true }
+    false
+}
+
+//=============================================================================
+// Server state
+//=============================================================================
+
+/// ss_loading / ss_active (WinQuake server_state_t).
+@derive(Copy, Eq, Show)
+pub enum ServerState {
+    Loading
+    Active
+}
+
+pub struct Stats {
+    pub entities_parsed: u64 = 0
+    pub entities_spawned: u64 = 0
+    pub entities_inhibited: u64 = 0
+    pub no_classname: u64 = 0
+    pub no_spawn_fn: u64 = 0
+    pub spawn_failed: u64 = 0
+    pub prints: u64 = 0
+    pub precache_models: u64 = 0
+    pub precache_sounds: u64 = 0
+    pub models_loaded: u64 = 0
+    pub setmodels: u64 = 0
+    pub bounds_applied: u64 = 0
+    pub cvar_requests: u64 = 0
+    pub cvar_set_requests: u64 = 0
+    pub unknown_cvars: u64 = 0
+    pub sound_requests: u64 = 0
+    pub particle_requests: u64 = 0
+    pub ambient_requests: u64 = 0
+    pub lightstyle_requests: u64 = 0
+    pub stuffcmd_requests: u64 = 0
+    pub localcmd_requests: u64 = 0
+    pub trace_requests: u64 = 0
+    pub pointcontents_requests: u64 = 0
+    pub changelevel_requests: u64 = 0
+    pub makestatic_requests: u64 = 0
+    pub write_requests: u64 = 0
+    pub break_requests: u64 = 0
+    pub link_notifications: u64 = 0
+    pub unlink_notifications: u64 = 0
+    pub unimplemented: u64 = 0
+}
+
+/// Model queued by HostOps.precache (loaded in flush_pending).
+pub struct PendingModel {
+    pub slot: u64
+    pub name: str
+}
+
+/// setmodel queued by HostOps.setmodel; flush_pending writes mins/maxs/size.
+@derive(Copy)
+pub struct PendingSetModel {
+    pub edict: u64
+    pub slot: u64
+}
+
+pub struct Server {
+    pub fs: q1fs.Fs
+    pub models: q1fs.ModelStore
+    pub phys: q1fs.PhysWorld
+    pub cvars: Cvars
+    pub fields: Fields
+    pub g: G
+    pub funcs: Funcs
+    pub model_precache: Vec<str>
+    pub model_ids: Vec<q1fs.ModelId>
+    pub sound_precache: Vec<str>
+    /// Level name (e.g. "e1m1"), the global `mapname`.
+    pub map_name: str
+    /// "maps/<name>.bsp", model_precache[0].
+    pub map_path: str
+    pub world_model: q1fs.ModelId
+    pub num_submodels: u64
+    /// sv.time, starts at 1.0 during load.
+    pub time: f32
+    pub state: ServerState
+    pub pending_changelevel: Option<str> = .None
+    /// Any spawn-time fault (VmError logged, setmodel miss, ...).
+    pub faulted: bool = false
+    /// True once the worldspawn spawn function ran cleanly.
+    pub world_ok: bool = false
+    pub current_skill: i32 = 1
+    pub stats: Stats
+    /// print() output, trailing newlines stripped.
+    pub log: Vec<str> = Vec.new<str>()
+    /// sound/ambient/particle/lightstyle/stuffcmd/makestatic/write lines.
+    pub fx: Vec<str> = Vec.new<str>()
+    /// One entry per unimplemented host callback invocation ("droptofloor", ...).
+    pub missing_ops: Vec<str> = Vec.new<str>()
+    /// client_t.spawn_parms (parm1..16 after SetNewParms).
+    pub spawn_parms: Vec<f32> = Vec.new<f32>()
+    pub pending_models: Vec<PendingModel> = Vec.new<PendingModel>()
+    pub pending_setmodels: Vec<PendingSetModel> = Vec.new<PendingSetModel>()
+    /// SV_LinkEdict solid list placeholder (physics lane fills it).
+    pub solid_list: Vec<u64> = Vec.new<u64>()
+}
+
+priv fn zero_model_id() -> q1fs.ModelId {
+    let z: q1fs.ModelId = 0
+    z
+}
+
+pub fn Server.model_for_modelindex(s: Server, idx: u64) -> q1fs.ModelId {
+    if idx < s.model_ids.len() {
+        return s.model_ids[idx]
+    }
+    zero_model_id()
+}
+
+/// Precache slot of `name` (exact byte match), or None.
+pub fn Server.find_model_slot(s: Server, name: str) -> Option<u64> {
+    for i in 0..s.model_precache.len() {
+        if s.model_precache[i] == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn Server.has_model(s: Server, name: str) -> bool {
+    match s.find_model_slot(name) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn Server.note_missing(mut s: Server, op: str) {
+    let line = "unimplemented: "
+    line.push(op)
+    s.stats.unimplemented += 1
+    s.missing_ops.push(op.clone())
+    s.fx.push(line)
+}
+
+/// Drain queued precache loads. Needs std.sys.Fs/Stdio because
+/// ModelStore.load_named does; call from the driver, never a HostOps method.
+pub fn Server.flush_models(mut s: Server) needs { std.sys.Fs, std.sys.Stdio } {
+    let n = s.pending_models.len()
+    for i in 0..n {
+        let slot = s.pending_models[i].slot
+        let name = s.pending_models[i].name.clone()
+        if slot < s.model_ids.len() && s.model_ids[slot] == zero_model_id() {
+            let id = s.models.load_named(mut s.fs, name)
+            s.model_ids[slot] = id
+            s.stats.models_loaded += 1
+        }
+    }
+    s.pending_models.clear()
+}
+
+/// Driver-side drain after each vm.execute: loads queued models, then writes
+/// mins/maxs/size for each queued setmodel from ModelStore.info.
+pub fn flush_pending(mut v: q1qc.Vm, mut s: Server) needs { std.sys.Fs, std.sys.Stdio } {
+    s.flush_models()
+    let n = s.pending_setmodels.len()
+    for i in 0..n {
+        let ed = s.pending_setmodels[i].edict
+        let slot = s.pending_setmodels[i].slot
+        let id = s.model_for_modelindex(slot)
+        let info = s.models.info(id)
+        let mins = [info.mins[0], info.mins[1], info.mins[2]]
+        let maxs = [info.maxs[0], info.maxs[1], info.maxs[2]]
+        let size = [maxs[0] - mins[0], maxs[1] - mins[1], maxs[2] - mins[2]]
+        let _ = v.set_edict_vec(ed, s.fields.mins, bq_vec(mins)) ?? ()
+        let _ = v.set_edict_vec(ed, s.fields.maxs, bq_vec(maxs)) ?? ()
+        let _ = v.set_edict_vec(ed, s.fields.size, bq_vec(size)) ?? ()
+        s.stats.bounds_applied += 1
+    }
+    s.pending_setmodels.clear()
+}
+
+//=============================================================================
+// HostOps for Server
+//=============================================================================
+
+impl q1qc.HostOps for Server {
+    fn print(mut h: Server, kind: u64, client: u64, text: str) {
+        let _ = kind
+        let _ = client
+        let n0 = text.len()
+        let n = n0
+        while n > 0 && text.byte(n - 1) == '\n' {
+            n -= 1
+        }
+        let t = text[0..n].clone()
+        h.log.push(t)
+        h.stats.prints += 1
+    }
+
+    fn sound(mut h: Server, edict: u64, channel: u64, sample: str, volume: u64, attenuation: f32) {
+        h.stats.sound_requests += 1
+        let line = "sound: edict=${edict} chan=${channel} sample=${sample} vol=${volume} attn=${attenuation}"
+        h.fx.push(line)
+    }
+
+    fn particle(mut h: Server, origin: q1qc.Vec3, dir: q1qc.Vec3, color: f32, count: f32) {
+        h.stats.particle_requests += 1
+        let line = "particle: origin=${origin.x},${origin.y},${origin.z} dir=${dir.x},${dir.y},${dir.z} color=${color} count=${count}"
+        h.fx.push(line)
+    }
+
+    fn ambientsound(mut h: Server, pos: q1qc.Vec3, sample: str, volume: f32, attenuation: f32) {
+        h.stats.ambient_requests += 1
+        let line = "ambient: pos=${pos.x},${pos.y},${pos.z} sample=${sample} vol=${volume} attn=${attenuation}"
+        h.fx.push(line)
+    }
+
+    fn lightstyle(mut h: Server, style: u64, value: str) {
+        h.stats.lightstyle_requests += 1
+        let line = "lightstyle: style=${style} value=${value}"
+        h.fx.push(line)
+    }
+
+    fn stuffcmd(mut h: Server, client: u64, cmd: str) {
+        h.stats.stuffcmd_requests += 1
+        let line = "stuffcmd: client=${client} cmd=${cmd}"
+        h.fx.push(line)
+    }
+
+    fn localcmd(mut h: Server, cmd: str) {
+        h.stats.localcmd_requests += 1
+        let line = "localcmd: "
+        line.push(cmd)
+        h.fx.push(line)
+    }
+
+    fn cvar(mut h: Server, name: str) -> f32 {
+        h.stats.cvar_requests += 1
+        match h.cvars.get(name) {
+            .Some(v) => v,
+            .None => {
+                h.stats.unknown_cvars += 1
+                let line = "cvar: unknown "
+                line.push(name)
+                h.fx.push(line)
+                0.0
+            }
+        }
+    }
+
+    fn cvar_set(mut h: Server, name: str, value: str) {
+        h.stats.cvar_set_requests += 1
+        let x = bq_parse_f32(value)
+        if !h.cvars.set(name, x) {
+            let line = "cvar_set: unknown "
+            line.push(name)
+            h.fx.push(line)
+        }
+    }
+
+    fn precache(mut h: Server, kind: u64, name: str) {
+        if kind == q1qc.PRECACHE_MODEL {
+            h.stats.precache_models += 1
+            let slot = h.model_precache.len()
+            h.model_precache.push(name.clone())
+            h.model_ids.push(zero_model_id())
+            h.pending_models.push(PendingModel { slot, name: name.clone() })
+        } else if kind == q1qc.PRECACHE_SOUND {
+            h.stats.precache_sounds += 1
+            h.sound_precache.push(name.clone())
+        }
+    }
+
+    fn setmodel(mut h: Server, edict: u64, model: str) {
+        h.stats.setmodels += 1
+        match h.find_model_slot(model) {
+            .Some(slot) => {
+                h.pending_setmodels.push(PendingSetModel { edict, slot })
+            }
+            .None => {
+                // C: PR_RunError("no precache: %s"); q1qc already rejected
+                // unknown models in PF_setmodel, so this is defensive.
+                h.faulted = true
+                let line = "setmodel: no precache: "
+                line.push(model)
+                h.fx.push(line)
+            }
+        }
+    }
+
+    fn link_edict(mut h: Server, edict: u64) {
+        let _ = edict
+        h.stats.link_notifications += 1
+    }
+
+    fn unlink_edict(mut h: Server, edict: u64) {
+        let _ = edict
+        h.stats.unlink_notifications += 1
+    }
+
+    fn trace(mut h: Server, v1: q1qc.Vec3, v2: q1qc.Vec3, nomonsters: bool, ent: u64) -> q1qc.TraceResult {
+        let start = [v1.x, v1.y, v1.z]
+        let end = [v2.x, v2.y, v2.z]
+        let zero = [0.0f32, 0.0, 0.0]
+        let mt: i32 = if nomonsters { q1fs.MOVE_NOMONSTERS } else { q1fs.MOVE_NORMAL }
+        // SV_Move with a point hull: world first, then brush entities
+        // (PhysWorld.brushes is empty until the physics lane links them).
+        let t = q1fs.sv_move(h.phys, start, zero, zero, end, mt, .Some(ent))
+        h.stats.trace_requests += 1
+        q1qc.TraceResult {
+            allsolid: t.allsolid
+            startsolid: t.startsolid
+            fraction: t.fraction
+            endpos: bq_vec(t.endpos)
+            plane_normal: bq_vec(t.plane_normal)
+            plane_dist: t.plane_dist
+            inwater: t.inwater
+            inopen: t.inopen
+            ent: t.ent
+        }
+    }
+
+    fn walkmove(mut h: Server, self_ed: u64, yaw: f32, dist: f32) -> f32 {
+        let _ = self_ed
+        let _ = yaw
+        let _ = dist
+        h.note_missing("walkmove")
+        0.0
+    }
+
+    fn droptofloor(mut h: Server, edict: u64) -> q1qc.DropResult {
+        let _ = edict
+        h.note_missing("droptofloor")
+        q1qc.DropResult { hit: false, origin: q1qc.vec3_zero(), ground: 0 }
+    }
+
+    fn checkbottom(mut h: Server, edict: u64) -> f32 {
+        let _ = edict
+        h.note_missing("checkbottom")
+        0.0
+    }
+
+    fn pointcontents(mut h: Server, point: q1qc.Vec3) -> f32 {
+        h.stats.pointcontents_requests += 1
+        let c = q1fs.point_contents(h.phys, [point.x, point.y, point.z])
+        c.to_f32()
+    }
+
+    fn aim(mut h: Server, edict: u64, speed: f32) -> Option<q1qc.Vec3> {
+        let _ = edict
+        let _ = speed
+        h.note_missing("aim")
+        .None
+    }
+
+    fn checkclient(mut h: Server) -> u64 {
+        match h.state {
+            .Loading => {}
+            .Active => h.note_missing("checkclient"),
+        }
+        0
+    }
+
+    fn changelevel(mut h: Server, level: str) {
+        h.stats.changelevel_requests += 1
+        let line = "changelevel: "
+        line.push(level)
+        h.fx.push(line)
+        h.pending_changelevel = .Some(level.clone())
+    }
+
+    fn makestatic(mut h: Server, modelindex: u64, frame: u64, colormap: u64, skin: u64, origin: q1qc.Vec3, angles: q1qc.Vec3) {
+        h.stats.makestatic_requests += 1
+        let line = "makestatic: model=${modelindex} frame=${frame} colormap=${colormap} skin=${skin} origin=${origin.x},${origin.y},${origin.z} angles=${angles.x},${angles.y},${angles.z}"
+        h.fx.push(line)
+    }
+
+    fn write_message(mut h: Server, dest: u64, kind: u64, num: f32, text: str) {
+        h.stats.write_requests += 1
+        let line = "write: dest=${dest} kind=${kind} num=${num} text=${text}"
+        h.fx.push(line)
+    }
+
+    fn movetogoal(mut h: Server, self_ed: u64, goal: u64, dist: f32) {
+        let _ = self_ed
+        let _ = goal
+        let _ = dist
+        h.note_missing("movetogoal")
+    }
+
+    fn on_break(mut h: Server) {
+        h.stats.break_requests += 1
+        let line = "break"
+        h.fx.push(line)
+    }
+}
+
+//=============================================================================
+// Filesystem / pack helpers (same probing as engine/world_scene.blood)
+//=============================================================================
+
+pub fn is_pak_path(path: str) -> bool {
+    if path.len() < 4 {
+        return false
+    }
+    let start = path.len() - 4
+    if path.byte(start) != '.' {
+        return false
+    }
+    let c1 = bq_lower_byte(path.byte(start + 1))
+    let c2 = bq_lower_byte(path.byte(start + 2))
+    let c3 = bq_lower_byte(path.byte(start + 3))
+    c1 == 'p' && c2 == 'a' && c3 == 'k'
+}
+
+priv fn bq_lower_byte(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+/// Populate `fs` from `target`: a single `.pak`, or an id1 directory with
+/// lowercase or uppercase `pakN.pak` probes (retail Linux Steam installs have
+/// PAK0.PAK, which Fs.add_game_dir does not find). Returns packs loaded.
+pub fn load_packs_into(mut fs: q1fs.Fs, target: str) -> u64 needs { std.sys.Fs } fails { q1fs.FsError, std.sys.IoError } {
+    if is_pak_path(target) {
+        match q1fs.com_load_pack_file(target)? {
+            .Some(pack) => {
+                fs.add_pack(move pack)
+            }
+            .None => {}
+        }
+        return fs.num_packs()
+    }
+
+    fs.add_game_dir(target)?
+    if fs.num_packs() > 0 {
+        return fs.num_packs()
+    }
+
+    loop (i: u64 = 0) {
+        let lower = target.clone()
+        lower.push("/pak")
+        lower.push_u64(i)
+        lower.push(".pak")
+        let upper = target.clone()
+        upper.push("/PAK")
+        upper.push_u64(i)
+        upper.push(".PAK")
+        let found = false
+        match q1fs.com_load_pack_file(lower)? {
+            .Some(pack) => {
+                fs.add_pack(move pack)
+                found = true
+            }
+            .None => {}
+        }
+        match q1fs.com_load_pack_file(upper)? {
+            .Some(pack) => {
+                fs.add_pack(move pack)
+                found = true
+            }
+            .None => {}
+        }
+        if !found {
+            break
+        }
+        continue(i + 1)
+    }
+    fs.num_packs()
+}
+
+pub fn open_fs(target: str) -> q1fs.Fs needs { std.sys.Fs } fails { q1fs.FsError, std.sys.IoError } {
+    let fs = q1fs.Fs.new(4 * 1024 * 1024)
+    let _packs = load_packs_into(mut fs, target)?
+    fs
+}

@@ -1,0 +1,450 @@
+// fields.blood — QuakeC edict field / global offsets for the game server.
+//
+// Resolved once when progs.dat loads, from Progs.field_offset /
+// Progs.global_index / Progs.function_index. A missing name fails the boot
+// loudly with FieldsError instead of silently reading word 0.
+//
+// Layout mirrors WinQuake:
+//   Fields = word offsets inside one edict record (entvars_t fielddefs; the
+//            same numbers the VM's EV_FIELD globals hold).
+//   G      = word offsets into the progs globals (globalvars_t + QC globals
+//            like skill, framecount; `parm1..16` is one contiguous run
+//            starting at parm1_g).
+//   Funcs  = function indices for the entry points the server calls itself
+//            (in WinQuake these are function-valued globals).
+//
+// Typed accessors wrap the checked q1qc.Vm reads/writes by offset so game
+// code never touches raw words for floats/vectors/strings/edicts/functions.
+
+namespace bqgame
+
+@derive(Show)
+pub enum FieldsError {
+    MissingField(str)
+    MissingGlobal(str)
+    MissingFunction(str)
+}
+
+//=============================================================================
+// Edict field offsets (entvars_t)
+//=============================================================================
+
+pub struct Fields {
+    pub modelindex: u64
+    pub absmin: u64
+    pub absmax: u64
+    pub ltime: u64
+    pub movetype: u64
+    pub solid: u64
+    pub origin: u64
+    pub oldorigin: u64
+    pub velocity: u64
+    pub angles: u64
+    pub avelocity: u64
+    pub punchangle: u64
+    pub classname: u64
+    pub model: u64
+    pub frame: u64
+    pub skin: u64
+    pub effects: u64
+    pub mins: u64
+    pub maxs: u64
+    pub size: u64
+    pub touch: u64
+    pub use: u64
+    pub think: u64
+    pub blocked: u64
+    pub nextthink: u64
+    pub groundentity: u64
+    pub health: u64
+    pub frags: u64
+    pub weapon: u64
+    pub weaponmodel: u64
+    pub weaponframe: u64
+    pub currentammo: u64
+    pub ammo_shells: u64
+    pub ammo_nails: u64
+    pub ammo_rockets: u64
+    pub ammo_cells: u64
+    pub items: u64
+    pub takedamage: u64
+    pub chain: u64
+    pub deadflag: u64
+    pub view_ofs: u64
+    pub button0: u64
+    pub button1: u64
+    pub button2: u64
+    pub impulse: u64
+    pub fixangle: u64
+    pub v_angle: u64
+    pub idealpitch: u64
+    pub netname: u64
+    pub enemy: u64
+    pub flags: u64
+    pub colormap: u64
+    pub team: u64
+    pub max_health: u64
+    pub teleport_time: u64
+    pub armortype: u64
+    pub armorvalue: u64
+    pub waterlevel: u64
+    pub watertype: u64
+    pub ideal_yaw: u64
+    pub yaw_speed: u64
+    pub aiment: u64
+    pub goalentity: u64
+    pub spawnflags: u64
+    pub target: u64
+    pub targetname: u64
+    pub dmg_take: u64
+    pub dmg_save: u64
+    pub dmg_inflictor: u64
+    pub owner: u64
+    pub movedir: u64
+    pub message: u64
+    pub sounds: u64
+    pub noise: u64
+    pub noise1: u64
+    pub noise2: u64
+    pub noise3: u64
+}
+
+priv fn bq_field(p: q1qc.Progs, name: str) -> u64 fails { FieldsError } {
+    match p.field_offset(name) {
+        .Some(o) => o,
+        .None => fail FieldsError.MissingField(name.clone()),
+    }
+}
+
+/// Resolve every entvars_t field name used by the server.
+pub fn Fields.resolve(p: q1qc.Progs) -> Fields fails { FieldsError } {
+    Fields {
+        modelindex: bq_field(p, "modelindex")?
+        absmin: bq_field(p, "absmin")?
+        absmax: bq_field(p, "absmax")?
+        ltime: bq_field(p, "ltime")?
+        movetype: bq_field(p, "movetype")?
+        solid: bq_field(p, "solid")?
+        origin: bq_field(p, "origin")?
+        oldorigin: bq_field(p, "oldorigin")?
+        velocity: bq_field(p, "velocity")?
+        angles: bq_field(p, "angles")?
+        avelocity: bq_field(p, "avelocity")?
+        punchangle: bq_field(p, "punchangle")?
+        classname: bq_field(p, "classname")?
+        model: bq_field(p, "model")?
+        frame: bq_field(p, "frame")?
+        skin: bq_field(p, "skin")?
+        effects: bq_field(p, "effects")?
+        mins: bq_field(p, "mins")?
+        maxs: bq_field(p, "maxs")?
+        size: bq_field(p, "size")?
+        touch: bq_field(p, "touch")?
+        use: bq_field(p, "use")?
+        think: bq_field(p, "think")?
+        blocked: bq_field(p, "blocked")?
+        nextthink: bq_field(p, "nextthink")?
+        groundentity: bq_field(p, "groundentity")?
+        health: bq_field(p, "health")?
+        frags: bq_field(p, "frags")?
+        weapon: bq_field(p, "weapon")?
+        weaponmodel: bq_field(p, "weaponmodel")?
+        weaponframe: bq_field(p, "weaponframe")?
+        currentammo: bq_field(p, "currentammo")?
+        ammo_shells: bq_field(p, "ammo_shells")?
+        ammo_nails: bq_field(p, "ammo_nails")?
+        ammo_rockets: bq_field(p, "ammo_rockets")?
+        ammo_cells: bq_field(p, "ammo_cells")?
+        items: bq_field(p, "items")?
+        takedamage: bq_field(p, "takedamage")?
+        chain: bq_field(p, "chain")?
+        deadflag: bq_field(p, "deadflag")?
+        view_ofs: bq_field(p, "view_ofs")?
+        button0: bq_field(p, "button0")?
+        button1: bq_field(p, "button1")?
+        button2: bq_field(p, "button2")?
+        impulse: bq_field(p, "impulse")?
+        fixangle: bq_field(p, "fixangle")?
+        v_angle: bq_field(p, "v_angle")?
+        idealpitch: bq_field(p, "idealpitch")?
+        netname: bq_field(p, "netname")?
+        enemy: bq_field(p, "enemy")?
+        flags: bq_field(p, "flags")?
+        colormap: bq_field(p, "colormap")?
+        team: bq_field(p, "team")?
+        max_health: bq_field(p, "max_health")?
+        teleport_time: bq_field(p, "teleport_time")?
+        armortype: bq_field(p, "armortype")?
+        armorvalue: bq_field(p, "armorvalue")?
+        waterlevel: bq_field(p, "waterlevel")?
+        watertype: bq_field(p, "watertype")?
+        ideal_yaw: bq_field(p, "ideal_yaw")?
+        yaw_speed: bq_field(p, "yaw_speed")?
+        aiment: bq_field(p, "aiment")?
+        goalentity: bq_field(p, "goalentity")?
+        spawnflags: bq_field(p, "spawnflags")?
+        target: bq_field(p, "target")?
+        targetname: bq_field(p, "targetname")?
+        dmg_take: bq_field(p, "dmg_take")?
+        dmg_save: bq_field(p, "dmg_save")?
+        dmg_inflictor: bq_field(p, "dmg_inflictor")?
+        owner: bq_field(p, "owner")?
+        movedir: bq_field(p, "movedir")?
+        message: bq_field(p, "message")?
+        sounds: bq_field(p, "sounds")?
+        noise: bq_field(p, "noise")?
+        noise1: bq_field(p, "noise1")?
+        noise2: bq_field(p, "noise2")?
+        noise3: bq_field(p, "noise3")?
+    }
+}
+
+//=============================================================================
+// Globals
+//=============================================================================
+
+/// `_g` suffix keeps `self`/`world`/`time` from colliding with keywords or
+/// the struct's own method names.
+pub struct G {
+    pub self_g: u64
+    pub other_g: u64
+    pub world_g: u64
+    pub time_g: u64
+    pub frametime_g: u64
+    pub mapname_g: u64
+    pub skill_g: u64
+    pub deathmatch_g: u64
+    pub coop_g: u64
+    pub teamplay_g: u64
+    pub serverflags_g: u64
+    pub total_secrets_g: u64
+    pub total_monsters_g: u64
+    pub found_secrets_g: u64
+    pub killed_monsters_g: u64
+    pub parm1_g: u64
+    pub v_forward_g: u64
+    pub v_up_g: u64
+    pub v_right_g: u64
+    pub trace_allsolid_g: u64
+    pub trace_startsolid_g: u64
+    pub trace_fraction_g: u64
+    pub trace_endpos_g: u64
+    pub trace_plane_normal_g: u64
+    pub trace_plane_dist_g: u64
+    pub trace_ent_g: u64
+    pub trace_inopen_g: u64
+    pub trace_inwater_g: u64
+    pub msg_entity_g: u64
+}
+
+priv fn bq_global(p: q1qc.Progs, name: str) -> u64 fails { FieldsError } {
+    match p.global_index(name) {
+        .Some(o) => o,
+        .None => fail FieldsError.MissingGlobal(name.clone()),
+    }
+}
+
+/// Resolve the globals the server reads/writes directly.
+pub fn G.resolve(p: q1qc.Progs) -> G fails { FieldsError } {
+    G {
+        self_g: bq_global(p, "self")?
+        other_g: bq_global(p, "other")?
+        world_g: bq_global(p, "world")?
+        time_g: bq_global(p, "time")?
+        frametime_g: bq_global(p, "frametime")?
+        mapname_g: bq_global(p, "mapname")?
+        skill_g: bq_global(p, "skill")?
+        deathmatch_g: bq_global(p, "deathmatch")?
+        coop_g: bq_global(p, "coop")?
+        teamplay_g: bq_global(p, "teamplay")?
+        serverflags_g: bq_global(p, "serverflags")?
+        total_secrets_g: bq_global(p, "total_secrets")?
+        total_monsters_g: bq_global(p, "total_monsters")?
+        found_secrets_g: bq_global(p, "found_secrets")?
+        killed_monsters_g: bq_global(p, "killed_monsters")?
+        parm1_g: bq_global(p, "parm1")?
+        v_forward_g: bq_global(p, "v_forward")?
+        v_up_g: bq_global(p, "v_up")?
+        v_right_g: bq_global(p, "v_right")?
+        trace_allsolid_g: bq_global(p, "trace_allsolid")?
+        trace_startsolid_g: bq_global(p, "trace_startsolid")?
+        trace_fraction_g: bq_global(p, "trace_fraction")?
+        trace_endpos_g: bq_global(p, "trace_endpos")?
+        trace_plane_normal_g: bq_global(p, "trace_plane_normal")?
+        trace_plane_dist_g: bq_global(p, "trace_plane_dist")?
+        trace_ent_g: bq_global(p, "trace_ent")?
+        trace_inopen_g: bq_global(p, "trace_inopen")?
+        trace_inwater_g: bq_global(p, "trace_inwater")?
+        msg_entity_g: bq_global(p, "msg_entity")?
+    }
+}
+
+//=============================================================================
+// Function indices (function-valued globals in globalvars_t)
+//=============================================================================
+
+pub struct Funcs {
+    pub main: u64
+    pub start_frame: u64
+    pub player_pre_think: u64
+    pub player_post_think: u64
+    pub client_kill: u64
+    pub client_connect: u64
+    pub put_client_in_server: u64
+    pub client_disconnect: u64
+    pub set_new_parms: u64
+    pub set_change_parms: u64
+}
+
+priv fn bq_func(p: q1qc.Progs, name: str) -> u64 fails { FieldsError } {
+    match p.function_index(name) {
+        .Some(i) => i,
+        .None => fail FieldsError.MissingFunction(name.clone()),
+    }
+}
+
+pub fn Funcs.resolve(p: q1qc.Progs) -> Funcs fails { FieldsError } {
+    Funcs {
+        main: bq_func(p, "main")?
+        start_frame: bq_func(p, "StartFrame")?
+        player_pre_think: bq_func(p, "PlayerPreThink")?
+        player_post_think: bq_func(p, "PlayerPostThink")?
+        client_kill: bq_func(p, "ClientKill")?
+        client_connect: bq_func(p, "ClientConnect")?
+        put_client_in_server: bq_func(p, "PutClientInServer")?
+        client_disconnect: bq_func(p, "ClientDisconnect")?
+        set_new_parms: bq_func(p, "SetNewParms")?
+        set_change_parms: bq_func(p, "SetChangeParms")?
+    }
+}
+
+//=============================================================================
+// Typed accessors by resolved offset
+//=============================================================================
+
+pub fn Fields.get_f32(f: Fields, v: q1qc.Vm, ed: u64, ofs: u64) -> f32 fails { q1qc.VmError } {
+    let _ = f
+    v.get_edict_float(ed, ofs)?
+}
+
+pub fn Fields.get_i32(f: Fields, v: q1qc.Vm, ed: u64, ofs: u64) -> i32 fails { q1qc.VmError } {
+    let _ = f
+    v.get_edict_int(ed, ofs)?
+}
+
+pub fn Fields.get_vec3(f: Fields, v: q1qc.Vm, ed: u64, ofs: u64) -> q1qc.Vec3 fails { q1qc.VmError } {
+    let _ = f
+    v.get_edict_vec(ed, ofs)?
+}
+
+pub fn Fields.get_edict(f: Fields, v: q1qc.Vm, ed: u64, ofs: u64) -> u64 fails { q1qc.VmError } {
+    let _ = f
+    v.get_edict_edict(ed, ofs)?
+}
+
+pub fn Fields.get_str_ofs(f: Fields, v: q1qc.Vm, ed: u64, ofs: u64) -> u64 fails { q1qc.VmError } {
+    let _ = f
+    v.get_edict_string_ofs(ed, ofs)?
+}
+
+pub fn Fields.get_func(f: Fields, v: q1qc.Vm, ed: u64, ofs: u64) -> u64 fails { q1qc.VmError } {
+    let _ = f
+    v.get_edict_func(ed, ofs)?
+}
+
+pub fn Fields.set_f32(f: Fields, mut v: q1qc.Vm, ed: u64, ofs: u64, x: f32) -> () fails { q1qc.VmError } {
+    let _ = f
+    v.set_edict_float(ed, ofs, x)?
+}
+
+pub fn Fields.set_i32(f: Fields, mut v: q1qc.Vm, ed: u64, ofs: u64, x: i32) -> () fails { q1qc.VmError } {
+    let _ = f
+    v.set_edict_int(ed, ofs, x)?
+}
+
+pub fn Fields.set_vec3(f: Fields, mut v: q1qc.Vm, ed: u64, ofs: u64, val: q1qc.Vec3) -> () fails { q1qc.VmError } {
+    let _ = f
+    v.set_edict_vec(ed, ofs, val)?
+}
+
+pub fn Fields.set_edict(f: Fields, mut v: q1qc.Vm, ed: u64, ofs: u64, target: u64) -> () fails { q1qc.VmError } {
+    let _ = f
+    v.set_edict_edict(ed, ofs, target)?
+}
+
+pub fn Fields.set_str_ofs(f: Fields, mut v: q1qc.Vm, ed: u64, ofs: u64, str_ofs: u64) -> () fails { q1qc.VmError } {
+    let _ = f
+    v.set_edict_string_ofs(ed, ofs, str_ofs)?
+}
+
+pub fn Fields.set_func(f: Fields, mut v: q1qc.Vm, ed: u64, ofs: u64, fi: u64) -> () fails { q1qc.VmError } {
+    let _ = f
+    v.set_edict_func(ed, ofs, fi)?
+}
+
+pub fn G.get_f32(g: G, v: q1qc.Vm, ofs: u64) -> f32 fails { q1qc.VmError } {
+    let _ = g
+    v.gf32(ofs.to_i64())?
+}
+
+pub fn G.get_vec3(g: G, v: q1qc.Vm, ofs: u64) -> q1qc.Vec3 fails { q1qc.VmError } {
+    let _ = g
+    v.gvec(ofs.to_i64())?
+}
+
+pub fn G.get_str_ofs(g: G, v: q1qc.Vm, ofs: u64) -> u64 fails { q1qc.VmError } {
+    let _ = g
+    v.gword(ofs.to_i64())?.to_u64()
+}
+
+pub fn G.get_func(g: G, v: q1qc.Vm, ofs: u64) -> u64 fails { q1qc.VmError } {
+    let _ = g
+    v.gword(ofs.to_i64())?.to_u64()
+}
+
+pub fn G.get_edict(g: G, v: q1qc.Vm, ofs: u64) -> u64 fails { q1qc.VmError } {
+    let _ = g
+    let raw = v.gword(ofs.to_i64())?.to_u64()
+    v.edict_from_offset(raw)?
+}
+
+pub fn G.set_f32(g: G, mut v: q1qc.Vm, ofs: u64, x: f32) -> () fails { q1qc.VmError } {
+    let _ = g
+    v.set_gf32(ofs.to_i64(), x)?
+}
+
+pub fn G.set_str_ofs(g: G, mut v: q1qc.Vm, ofs: u64, str_ofs: u64) -> () fails { q1qc.VmError } {
+    let _ = g
+    v.set_gword(ofs.to_i64(), str_ofs.to_u32())?
+}
+
+pub fn G.set_edict(g: G, mut v: q1qc.Vm, ofs: u64, ed: u64) -> () fails { q1qc.VmError } {
+    let _ = g
+    let raw = v.edict_offset(ed)?
+    v.set_gword(ofs.to_i64(), raw.to_u32())?
+}
+
+/// Word offset of `parm1` + i (0..16) in the globals.
+pub fn G.parm_ofs(g: G, i: u64) -> u64 {
+    g.parm1_g + i
+}
+
+//=============================================================================
+// Small shared conversions
+//=============================================================================
+
+/// [x, y, z] -> QC vector (pilot arrays are [f32; 3], q1qc is Vec3).
+pub fn bq_vec(a: [f32; 3]) -> q1qc.Vec3 {
+    q1qc.Vec3 { x: a[0], y: a[1], z: a[2] }
+}
+
+/// QC vector -> [x, y, z] for q1fs calls.
+pub fn bq_arr(v: q1qc.Vec3) -> [f32; 3] {
+    [v.x, v.y, v.z]
+}
+
+/// atof for map/cvar strings; malformed text yields 0.0 (Q_atof tolerates
+/// trailing junk, real BSP values are clean).
+pub fn bq_parse_f32(s: str) -> f32 {
+    (std.num.parse_f64(s.trim()) ?? 0.0).to_f32()
+}

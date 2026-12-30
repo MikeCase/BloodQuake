@@ -1,0 +1,625 @@
+// spawn.blood — map entity tokenizer, ED_LoadFromFile/ED_ParseEdict, the
+// load_game boot pipeline (SV_SpawnServer + connect/spawn sequence) and
+// fill_snapshot.
+//
+// Boot order mirrors WinQuake host_cmd.c/sv_main.c:
+//   open fs + packs, load BSP (submodel 0 = world, submodels *1..*N-1),
+//   parse progs.dat, resolve Fields/G/Funcs,
+//   seed model_precache (map at slot 0, then *1..*N-1),
+//   world edict 0: model/modelindex/solid BSP/movetype PUSH/mins/maxs/size,
+//   globals: mapname, serverflags=0, coop or deathmatch,
+//   ED_LoadFromFile: parse worldspawn block, then spawn_edict per block,
+//     filter by skill/deathmatch spawnflags, find spawn function by
+//     classname, execute, drain precache/setmodel queues after each call,
+//   state = Active, vm active (world-write guard),
+//   SetNewParms -> spawn_parms (VM + Server), Host_Spawn_f's colormap/team/
+//     netname/parm copy on edict 1, ClientConnect(1), PutClientInServer(1).
+//
+// WinQuake then runs two SV_Physics frames to settle entities; physics is the
+// next lane (run_frame), so boot stops after the player spawn.
+
+namespace bqgame
+
+pub const NUM_SPAWN_PARMS: u64 = 16
+
+@derive(Copy, Show)
+pub enum LoadError {
+    NoPacks
+    MissingProgs
+    WorldSpawnFailed
+}
+
+/// The pair the engine drives: `vm.execute(mut game.srv, ...)` /
+/// `game.fill_snapshot(mut snap)`. Vm and Server stay separate values (no
+/// stored borrows); the Game wrapper just owns both.
+pub struct Game {
+    pub vm: q1qc.Vm
+    pub srv: Server
+}
+
+//=============================================================================
+// Map name helpers
+//=============================================================================
+
+/// `"e1m1"` -> `"maps/e1m1.bsp"`; `"e1m1.bsp"` -> `"maps/e1m1.bsp"`;
+/// names containing `/` pass through.
+pub fn map_file_for(map_name: str) -> str {
+    if map_name.contains("/") {
+        return map_name.clone()
+    }
+    let out = "maps/"
+    out.push(map_name)
+    if !map_name.ends_with(".bsp") {
+        out.push(".bsp")
+    }
+    out
+}
+
+/// `"maps/e1m1.bsp"` / `"e1m1.bsp"` / `"e1m1"` -> `"e1m1"`.
+pub fn level_name_for(map_name: str) -> str {
+    let s = map_name.clone()
+    if s.starts_with("maps/") {
+        s = s[5..].clone()
+    }
+    if s.ends_with(".bsp") {
+        let n = s.len() - 4
+        s = s[0..n].clone()
+    }
+    s
+}
+
+//=============================================================================
+// Entity tokenizer (COM_Parse / ED_ParseEdict value parsers)
+//=============================================================================
+
+pub struct EntLexer {
+    pub text: str
+    pub pos: u64 = 0
+}
+
+priv fn bq_is_special(c: u8) -> bool {
+    c == '{' || c == '}' || c == ')' || c == '(' || c == '\'' || c == ':'
+}
+
+/// COM_Parse: skip whitespace and `//` comments, quoted strings end at the
+/// next quote (no backslash escapes, as in COM_Parse), special single
+/// characters are their own token, everything else stops at whitespace or a
+/// special character. None at end of text (empty quoted strings are .Some("")).
+pub fn EntLexer.next_token(mut l: EntLexer) -> Option<str> {
+    let n = l.text.len()
+    loop (p: u64 = l.pos) {
+        if p >= n {
+            l.pos = p
+            return .None
+        }
+        let c = l.text.byte(p)
+        if c <= 32 {
+            continue(p + 1)
+        }
+        if c == '/' && p + 1 < n && l.text.byte(p + 1) == '/' {
+            let q0 = p + 2
+            let q = q0
+            while q < n && l.text.byte(q) != '\n' {
+                q += 1
+            }
+            continue(q)
+        }
+        if c == '"' {
+            let start = p + 1
+            let q = start
+            while q < n && l.text.byte(q) != '"' {
+                q += 1
+            }
+            l.pos = if q < n { q + 1 } else { q }
+            return .Some(l.text[start..q].clone())
+        }
+        if bq_is_special(c) {
+            l.pos = p + 1
+            return .Some(l.text[p..p + 1].clone())
+        }
+        let q1 = p
+        let q = q1
+        while q < n {
+            let w = l.text.byte(q)
+            if w <= 32 || bq_is_special(w) {
+                break
+            }
+            q += 1
+        }
+        l.pos = q
+        return .Some(l.text[p..q].clone())
+    }
+}
+
+/// ED_NewString: `\n` becomes a newline, any other `\x` becomes a backslash
+/// and drops x (WinQuake's loop skips the escaped character).
+pub fn bq_ed_new_string(s: str) -> str {
+    if !s.contains("\\") {
+        return s.clone()
+    }
+    let out = ""
+    let n = s.len()
+    let i = 0
+    let seg = 0
+    while i < n {
+        if s.byte(i) == '\\' && i + 1 < n {
+            out.push(s[seg..i])
+            if s.byte(i + 1) == 'n' {
+                out.push("\n")
+            } else {
+                out.push("\\")
+            }
+            i += 2
+            seg = i
+        } else {
+            i += 1
+        }
+    }
+    if seg < n {
+        out.push(s[seg..n])
+    }
+    out
+}
+
+/// ED_ParseEpair's ev_vector split: three floats separated by single spaces.
+pub fn bq_parse_vec3(s: str) -> [f32; 3] {
+    let out = [0.0f32, 0.0, 0.0]
+    let n = s.len()
+    let i = 0u64
+    let k = 0u64
+    while i <= n && k < 3 {
+        let start = i
+        while i < n && s.byte(i) != ' ' {
+            i += 1
+        }
+        out[k] = bq_parse_f32(s[start..i])
+        k += 1
+        i += 1
+    }
+    out
+}
+
+//=============================================================================
+// ED_LoadFromFile
+//=============================================================================
+
+/// Parse `text` (BSP entities lump) and spawn every block like
+/// ED_LoadFromFile. The first block (worldspawn) fills edict 0; later blocks
+/// go through Vm.spawn_edict. Spawn-function VmErrors are logged, set
+/// `srv.faulted`, count in stats.spawn_failed and do not abort the load.
+/// Returns only structural VmErrors (bad field offsets etc).
+pub fn load_entities(mut vm: q1qc.Vm, mut srv: Server, text: str) needs { std.sys.Fs, std.sys.Stdio } fails { q1qc.VmError } {
+    let lex = EntLexer { text: text.clone(), pos: 0 }
+    let cur: u64 = 0
+    let have_ent = false
+    loop {
+        let tok = match lex.next_token() {
+            .Some(t) => t,
+            .None => break,
+        }
+        if tok != "{" {
+            let line = "ED_LoadFromFile: found "
+            line.push(tok)
+            line.push(" when expecting {")
+            srv.log.push(line)
+            srv.faulted = true
+            break
+        }
+        if !have_ent {
+            cur = 0
+            have_ent = true
+        } else {
+            let e = vm.spawn_edict()?
+            cur = e
+        }
+        srv.stats.entities_parsed += 1
+
+        // ED_ParseEdict: key/value pairs until '}'.
+        let init = false
+        let eof_bad = false
+        loop {
+            let keytok = match lex.next_token() {
+                .Some(t) => t,
+                .None => { eof_bad = true; break }
+            }
+            if keytok == "}" {
+                break
+            }
+            let raw_key = keytok.clone()
+            let anglehack = raw_key == "angle"
+            let key0 = if anglehack {
+                "angles"
+            } else if raw_key == "light" {
+                "light_lev"
+            } else {
+                raw_key.clone()
+            }
+            // hack to fix keynames with trailing spaces
+            let klen = key0.len()
+            while klen > 0 && key0.byte(klen - 1) == ' ' {
+                klen -= 1
+            }
+            let key = key0[0..klen]
+
+            let val = match lex.next_token() {
+                .Some(t) => t,
+                .None => { eof_bad = true; break }
+            }
+            if val == "}" {
+                let line = "ED_ParseEntity: closing brace without data"
+                srv.log.push(line)
+                eof_bad = true
+                break
+            }
+            init = true
+            // leading underscore keys are utility comments
+            if key.len() > 0 && key.byte(0) == '_' {
+                continue
+            }
+            let fdef = match vm.progs.field_def(key) {
+                .Some(d) => d,
+                .None => {
+                    let line = "'${key}' is not a field"
+                    srv.log.push(line)
+                    continue
+                }
+            }
+            let fofs = fdef.ofs.to_u64()
+            let ftype = fdef.etype()
+            if ftype == q1qc.EV_STRING {
+                let owned = bq_ed_new_string(val)
+                let sof = vm.fresh_string(owned)
+                vm.set_edict_string_ofs(cur, fofs, sof)?
+            } else if ftype == q1qc.EV_FLOAT {
+                vm.set_edict_float(cur, fofs, bq_parse_f32(val))?
+            } else if ftype == q1qc.EV_VECTOR {
+                let vec = if anglehack {
+                    [0.0f32, bq_parse_f32(val), 0.0]
+                } else {
+                    bq_parse_vec3(val)
+                }
+                vm.set_edict_vec(cur, fofs, bq_vec(vec))?
+            } else if ftype == q1qc.EV_ENTITY {
+                let num = (std.num.parse_f64(val.trim()) ?? 0.0).to_i32_sat()
+                if num >= 0 && num.to_u64() < vm.max_edicts {
+                    vm.set_edict_edict(cur, fofs, num.to_u64())?
+                } else {
+                    let line = "ED_ParseEpair: bad entity ${val}"
+                    srv.log.push(line)
+                }
+            } else if ftype == q1qc.EV_FUNCTION {
+                match vm.progs.function_index(val.trim()) {
+                    .Some(fi) => { vm.set_edict_func(cur, fofs, fi)? }
+                    .None => {
+                        let line = "Can't find function ${val}"
+                        srv.log.push(line)
+                        srv.faulted = true
+                    }
+                }
+            } else {
+                let line = "ED_ParseEpair: unsupported field type for ${key}"
+                srv.log.push(line)
+            }
+        }
+        if eof_bad {
+            let line = "ED_ParseEntity: EOF without closing brace"
+            srv.log.push(line)
+            srv.faulted = true
+            break
+        }
+        if !init && cur != 0 {
+            // ent->free = true; falls through to the no-classname path below.
+        }
+
+        // Skill / deathmatch spawnflag filter (ED_LoadFromFile + quakedef.h).
+        let sf = vm.get_edict_float(cur, srv.fields.spawnflags)?.to_i32_sat()
+        let inhibited = if srv.cvars.deathmatch != 0.0 {
+            (sf & SPAWNFLAG_NOT_DEATHMATCH) != 0
+        } else {
+            let cs = srv.current_skill
+            (cs == 0 && (sf & SPAWNFLAG_NOT_EASY) != 0)
+                || (cs == 1 && (sf & SPAWNFLAG_NOT_MEDIUM) != 0)
+                || (cs >= 2 && (sf & SPAWNFLAG_NOT_HARD) != 0)
+        }
+        if inhibited {
+            vm.free_edict(cur)?
+            srv.stats.entities_inhibited += 1
+            continue
+        }
+
+        let cls_ofs = vm.get_edict_string_ofs(cur, srv.fields.classname)?
+        if cls_ofs == 0 {
+            let line = "No classname for:"
+            srv.log.push(line)
+            vm.free_edict(cur)?
+            srv.stats.no_classname += 1
+            continue
+        }
+        let cls = vm.string_str(cls_ofs)
+        let found_fn = vm.progs.function_index(cls)
+        match found_fn {
+            .None => {
+                let line = "No spawn function for: "
+                line.push(cls)
+                srv.log.push(line)
+                vm.free_edict(cur)?
+                srv.stats.no_spawn_fn += 1
+                continue
+            }
+            .Some(fi) => {
+                let ok = try {
+                    let _ = vm.execute(mut srv, fi, cur, 0, [])?
+                    true
+                } catch {
+                    e => {
+                        let line = "spawn error: "
+                        line.push(cls)
+                        line.push(": ${e}")
+                        srv.log.push(line)
+                        srv.faulted = true
+                        srv.stats.spawn_failed += 1
+                        false
+                    }
+                }
+                if ok {
+                    srv.stats.entities_spawned += 1
+                    if cur == 0 {
+                        srv.world_ok = true
+                    }
+                }
+                flush_pending(mut vm, mut srv)
+            }
+        }
+    }
+}
+
+//=============================================================================
+// Player spawn (SV_ConnectClient + Host_Spawn_f)
+//=============================================================================
+
+/// SetNewParms -> spawn_parms, then Host_Spawn_f's client edict setup and
+/// ClientConnect + PutClientInServer on edict 1. VmErrors propagate (a broken
+/// progs/player boot is fatal); droptofloor etc. inside PutClientInServer go
+/// through the normal HostOps path.
+pub fn spawn_player(mut vm: q1qc.Vm, mut srv: Server) needs { std.sys.Fs, std.sys.Stdio } fails { q1qc.VmError } {
+    let f_snp = srv.funcs.set_new_parms
+    let _ = vm.execute(mut srv, f_snp, 0, 0, [])?
+    for i in 0..NUM_SPAWN_PARMS {
+        let val = vm.gf32(srv.g.parm_ofs(i).to_i64())?
+        srv.spawn_parms[i] = val
+        vm.spawn_parms[i] = val
+    }
+
+    let pe = PLAYER_EDICT
+    // Host_Spawn_f: memset of the client edict is a no-op here (slot 1 is
+    // never allocated and starts zeroed in Vm.new).
+    vm.set_edict_float(pe, srv.fields.colormap, 1.0)?
+    vm.set_edict_float(pe, srv.fields.team, 1.0)?
+    let name_ofs = vm.fresh_string("player")
+    vm.set_edict_string_ofs(pe, srv.fields.netname, name_ofs)?
+    for i in 0..NUM_SPAWN_PARMS {
+        vm.set_gf32(srv.g.parm_ofs(i).to_i64(), srv.spawn_parms[i])?
+    }
+
+    let f_cc = srv.funcs.client_connect
+    let _ = vm.execute(mut srv, f_cc, pe, 0, [])?
+    flush_pending(mut vm, mut srv)
+
+    let f_pcis = srv.funcs.put_client_in_server
+    let _ = vm.execute(mut srv, f_pcis, pe, 0, [])?
+    flush_pending(mut vm, mut srv)
+}
+
+//=============================================================================
+// load_game — the whole boot
+//=============================================================================
+
+pub fn load_game(target: str, map_name: str) -> Game needs { std.sys.Fs, std.sys.Stdio } fails { q1fs.FsError, q1fs.HunkError, q1fs.BspError, q1qc.ProgsError, q1qc.VmError, std.sys.IoError, FieldsError, LoadError } {
+    let fs = open_fs(target)?
+    if fs.num_packs() == 0 {
+        fail LoadError.NoPacks
+    }
+    let models = q1fs.ModelStore.new()
+
+    let map_path = map_file_for(map_name)
+    let level = level_name_for(map_name)
+    let bsp = q1fs.load_bsp_file(mut fs, map_path)?
+    let ents = bsp.entities.clone()
+    let nsub = bsp.submodels.len()
+    let wmins = bsp.submodels[0].mins
+    let wmaxs = bsp.submodels[0].maxs
+    let (world_id, sub_ids) = models.load_brush_world(bsp)
+    let phys = q1fs.PhysWorld.new(move bsp)
+
+    let progs_raw = match fs.open_file("progs.dat")? {
+        .Some(raw) => raw,
+        .None => fail LoadError.MissingProgs
+    }
+    let progs = q1qc.Progs.parse(progs_raw.view_of())?
+    let fields = Fields.resolve(progs)?
+    let g = G.resolve(progs)?
+    let funcs = Funcs.resolve(progs)?
+    let vm = q1qc.Vm.new(progs)
+
+    // SV_SpawnServer: coop forces deathmatch 0; skill is rounded and clamped.
+    let cvars = Cvars.new()
+    if cvars.coop != 0.0 {
+        cvars.deathmatch = 0.0
+    }
+    let cs = (cvars.skill + 0.5).to_i32_sat()
+    let current_skill: i32 = if cs < 0 { 0 } else if cs > 3 { 3 } else { cs }
+    cvars.skill = current_skill.to_f32()
+
+    let spawn_parms: Vec<f32> = Vec.with_capacity(NUM_SPAWN_PARMS)
+    for _ in 0..NUM_SPAWN_PARMS {
+        spawn_parms.push(0.0)
+    }
+
+    let srv = Server {
+        fs
+        models
+        phys
+        cvars
+        fields
+        g
+        funcs
+        model_precache: Vec.new<str>()
+        model_ids: Vec.new<q1fs.ModelId>()
+        sound_precache: Vec.new<str>()
+        map_name: level
+        map_path: map_path.clone()
+        world_model: world_id
+        num_submodels: nsub
+        time: 1.0
+        state: .Loading
+        current_skill
+        stats: Stats {}
+        spawn_parms
+    }
+
+    vm.set_time(1.0)
+    vm.set_active(false)
+
+    // sv.model_precache: 0 = world map, 1..N-1 = "*1".."*N-1" (mirrored in
+    // the VM table by add_precached_model so both indices agree).
+    vm.add_precached_model(map_path)
+    srv.model_precache.push(map_path.clone())
+    srv.model_ids.push(world_id)
+    for i in 1..nsub {
+        let nm = "*"
+        nm.push_u64(i)
+        vm.add_precached_model(nm)
+        srv.model_precache.push(nm.clone())
+        srv.model_ids.push(sub_ids[i])
+    }
+
+    // World edict 0 (SV_SpawnServer; worldspawn never calls setmodel).
+    let wmodel_ofs = vm.fresh_string(map_path)
+    vm.set_edict_string_ofs(0, srv.fields.model, wmodel_ofs)?
+    vm.set_edict_float(0, srv.fields.modelindex, 0.0)?
+    vm.set_edict_float(0, srv.fields.solid, q1fs.SOLID_BSP.to_f32())?
+    vm.set_edict_float(0, srv.fields.movetype, q1fs.MOVETYPE_PUSH.to_f32())?
+    vm.set_edict_vec(0, srv.fields.mins, bq_vec(wmins))?
+    vm.set_edict_vec(0, srv.fields.maxs, bq_vec(wmaxs))?
+    vm.set_edict_vec(0, srv.fields.size, bq_vec([wmaxs[0] - wmins[0], wmaxs[1] - wmins[1], wmaxs[2] - wmins[2]]))?
+
+    if srv.cvars.coop != 0.0 {
+        let ofs = srv.g.coop_g
+        vm.set_gf32(ofs.to_i64(), srv.cvars.coop)?
+    } else {
+        let ofs = srv.g.deathmatch_g
+        vm.set_gf32(ofs.to_i64(), srv.cvars.deathmatch)?
+    }
+    let map_ofs = vm.fresh_string(srv.map_name.clone())
+    let gmap = srv.g.mapname_g
+    vm.set_gword(gmap.to_i64(), map_ofs.to_u32())?
+    let gsf = srv.g.serverflags_g
+    vm.set_gf32(gsf.to_i64(), 0.0)?
+
+    // ED_LoadFromFile (worldspawn + every map entity).
+    load_entities(mut vm, mut srv, ents)?
+    if !srv.world_ok {
+        fail LoadError.WorldSpawnFailed
+    }
+
+    // sv.active = true; sv.state = ss_active.
+    srv.state = .Active
+    vm.set_active(true)
+
+    // Host_ConnectClient/SV_ConnectClient + Host_Spawn_f.
+    spawn_player(mut vm, mut srv)?
+
+    Game { vm, srv }
+}
+
+//=============================================================================
+// fill_snapshot
+//=============================================================================
+
+priv fn bq_u32_of(x: f32) -> u32 {
+    let n = x.to_i32_sat()
+    if n < 0 { 0 } else { n.to_u32() }
+}
+
+/// Build the renderer snapshot from the VM edicts (no QC calls):
+///   - entities: 1..num_edicts, skipping the player (1), free edicts,
+///     modelindex == 0, an empty `model` string, or an unmapped modelindex;
+///   - view: player origin + view_ofs, angles = v_angle + punchangle;
+///   - viewmodel: player `weaponmodel` string mapped through model_precache,
+///     frame = weaponframe;
+///   - time/health/currentammo/weapon from the player edict.
+pub fn fill_snapshot(vm: q1qc.Vm, srv: Server, mut out: Snapshot) {
+    out.entities.clear()
+    out.time = srv.time
+    out.viewmodel = .None
+
+    let f = srv.fields
+    let pe = PLAYER_EDICT
+    let porigin = vm.get_edict_vec(pe, f.origin) ?? q1qc.vec3_zero()
+    let view_ofs = vm.get_edict_vec(pe, f.view_ofs) ?? q1qc.vec3_zero()
+    let v_angle = vm.get_edict_vec(pe, f.v_angle) ?? q1qc.vec3_zero()
+    let punch = vm.get_edict_vec(pe, f.punchangle) ?? q1qc.vec3_zero()
+    out.view = ViewState {
+        origin: [porigin.x + view_ofs.x, porigin.y + view_ofs.y, porigin.z + view_ofs.z]
+        angles: [v_angle.x + punch.x, v_angle.y + punch.y, v_angle.z + punch.z]
+    }
+    out.health = vm.get_edict_float(pe, f.health) ?? 0.0
+    out.currentammo = vm.get_edict_float(pe, f.currentammo) ?? 0.0
+    out.weapon = vm.get_edict_float(pe, f.weapon) ?? 0.0
+
+    let wm_ofs = vm.get_edict_string_ofs(pe, f.weaponmodel) ?? 0
+    if wm_ofs != 0 {
+        let wm_name = vm.string_str(wm_ofs)
+        if wm_name.len() > 0 {
+            match srv.find_model_slot(wm_name) {
+                .Some(slot) => {
+                    let id = srv.model_for_modelindex(slot)
+                    if id != 0 {
+                        let wframe = bq_u32_of(vm.get_edict_float(pe, f.weaponframe) ?? 0.0)
+                        out.viewmodel = .Some(RenderEntity {
+                            model: id
+                            origin: [0.0, 0.0, 0.0]
+                            angles: [0.0, 0.0, 0.0]
+                            frame: wframe
+                            skin: 0
+                            effects: 0
+                        })
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+
+    let n = vm.num_edicts
+    for e in 1..n {
+        if e != pe && !vm.is_free(e) {
+            let mi = (vm.get_edict_float(e, f.modelindex) ?? 0.0).to_i32_sat()
+            if mi > 0 {
+                let m_ofs = vm.get_edict_string_ofs(e, f.model) ?? 0
+                if m_ofs != 0 && vm.string_slice(m_ofs).len() > 0 {
+                    let id = srv.model_for_modelindex(mi.to_u64())
+                    if id != 0 {
+                        let org = vm.get_edict_vec(e, f.origin) ?? q1qc.vec3_zero()
+                        let ang = vm.get_edict_vec(e, f.angles) ?? q1qc.vec3_zero()
+                        let fr = bq_u32_of(vm.get_edict_float(e, f.frame) ?? 0.0)
+                        let sk = bq_u32_of(vm.get_edict_float(e, f.skin) ?? 0.0)
+                        let ef = bq_u32_of(vm.get_edict_float(e, f.effects) ?? 0.0)
+                        out.entities.push(RenderEntity {
+                            model: id
+                            origin: [org.x, org.y, org.z]
+                            angles: [ang.x, ang.y, ang.z]
+                            frame: fr
+                            skin: sk
+                            effects: ef
+                        })
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn Game.fill_snapshot(g: Game, mut out: Snapshot) {
+    fill_snapshot(g.vm, g.srv, mut out)
+}
