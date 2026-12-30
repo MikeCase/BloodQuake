@@ -48,6 +48,11 @@ pub extern service Sdl {
     fn poll_event(mut event: SdlEvent) -> i32 = "SDL_PollEvent"
     fn set_relative_mouse_mode(enabled: i32) -> i32 = "SDL_SetRelativeMouseMode"
     fn get_ticks64() -> u64 = "SDL_GetTicks64"
+    fn set_window_fullscreen(window: SdlWindow, flags: u32) -> i32 = "SDL_SetWindowFullscreen"
+    fn get_window_flags(window: SdlWindow) -> u32 = "SDL_GetWindowFlags"
+    fn gl_get_drawable_size(window: SdlWindow, @ptr mut w: [i32], @ptr mut h: [i32]) = "SDL_GL_GetDrawableSize"
+    fn get_window_size(window: SdlWindow, @ptr mut w: [i32], @ptr mut h: [i32]) = "SDL_GetWindowSize"
+    fn set_window_size(window: SdlWindow, w: i32, h: i32) = "SDL_SetWindowSize"
 }
 
 /// Window size for the run (4:3; the projection aspect follows these).
@@ -58,12 +63,15 @@ pub const HEIGHT: i32 = 768
 pub const DEFAULT_FRAMES: u64 = 0
 
 /// Usage text printed for `--help` or a missing id1 target.
-pub const USAGE: str = "usage: bqengine <id1-dir|pak> [--map e1m1] [--frames N] [--novsync] [--play-input \"walk=N,jump=N,fire=N\"]\n       bqengine <id1-dir|pak> --freefly [--map e1m1] [--spawn x,y,z,yaw] [--frames N] [--novsync]\n       bqengine [--demo-3d | --demo-triangle] [--frames N] [--novsync] [--demo-grid N]\n  <id1-dir|pak> plays Quake (QuakeC game + player) by default\n  --freefly    noclip world viewer instead of playing (no weapons, no game logic)\n  --play       explicit form of the default playable mode\n  --play-input scripted input for automated checks, fixed order: walk frames (forwardmove=200),\n               jump frames (jump button), fire frames (attack button); e.g. \"walk=120,jump=8,fire=20\"\n  --frames N   quit after N frames (default: run until Esc or window close)\n  play controls: WASD move, mouse look, Space jump, LMB fire/use, 1..8 impulse, Shift run, Esc quit\n  free-fly controls: WASD move, mouse look, Space/Ctrl up/down, Shift fast, Esc quit\n"
+pub const USAGE: str = "usage: bqengine <id1-dir|pak> [--map e1m1] [--frames N] [--novsync] [--fullscreen] [--play-input \"walk=N,jump=N,fire=N\"]\n       bqengine <id1-dir|pak> --freefly [--map e1m1] [--spawn x,y,z,yaw] [--frames N] [--novsync] [--fullscreen]\n       bqengine [--demo-3d | --demo-triangle] [--frames N] [--novsync] [--fullscreen] [--demo-grid N]\n  <id1-dir|pak> plays Quake (QuakeC game + player) by default\n  --freefly    noclip world viewer instead of playing (no weapons, no game logic)\n  --play       explicit form of the default playable mode\n  --fullscreen start in fullscreen desktop (F11 or Alt+Enter toggles, resizable window)\n  --play-input scripted input for automated checks, fixed order: walk frames (forwardmove=200),\n               jump frames (jump button), fire frames (attack button); e.g. \"walk=120,jump=8,fire=20\"\n  --menu-at N  debug: open the pause menu at frame N (play mode)\n  --toggle-fullscreen-after N  debug: toggle fullscreen once at frame N and print sizes (play mode)\n  --frames N   quit after N frames (default: run until window close / menu Quit)\n  play controls: WASD move, mouse look, Space jump, LMB fire/use, 1..8 impulse, Shift run\n               Esc pause menu, F11 / Alt+Enter fullscreen\n  free-fly controls: WASD move, mouse look, Space/Ctrl up/down, Shift fast, Esc quit, F11 / Alt+Enter fullscreen\n"
 
 // SDL2 constants (SDL_init.h / SDL_video.h / SDL_events.h / SDL_keycode.h / SDL_scancode.h).
 priv const SDL_INIT_VIDEO: u32 = 0x20
 priv const SDL_WINDOW_OPENGL: u32 = 0x2
 priv const SDL_WINDOW_SHOWN: u32 = 0x4
+priv const SDL_WINDOW_RESIZABLE: u32 = 0x20
+priv const SDL_WINDOW_FULLSCREEN: u32 = 0x1
+priv const SDL_WINDOW_FULLSCREEN_DESKTOP: u32 = 0x1001
 priv const SDL_WINDOWPOS_UNDEFINED: i32 = 0x1FFF0000
 priv const SDL_GL_DOUBLEBUFFER: i32 = 5
 priv const SDL_GL_DEPTH_SIZE: i32 = 6
@@ -78,8 +86,13 @@ priv const SDL_SCANCODE_A: u32 = 4
 priv const SDL_SCANCODE_D: u32 = 7
 priv const SDL_SCANCODE_S: u32 = 22
 priv const SDL_SCANCODE_W: u32 = 26
+priv const SDL_SCANCODE_RETURN: u32 = 40
 priv const SDL_SCANCODE_ESCAPE: u32 = 41
 priv const SDL_SCANCODE_SPACE: u32 = 44
+priv const SDL_SCANCODE_F11: u32 = 68
+priv const SDL_SCANCODE_DOWN: u32 = 81
+priv const SDL_SCANCODE_UP: u32 = 82
+priv const SDL_SCANCODE_KP_ENTER: u32 = 88
 priv const SDL_SCANCODE_LCTRL: u32 = 224
 priv const SDL_SCANCODE_LSHIFT: u32 = 225
 
@@ -104,11 +117,15 @@ pub struct Options {
     pub spawn: str = ""
     pub play: bool = false
     pub play_input: str = ""
+    pub fullscreen: bool = false
+    pub menu_at: u64 = 0
+    pub toggle_fs_after: u64 = 0
     pub help: bool = false
 }
 
 /// Parse `[<id1-dir|pak>] [--map NAME] [--spawn x,y,z,yaw] [--frames N]
-/// [--play] [--play-input "walk=N,jump=N,fire=N"] [--demo-3d | --demo-triangle]
+/// [--play] [--freefly] [--play-input "walk=N,jump=N,fire=N"] [--fullscreen]
+/// [--menu-at N] [--toggle-fullscreen-after N] [--demo-3d | --demo-triangle]
 /// [--novsync] [--demo-grid N] [--help]`.
 pub fn parse_options(args: [str]) -> Options {
     let opts = Options {}
@@ -149,6 +166,15 @@ pub fn parse_options(args: [str]) -> Options {
         } else if a == "--novsync" {
             opts.vsync = false
             i += 1
+        } else if a == "--fullscreen" {
+            opts.fullscreen = true
+            i += 1
+        } else if a == "--menu-at" && i + 1 < args.len() {
+            opts.menu_at = std.num.parse_u64(args[i + 1]) ?? 0
+            i += 2
+        } else if a == "--toggle-fullscreen-after" && i + 1 < args.len() {
+            opts.toggle_fs_after = std.num.parse_u64(args[i + 1]) ?? 0
+            i += 2
         } else if a == "--demo-grid" && i + 1 < args.len() {
             opts.grid = std.num.parse_u64(args[i + 1]) ?? 4
             i += 2
@@ -236,6 +262,69 @@ priv fn event_u32(event: SdlEvent, at: u64) -> u32 {
     b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
 }
 
+/// Alt modifier from a keyboard event's `keysym.mod` (u16 at byte 24):
+/// KMOD_LALT 0x100 | KMOD_RALT 0x200.
+priv fn event_alt(event: SdlEvent) -> bool {
+    let b = event.bytes
+    let m = b[24].to_u32() | (b[25].to_u32() << 8)
+    (m & 0x300) != 0
+}
+
+/// True for a keydown that toggles fullscreen: F11, or Alt+Enter (main/keypad).
+priv fn event_is_fullscreen_toggle(kind: u32, event: SdlEvent) -> bool {
+    if kind != SDL_KEYDOWN {
+        return false
+    }
+    let sc = event_u32(event, 16)
+    if sc == SDL_SCANCODE_F11 {
+        return true
+    }
+    (sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER) && event_alt(event)
+}
+
+/// Current GL drawable size in pixels (window size x DPI scale): drives
+/// glViewport and the projection aspect, so resizes and fullscreen adapt.
+pub fn window_drawable_size(window: SdlWindow) -> (i32, i32) needs { Sdl } {
+    let w: [i32; 1] = [0]
+    let h: [i32; 1] = [0]
+    Sdl.gl_get_drawable_size(window, mut w, mut h)
+    (w[0], h[0])
+}
+
+/// Current window size in pixels/points (`SDL_GetWindowSize`).
+pub fn window_size(window: SdlWindow) -> (i32, i32) needs { Sdl } {
+    let w: [i32; 1] = [0]
+    let h: [i32; 1] = [0]
+    Sdl.get_window_size(window, mut w, mut h)
+    (w[0], h[0])
+}
+
+/// True while the window is fullscreen (desktop or exclusive).
+pub fn window_is_fullscreen(window: SdlWindow) -> bool needs { Sdl } {
+    (Sdl.get_window_flags(window) & SDL_WINDOW_FULLSCREEN) != 0
+}
+
+/// Toggle between fullscreen-desktop and windowed 1024x768. Returns true when
+/// the window is now fullscreen.
+pub fn toggle_fullscreen(window: SdlWindow) -> bool needs { Sdl } {
+    if window_is_fullscreen(window) {
+        Sdl.set_window_fullscreen(window, 0)
+        Sdl.set_window_size(window, WIDTH, HEIGHT)
+        false
+    } else {
+        Sdl.set_window_fullscreen(window, SDL_WINDOW_FULLSCREEN_DESKTOP)
+        true
+    }
+}
+
+priv fn fullscreen_text(fullscreen: bool) -> str {
+    if fullscreen {
+        "true"
+    } else {
+        "false"
+    }
+}
+
 priv fn axis(on: bool, off: bool) -> f32 {
     if on && !off {
         1.0
@@ -247,8 +336,8 @@ priv fn axis(on: bool, off: bool) -> f32 {
 }
 
 /// R0 2D triangle (fixed-function immediate mode, no depth).
-priv fn draw_triangle() needs { Gl } {
-    Gl.viewport(0, 0, WIDTH, HEIGHT)
+priv fn draw_triangle(width: i32, height: i32) needs { Gl } {
+    Gl.viewport(0, 0, width, height)
     Gl.clear_color(0.08, 0.10, 0.16, 1.0)
     Gl.clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
     Gl.matrix_mode(GL_MODELVIEW)
@@ -356,10 +445,13 @@ priv fn run_triangle_loop(window: SdlWindow, opts: Options) -> LoopStats needs {
             let kind = event_u32(event, 0)
             if kind == SDL_QUIT || (kind == SDL_KEYDOWN && event_u32(event, 20) == SDLK_ESCAPE) {
                 running = false
+            } else if event_is_fullscreen_toggle(kind, event) {
+                toggle_fullscreen(window)
             }
         }
         if running {
-            draw_triangle()
+            let (dw, dh) = window_drawable_size(window)
+            draw_triangle(dw, dh)
             Sdl.gl_swap_window(window)
             presented += 1
         }
@@ -405,7 +497,10 @@ priv fn run_3d_loop(window: SdlWindow, opts: Options, move scene: Scene) -> Loop
             } else if kind == SDL_KEYDOWN || kind == SDL_KEYUP {
                 let down = kind == SDL_KEYDOWN
                 let sc = event_u32(event, 16)
-                if down && sc == SDL_SCANCODE_ESCAPE {
+                if event_is_fullscreen_toggle(kind, event) {
+                    toggle_fullscreen(window)
+                    first_frame = true
+                } else if down && sc == SDL_SCANCODE_ESCAPE {
                     running = false
                 } else if sc == SDL_SCANCODE_W {
                     keys.forward = down
@@ -439,8 +534,9 @@ priv fn run_3d_loop(window: SdlWindow, opts: Options, move scene: Scene) -> Loop
         let speed = if keys.fast { FLY_FAST_SPEED } else { FLY_SPEED }
         camera = camera.fly(axis(keys.forward, keys.back), axis(keys.right, keys.left), axis(keys.up, keys.down), speed, dt)
 
+        let (dw, dh) = window_drawable_size(window)
         Gl.clear_color(0.05, 0.06, 0.09, 1.0)
-        begin_frame_3d(camera, WIDTH, HEIGHT)
+        begin_frame_3d(camera, dw, dh)
         Gl.clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
         let batch_count = scene.batches.len()
         for bi in 0..batch_count {
@@ -465,13 +561,13 @@ priv fn run_3d_loop(window: SdlWindow, opts: Options, move scene: Scene) -> Loop
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, q1fs.FsError, q1fs.HunkError, q1fs.BspError, q1fs.PaletteError, q1qc.ProgsError, q1qc.VmError, bqgame.FieldsError, bqgame.LoadError, SceneError } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, q1fs.FsError, q1fs.HunkError, q1fs.BspError, q1fs.PaletteError, q1fs.WadError, q1qc.ProgsError, q1qc.VmError, bqgame.FieldsError, bqgame.LoadError, SceneError } {
     provide { Sdl, Gl } {
         run()?
     }
 }
 
-priv fn run() -> u8 needs { Sdl, Gl, std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, q1fs.FsError, q1fs.HunkError, q1fs.BspError, q1fs.PaletteError, q1qc.ProgsError, q1qc.VmError, bqgame.FieldsError, bqgame.LoadError, SceneError } {
+priv fn run() -> u8 needs { Sdl, Gl, std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, q1fs.FsError, q1fs.HunkError, q1fs.BspError, q1fs.PaletteError, q1fs.WadError, q1qc.ProgsError, q1qc.VmError, bqgame.FieldsError, bqgame.LoadError, SceneError } {
     let out = std.bytes.Bytes.new()
     let opts = parse_options(std.os.args().view_of())
 
@@ -500,7 +596,7 @@ priv fn run() -> u8 needs { Sdl, Gl, std.sys.Fs, std.sys.Stdio, std.sys.Env } fa
         return 1
     }
 
-    let flags = SDL_WINDOW_OPENGL | SDL_WINDOW_SHOWN
+    let flags = SDL_WINDOW_OPENGL | SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE
     let maybe_window = Sdl.create_window(c"BloodQuake", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, WIDTH, HEIGHT, flags)
     let .Some(window) = maybe_window else {
         out_fail(mut out, "SDL_CreateWindow", sdl_error())
@@ -518,6 +614,10 @@ priv fn run() -> u8 needs { Sdl, Gl, std.sys.Fs, std.sys.Stdio, std.sys.Env } fa
     }
     defer Sdl.gl_delete_context(context)
     out_line(mut out, "gl context: ", "created")
+    if opts.fullscreen {
+        Sdl.set_window_fullscreen(window, SDL_WINDOW_FULLSCREEN_DESKTOP)
+        out_line(mut out, "fullscreen: ", "on (desktop)")
+    }
 
     let swap_interval: i32 = if opts.vsync { 1 } else { 0 }
     let swap_rc = Sdl.gl_set_swap_interval(swap_interval)
@@ -634,4 +734,7 @@ test "options_args" {
     assert op.play_input == "walk=120,jump=8,fire=20"
     let p2: Vec<str> = ["--play"]
     assert parse_options(p2.view_of()).mode is .Play && parse_options(p2.view_of()).target.len() == 0
+    let f2: Vec<str> = ["id1", "--fullscreen", "--menu-at", "30", "--toggle-fullscreen-after", "90"]
+    let of2 = parse_options(f2.view_of())
+    assert of2.fullscreen && of2.menu_at == 30 && of2.toggle_fs_after == 90 && of2.mode is .Play
 }

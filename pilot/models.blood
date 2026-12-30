@@ -17,6 +17,11 @@
 //     mins = (-w/2, -w/2, -h/2), maxs = (w/2, w/2, h/2) using header
 //     width/height (lines 1782-1785); radius uses the header boundingradius
 //     (matches (w/2,h/2) radius on retail sprites) when positive.
+//   - Standalone BSP brush models (maps/b_*.bsp): Mod_LoadBrushModel takes
+//     submodel 0's mins/maxs and radius = RadiusFromBounds (gl_model.c:
+//     1206-1209), numframes = 2; textures are embedded miptex expanded with
+//     the Palette set via set_palette, and batches come from submodel 0's
+//     face range (or all faces if the file has no submodels).
 //   - Unknown/missing/unparseable names become kind-0 placeholder models with
 //     bounds ±16 and ModelHandle.None; cached so retries are stable.
 
@@ -30,11 +35,12 @@ pub enum ModelHandle {
     Brush { submodel: u16 }
     Alias { index: u32 }
     Sprite { index: u32 }
+    BspModel { index: u32 }
 }
 
 @derive(Copy)
 pub struct ModelInfo {
-    pub kind: u8 // 0 none/placeholder, 1 brush, 2 alias, 3 sprite
+    pub kind: u8 // 0 none/placeholder, 1 brush, 2 alias, 3 sprite, 4 standalone bsp model
     pub mins: [f32; 3]
     pub maxs: [f32; 3]
     pub radius: f32
@@ -43,12 +49,21 @@ pub struct ModelInfo {
     pub synctype: i64
 }
 
+/// Render data for a standalone brush BSP model (maps/b_*.bsp).
+/// Batch texture indices address `textures` of this same model (not World).
+pub struct BspModelData {
+    pub batches: Vec<WorldBatch>
+    pub textures: Vec<WorldTexture>
+}
+
 pub struct ModelStore {
     priv infos: Vec<ModelInfo>
     priv handles: Vec<ModelHandle>
     priv names: Vec<str>
     priv aliases: Vec<Mdl>
     priv sprites: Vec<Spr>
+    priv bsp_models: Vec<BspModelData>
+    priv palette: Option<Palette>
     priv world_submodels: Vec<ModelId>
     priv by_name: Map<str, ModelId>
     priv model_version: u64
@@ -61,6 +76,8 @@ pub fn ModelStore.new() -> ModelStore {
         names: [],
         aliases: [],
         sprites: [],
+        bsp_models: [],
+        palette: .None,
         world_submodels: [],
         by_name: Map.new(),
         model_version: 0,
@@ -113,6 +130,75 @@ priv fn models_mdl_bounds(m: Mdl) -> ([f32; 3], [f32; 3]) {
     }
     if !found {
         return ([-16.0, -16.0, -16.0], [16.0, 16.0, 16.0])
+    }
+    (mins, maxs)
+}
+
+/// Stores a copy of the 768-byte palette used to expand standalone BSP
+/// texture pixels. Must be called before load_named on a maps/*.bsp name.
+pub fn ModelStore.set_palette(mut s: ModelStore, palette: Palette) {
+    s.palette = .Some(palette.clone())
+}
+
+priv fn models_u32_at(b: std.bytes.Bytes, at: u64) -> u32 {
+    b.byte(at).to_u32()
+        | (b.byte(at + 1).to_u32() << 8)
+        | (b.byte(at + 2).to_u32() << 16)
+        | (b.byte(at + 3).to_u32() << 24)
+}
+
+/// Standalone b_*.bsp files have an empty visibility lump and a solid leaf 0
+/// with visofs 0. WinQuake treats visdata+0 as NULL when visdata is NULL
+/// (Mod_LoadLeafs); bsp.blood's stricter bound check rejects visofs 0 with
+/// vis_len 0. Normalize those empty-visibility solid-leaf visofs values to
+/// -1 before Bsp.parse so the standalone BSP loads without touching bsp.blood.
+priv fn models_sanitize_standalone_bsp(move data: Vec<u8>) -> Vec<u8> {
+    if data.len() < BSP_HEADER_SIZE {
+        return data
+    }
+    let b = std.bytes.Bytes.from_vec(move data)
+    if models_u32_at(b, 0) != BSPVERSION.to_u32() {
+        return b.into_vec()
+    }
+    let vis_len = models_u32_at(b, 8 + LUMP_VISIBILITY * 8)
+    if vis_len != 0 {
+        return b.into_vec()
+    }
+    let leaf_ofs = models_u32_at(b, 4 + LUMP_LEAFS * 8).to_u64()
+    let leaf_len = models_u32_at(b, 8 + LUMP_LEAFS * 8).to_u64()
+    if leaf_len % 28 != 0 || leaf_ofs > b.len() || leaf_len > b.len() - leaf_ofs {
+        return b.into_vec()
+    }
+    let count = leaf_len / 28
+    for k in 0..count {
+        let at = leaf_ofs + k * 28 + 4
+        if models_u32_at(b, at) == 0 {
+            b.put_u32_le(at, 0xffffffff)
+        }
+    }
+    b.into_vec()
+}
+
+priv fn models_bsp_bounds(bsp: Bsp) -> ([f32; 3], [f32; 3]) {
+    if bsp.submodels.len() > 0 {
+        let sm = bsp.submodels[0]
+        return (sm.mins, sm.maxs)
+    }
+    if bsp.vertices.len() == 0 {
+        return ([-16.0, -16.0, -16.0], [16.0, 16.0, 16.0])
+    }
+    let mins = [1.0e30f32; 3]
+    let maxs = [-1.0e30f32; 3]
+    for i in 0..bsp.vertices.len() {
+        let p = bsp.vertices[i].position
+        for k in 0..3u64 {
+            if p[k] < mins[k] {
+                mins[k] = p[k]
+            }
+            if p[k] > maxs[k] {
+                maxs[k] = p[k]
+            }
+        }
     }
     (mins, maxs)
 }
@@ -209,6 +295,69 @@ pub fn ModelStore.load_named(mut s: ModelStore, mut fs: Fs, name: str) -> ModelI
         }
         std.sys.Stdio.eprintln("q1fs: no brush submodel for $name")
         return s.models_placeholder(name)
+    }
+
+    if models_has_suffix(name, ".bsp") {
+        let pal_opt = s.palette.clone()
+        let pal = match pal_opt {
+            .Some(p) => p,
+            .None => {
+                std.sys.Stdio.eprintln("q1fs: no palette set for BSP model: $name")
+                return s.models_placeholder(name)
+            }
+        }
+        let opened = fs.open_file(name) catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some(data) = opened else {
+            std.sys.Stdio.eprintln("q1fs: bsp model file missing: $name")
+            return s.models_placeholder(name)
+        }
+        if data.len() == 0 {
+            std.sys.Stdio.eprintln("q1fs: bsp model file missing: $name")
+            return s.models_placeholder(name)
+        }
+        let fixed = models_sanitize_standalone_bsp(move data)
+        let parsed_bsp: Option<Bsp> = try {
+            let b = Bsp.parse(std.bytes.Bytes.from_vec(move fixed))?
+            .Some(b)
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("q1fs: bsp model parse failed: $name (${e})")
+                .None
+            }
+        }
+        match parsed_bsp {
+            .Some(bsp) => {
+                let bounds = models_bsp_bounds(bsp)
+                let mins = bounds.0
+                let maxs = bounds.1
+                let w = build_world(bsp, pal)
+                let World { textures, batches, submodels } = w
+                let model_batches = if submodels.len() > 0 {
+                    let sms = submodels
+                    match sms.try_remove(0) {
+                        .Some(sb) => sb.batches,
+                        .None => batches,
+                    }
+                } else {
+                    batches
+                }
+                let info = ModelInfo {
+                    kind: 4,
+                    mins,
+                    maxs,
+                    radius: models_radius_from_bounds(mins, maxs),
+                    flags: 0,
+                    numframes: 2,
+                    synctype: 0,
+                }
+                let idx = s.bsp_models.len().to_u32()
+                s.bsp_models.push(BspModelData { batches: model_batches, textures })
+                return s.models_add(name, info, ModelHandle.BspModel { index: idx })
+            }
+            .None => return s.models_placeholder(name),
+        }
     }
 
     if models_has_suffix(name, ".mdl") {
@@ -361,6 +510,22 @@ pub fn ModelStore.sprite(s: ModelStore, id: ModelId) -> Option<view Spr> {
                 return .None
             }
             s.sprites.get_view(idx)
+        }
+        _ => .None,
+    }
+}
+
+pub fn ModelStore.bsp_model(s: ModelStore, id: ModelId) -> Option<view BspModelData> {
+    if id == 0 || id.to_u64() > s.handles.len() {
+        return .None
+    }
+    match s.handles[(id - 1).to_u64()] {
+        .BspModel { index } => {
+            let idx = index.to_u64()
+            if idx >= s.bsp_models.len() {
+                return .None
+            }
+            s.bsp_models.get_view(idx)
         }
         _ => .None,
     }

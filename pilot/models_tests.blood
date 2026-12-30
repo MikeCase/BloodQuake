@@ -187,3 +187,128 @@ test "ModelStore load_named loads MDL/SPR, dedupes, placeholders and leaves hunk
         assert fs.hunk_high_used() == high_before
     }
 }
+
+test "ModelStore load_named loads standalone BSP brush model with palette" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/m/maps")?
+        std.sys.Fs.write("/m/maps/b_test.bsp", bt_phys_bsp())?
+        let fs = Fs.new(1024)
+        fs.add_game_dir("/m")?
+        fs.set_registered(true)
+        let low_before = fs.hunk_low_mark()
+        let high_before = fs.hunk_high_used()
+
+        let store = ModelStore.new()
+        store.set_palette(wt_palette()?)
+        let id = store.load_named(mut fs, "maps/b_test.bsp")
+        assert id != 0
+        assert ModelStore.count(store) == 1
+        assert ModelStore.version(store) == 1
+        assert ModelStore.name_of(store, id) == "maps/b_test.bsp"
+
+        // Mod_LoadBrushModel: bounds from submodel 0, radius RadiusFromBounds,
+        // brush numframes 2, flags/synctype 0.
+        let info = ModelStore.info(store, id)
+        assert info.kind == 4
+        assert info.mins[0] == -8.0 && info.mins[2] == -8.0
+        assert info.maxs[0] == 8.0 && info.maxs[2] == 8.0
+        assert info.radius > 13.8 && info.radius < 13.9
+        assert info.flags == 0 && info.numframes == 2 && info.synctype == 0
+        assert ModelStore.handle(store, id) == ModelHandle.BspModel { index: 0 }
+        assert ModelStore.alias(store, id).is_none()
+        assert ModelStore.sprite(store, id).is_none()
+
+        let maybe_data = ModelStore.bsp_model(store, id)
+        let .Some(data) = maybe_data else {
+            assert false
+            return
+        }
+        assert data.textures.len() == 1
+        assert data.textures[0].name == "example"
+        assert data.textures[0].width == 16 && data.textures[0].height == 16
+        assert data.textures[0].rgb.len() == 768
+        // Texture pixel 0x11 -> wt_palette entry 17 = (17, 8, 238).
+        assert data.textures[0].rgb[0] == 17
+        assert data.textures[0].rgb[1] == 8
+        assert data.textures[0].rgb[2] == 238
+        assert data.batches.len() == 1
+        assert data.batches[0].texture == 0
+        assert data.batches[0].vertices.len() == 3
+        // Face lightmap sample 0 -> palette[0x10] = (16, 8, 239).
+        assert data.batches[0].vertices[0].r == 16
+        assert data.batches[0].vertices[0].g == 8
+        assert data.batches[0].vertices[0].b == 239
+
+        // Cached by name.
+        let again = store.load_named(mut fs, "maps/b_test.bsp")
+        assert again == id
+        assert ModelStore.count(store) == 1
+        assert ModelStore.version(store) == 1
+
+        // Loading a standalone BSP must not allocate from the hunk.
+        assert fs.hunk_low_mark() == low_before
+        assert fs.hunk_high_used() == high_before
+
+        // Missing palette -> placeholder.
+        let store2 = ModelStore.new()
+        let no_pal = store2.load_named(mut fs, "maps/b_test.bsp")
+        assert no_pal != 0
+        assert ModelStore.info(store2, no_pal).kind == 0
+        assert ModelStore.handle(store2, no_pal) is .None
+        assert ModelStore.bsp_model(store2, no_pal).is_none()
+        assert ModelStore.version(store2) == 1
+        assert ModelStore.count(store2) == 1
+
+        // Bad BSP file -> placeholder, no panic.
+        std.sys.Fs.write("/m/maps/b_bad.bsp", [0x42, 0x53, 0x50, 0x21])?
+        let bad = store.load_named(mut fs, "maps/b_bad.bsp")
+        assert bad != 0 && bad != id
+        assert ModelStore.info(store, bad).kind == 0
+        assert ModelStore.handle(store, bad) is .None
+        assert ModelStore.count(store) == 2
+        assert ModelStore.version(store) == 2
+
+        // Missing BSP file -> placeholder.
+        let missing = store.load_named(mut fs, "maps/b_missing.bsp")
+        assert missing != 0
+        assert ModelStore.info(store, missing).kind == 0
+        assert ModelStore.count(store) == 3
+        assert ModelStore.version(store) == 3
+    }
+}
+
+priv fn mst_u32(raw: [u8], at: u64) -> u32 {
+    raw[at].to_u32()
+        | (raw[at + 1].to_u32() << 8)
+        | (raw[at + 2].to_u32() << 16)
+        | (raw[at + 3].to_u32() << 24)
+}
+
+test "standalone BSP with empty visibility and solid-leaf visofs 0 loads" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let raw = bt_phys_bsp()
+        let leaf_ofs = mst_u32(raw, 4 + LUMP_LEAFS * 8).to_u64()
+        let b = std.bytes.Bytes.from_vec(raw)
+        // Real maps/b_*.bsp shape: visibility lump empty, leaf 0 solid visofs 0.
+        b.put_u32_le(8 + LUMP_VISIBILITY * 8, 0)
+        b.put_u32_le(leaf_ofs + 4, 0)
+        std.sys.Fs.make_dir_all("/m/maps")?
+        std.sys.Fs.write("/m/maps/b_novis.bsp", b.into_vec())?
+        let fs = Fs.new(1024)
+        fs.add_game_dir("/m")?
+        fs.set_registered(true)
+        let store = ModelStore.new()
+        store.set_palette(wt_palette()?)
+        let id = store.load_named(mut fs, "maps/b_novis.bsp")
+        assert id != 0
+        assert ModelStore.info(store, id).kind == 4
+        let md = ModelStore.bsp_model(store, id)
+        let .Some(data) = md else {
+            assert false
+            return
+        }
+        assert data.batches.len() == 1
+        assert data.batches[0].vertices.len() == 3
+        assert data.textures.len() == 1
+    }
+}

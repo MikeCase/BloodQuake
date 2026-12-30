@@ -1,0 +1,186 @@
+// Copyright (C) 1996-1997 Id Software, Inc.
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License
+// as published by the Free Software Foundation; either version 2
+// of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+//
+// See the GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program; if not, write to the Free Software
+// Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+//
+// In-engine pause/main menu overlay: Quake palette + gfx.wad `conchars` font
+// (128x128 atlas of 16x16 cells, 8x8 px each, palette index 0 transparent),
+// drawn as clip-space textured quads in the play loop.
+
+namespace bqengine
+
+/// Number of pause menu items (index order matches `menu_label`).
+pub const MENU_ITEM_COUNT: u64 = 4
+
+/// Label of menu item `i`: 0 Resume, 1 Restart Map, 2 Fullscreen, 3 Quit.
+pub fn menu_label(i: u64) -> str {
+    if i == 0 {
+        "Resume"
+    } else if i == 1 {
+        "Restart Map"
+    } else if i == 2 {
+        "Fullscreen"
+    } else if i == 3 {
+        "Quit"
+    } else {
+        ""
+    }
+}
+
+/// Move the menu selection by `delta` (-1 = up, +1 = down) with wrap-around.
+pub fn menu_move(sel: u64, delta: i64) -> u64 {
+    let n = MENU_ITEM_COUNT.to_i64()
+    let raw = sel.to_i64() + delta
+    let wrapped = ((raw % n) + n) % n
+    wrapped.to_u64()
+}
+
+/// Load the Quake `conchars` font from `gfx.wad` in the loaded pak as an RGBA
+/// texture (128x128, 16x16 cells of 8x8 px; palette index 0 -> alpha 0, other
+/// indices -> palette RGB with alpha 255). Returns 0 when gfx.wad or the lump
+/// is missing/too small.
+pub fn load_conchars(fs: q1fs.Fs, palette: q1fs.Palette) -> u32 needs { std.sys.Fs, Gl } fails { std.sys.IoError, q1fs.WadError } {
+    let opened = fs.open_file("gfx.wad")?
+    let .Some(wad_bytes) = opened else {
+        return 0
+    }
+    let wad = q1fs.Wad.parse(std.bytes.Bytes.from_vec(move wad_bytes))?
+    let pixels = wad.get_lump_name("conchars")?
+    let count: u64 = 128 * 128
+    if pixels.len() < count {
+        return 0
+    }
+    let rgba: Vec<u8> = Vec.with_capacity(count * 4)
+    for i in 0..count {
+        let idx = pixels[i]
+        if idx == 0 {
+            rgba.push(0)
+            rgba.push(0)
+            rgba.push(0)
+            rgba.push(0)
+        } else {
+            let (r, g, b) = q1fs.Palette.rgb(palette, idx)
+            rgba.push(r)
+            rgba.push(g)
+            rgba.push(b)
+            rgba.push(255)
+        }
+    }
+    upload_texture_rgba(128, 128, rgba.view_of())
+}
+
+/// Width in pixels of `text` at `scale` pixels per font texel (each glyph cell
+/// is 8x8 texels, ASCII bytes).
+pub fn text_width(text: str, scale: f32) -> f32 {
+    text.len().to_f32() * 8.0 * scale
+}
+
+/// Append one string as clip-space glyph quads to an 8-float mesh (x,y,z,u,v,
+/// r,g,b). `x`,`y` are pixels from the screen's top-left; `scale` = pixels per
+/// font texel; `screen_w/h` is the drawable size. White vertex colour so the
+/// conchars palette colours show through under GL_MODULATE.
+pub fn append_text_2d(mut mesh: Vec<f32>, text: str, x: f32, y: f32, scale: f32, screen_w: f32, screen_h: f32) {
+    let cx = x
+    let cy = y
+    let step = 8.0 * scale
+    let du: f32 = 8.0 / 128.0
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i).to_u32()
+        // Atlas: 16 columns x 16 rows of 8x8 cells; char c is at (c & 15, c >> 4).
+        let gx = (c & 15).to_f32() * du
+        let gy = (c >> 4).to_f32() * du
+        let x0 = cx / screen_w * 2.0 - 1.0
+        let x1 = (cx + step) / screen_w * 2.0 - 1.0
+        let y0 = 1.0 - cy / screen_h * 2.0
+        let y1 = 1.0 - (cy + step) / screen_h * 2.0
+        push_vertex(mut mesh, x0, y0, 0.0, gx, gy, 1.0, 1.0, 1.0)
+        push_vertex(mut mesh, x1, y0, 0.0, gx + du, gy, 1.0, 1.0, 1.0)
+        push_vertex(mut mesh, x1, y1, 0.0, gx + du, gy + du, 1.0, 1.0, 1.0)
+        push_vertex(mut mesh, x0, y0, 0.0, gx, gy, 1.0, 1.0, 1.0)
+        push_vertex(mut mesh, x1, y1, 0.0, gx + du, gy + du, 1.0, 1.0, 1.0)
+        push_vertex(mut mesh, x0, y1, 0.0, gx, gy + du, 1.0, 1.0, 1.0)
+        cx += step
+        i += 1
+    }
+}
+
+/// Append a horizontally centred string around pixel `cx_center`.
+pub fn append_text_centered(mut mesh: Vec<f32>, text: str, cx_center: f32, y: f32, scale: f32, screen_w: f32, screen_h: f32) {
+    let x = cx_center - text_width(text, scale) * 0.5
+    append_text_2d(mut mesh, text, x, y, scale, screen_w, screen_h)
+}
+
+/// Draw the pause menu overlay over the already-rendered frozen frame:
+/// dimmed backdrop, highlighted selection bar, "BloodQuake" title, "PAUSED",
+/// the four items and two controls hint lines. `font_tex` is the conchars RGBA
+/// texture (0 -> bars only). `screen_w/h` is the GL drawable size. `mesh` is a
+/// caller-owned scratch mesh buffer (cleared and reused).
+pub fn draw_pause_menu(font_tex: u32, selected: u64, screen_w: i32, screen_h: i32, mut mesh: Vec<f32>) needs { Gl } {
+    let sw = screen_w.to_f32()
+    let sh = screen_h.to_f32()
+    let cx = sw * 0.5
+    begin_2d_overlay()
+    // Dim the frozen 3D scene (55% black over the full clip space).
+    draw_solid_quad(-1.0, -1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.55)
+
+    let title_scale: f32 = 4.0
+    let item_scale: f32 = 3.0
+    let hint_scale: f32 = 2.0
+    let title_y = sh * 0.20
+    let items_y0 = sh * 0.40
+    let item_step = item_scale * 8.0 + 18.0
+    // Selection bar behind the current item.
+    let sel_y = items_y0 + selected.to_f32() * item_step
+    let half_w = sw * 0.18
+    let bx0 = (cx - half_w) / sw * 2.0 - 1.0
+    let bx1 = (cx + half_w) / sw * 2.0 - 1.0
+    let by_top = 1.0 - (sel_y - 6.0) / sh * 2.0
+    let by_bot = 1.0 - (sel_y + item_scale * 8.0 + 6.0) / sh * 2.0
+    draw_solid_quad(bx0, by_bot, bx1, by_top, 1.0, 0.55, 0.12, 0.38)
+
+    if font_tex != 0 {
+        mesh.clear()
+        append_text_centered(mut mesh, "BloodQuake", cx, title_y, title_scale, sw, sh)
+        append_text_centered(mut mesh, "PAUSED", cx, title_y + title_scale * 8.0 + 16.0, hint_scale, sw, sh)
+        for i in 0..MENU_ITEM_COUNT {
+            let y = items_y0 + i.to_f32() * item_step
+            append_text_centered(mut mesh, menu_label(i), cx, y, item_scale, sw, sh)
+        }
+        append_text_centered(mut mesh, "WASD move   Mouse look   Space jump   LMB fire   Shift run", cx, sh - 100.0, hint_scale, sw, sh)
+        append_text_centered(mut mesh, "Esc resume   Up/Down select   Enter choose   F11 fullscreen", cx, sh - 70.0, hint_scale, sw, sh)
+        draw_textured_2d(font_tex, mesh.view_of())
+    }
+    end_2d_overlay()
+}
+
+test "menu_math" {
+    assert MENU_ITEM_COUNT == 4
+    assert menu_label(0).eq("Resume") && menu_label(1).eq("Restart Map")
+    assert menu_label(2).eq("Fullscreen") && menu_label(3).eq("Quit")
+    assert menu_move(0, -1) == 3 && menu_move(3, 1) == 0 && menu_move(1, 1) == 2
+    assert menu_move(0, 1) == 1 && menu_move(2, -1) == 1
+    assert text_width("AB", 3.0) == 48.0
+    let mesh = Vec.new<f32>()
+    append_text_2d(mut mesh, "AB", 0.0, 0.0, 2.0, 1024.0, 768.0)
+    assert mesh.len() == 2 * 6 * VERTEX_FLOATS
+    // First glyph 'A' (0x41) is atlas col 1, row 4: u = 8/128, v = 32/128; its
+    // clip-space x starts at -1 and the second vertex sits 16px right (16/1024*2).
+    assert mesh[0] == -1.0 && (mesh[3] - (8.0 / 128.0)) < 0.0001 && (mesh[4] - (32.0 / 128.0)) < 0.0001
+    assert (mesh[8] - (-1.0 + 16.0 / 1024.0 * 2.0)) < 0.0001
+    // 'B' (0x42) sits at atlas column 2, row 4: u = 16/128, v = 32/128.
+    let b = 6 * VERTEX_FLOATS
+    assert (mesh[b + 3] - (16.0 / 128.0)) < 0.0001 && (mesh[b + 4] - (32.0 / 128.0)) < 0.0001
+}

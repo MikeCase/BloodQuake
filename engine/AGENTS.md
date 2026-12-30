@@ -248,3 +248,68 @@ Run `blood check` and `blood test` after edits (both auto-sync disk).
   137/138 with 1 failing game test (`bqgame.bq phys brush trace and drop`, game/phys_tests.blood);
   engine's 14 tests all pass; engine scoped check/lint clean. The mirror stub in
   `/tmp/opencode/bqws-play` was dropped once real `Game.step` landed.
+
+## Scars (blood 0.0.23, R5 UX: resizable/fullscreen window + pause menu)
+
+- New `Sdl` funcs (window.blood): `set_window_fullscreen` (SDL_SetWindowFullscreen; 0 = windowed,
+  `SDL_WINDOW_FULLSCREEN_DESKTOP` = 0x1001), `get_window_flags` (SDL_GetWindowFlags;
+  `SDL_WINDOW_FULLSCREEN` = 0x1 -> is-fullscreen), `gl_get_drawable_size` / `get_window_size`
+  (SDL_GL_GetDrawableSize / SDL_GetWindowSize; out params as two one-element `[i32; 1]` arrays with
+  `@ptr mut w, @ptr mut h`), `set_window_size`. Window created with `SDL_WINDOW_RESIZABLE` (0x20) |
+  OPENGL | SHOWN; `--fullscreen` calls `set_window_fullscreen` right after `gl_create_context`.
+- Dynamic size: `window_drawable_size(window) -> (i32, i32)`, `window_size`, `window_is_fullscreen`,
+  `toggle_fullscreen(window) -> bool` in window.blood. Every loop queries the drawable size per frame
+  and passes it to `begin_frame_3d(camera, dw, dh)` (play + free-fly) or `draw_triangle(dw, dh)`
+  (glViewport), so resize/fullscreen adapt viewport and projection aspect automatically; no
+  SDL_WINDOWEVENT parsing needed (event type 0x200, event id byte 12, data1/data2 i32 at 16/20 if ever
+  needed). Verified live: Xlib resize 1024x768 -> 800x600 (engine end drawable=800x600); `--fullscreen`
+  -> 1920x1080 (one monitor of the 5760x1080 desktop); `--toggle-fullscreen-after 60` ->
+  `before=1024x768 after=1920x1080 fullscreen=true` (report delayed 12 frames; X11 resize is async).
+- Fullscreen keys: F11 (scancode 68) or Alt+Enter (RETURN 40 / KP_ENTER 88 + `keysym.mod` u16 at event
+  byte 24, KMOD_LALT 0x100 | KMOD_RALT 0x200 = 0x300) toggle in play, free-fly and triangle loops
+  (`event_is_fullscreen_toggle` / `event_alt`). Alt+Enter checks the modifier on the Enter keydown
+  event itself; no separate Alt key state needed.
+- Pause menu (`menu.blood` + `run_play`): `load_conchars(fs, palette)` reads gfx.wad `conchars`
+  (`fs.open_file("gfx.wad")` -> `Wad.parse` -> `get_lump_name("conchars")`, raw 128x128 bytes, no qpic
+  header) into an RGBA texture (palette index 0 -> alpha 0); glyph cell for byte c is
+  `(c & 15, c >> 4)` at 8x8 texels in the 128x128 atlas ('A' col 1 row 4: u=8/128, v=32/128; lowercase
+  cells look like small caps in Quake's font). `append_text_2d(mesh, text, x, y, scale, sw, sh)`
+  appends clip-space quads (NDC x = px/sw*2-1, y = 1 - px/sh*2, v from top); `draw_pause_menu` =
+  `begin_2d_overlay()` -> dim quad (black 0.55, blended) -> selection bar -> `draw_textured_2d`
+  (alpha test) -> `end_2d_overlay()`. render.blood added `Gl.color4f`, `Gl.blend_func`,
+  `begin_2d_overlay` (identity proj/modelview, depth off, blend src-alpha, texturing off),
+  `draw_solid_quad`, `draw_textured_2d`, `end_2d_overlay` (restores texture/blend/depth).
+- States: `menu_open` bool in `run_play`. Playing: Esc opens the menu (no quit), relative mouse off,
+  keys cleared, `game.step`/`fill_snapshot` skipped, mouse deltas ignored. Menu: Esc or Enter on
+  Resume closes it (`grab_mouse()` = relative on + drain warp + first_frame=true); Up/Down (scancodes
+  82/81, auto-repeat filtered via event byte 13) move selection (`menu_move` wraps); Enter (40/88)
+  runs: 0 Resume, 1 Restart Map (`game = bqgame.load_game(opts.target, level)?`, fresh Snapshot,
+  `view_angles` reset to spawn yaw, `log_seen = 0`, prints `play: map restarted`), 2 Fullscreen
+  (toggle, menu stays open), 3 Quit (loop exits 0 with summary). Actions go through a deferred
+  `pending: u8` resolved after the event loop so `?` and `game` reassignment stay in the main body.
+  F11/Alt+Enter toggles in the menu too. Free-fly/demo keep Esc = quit.
+- Debug hooks for scripted checks: `--menu-at N` opens the pause menu at frame N (stays open; pair
+  with `--frames` for screenshots), `--toggle-fullscreen-after N` toggles once at frame N and prints
+  `fullscreen toggle: before=WxH after=WxH fullscreen=bool` 12 frames later. Startup/end lines:
+  `window: size=WxH drawable=WxH fullscreen=bool`, `font: conchars=ok|missing`,
+  `play window end: drawable=.. fullscreen=.. menu=open|closed`.
+- Verified with real X key events (no xdotool installed; python3-Xlib + `Xlib.ext.xtest.fake_input`,
+  focus via `set_input_focus` on the xwininfo window id): Esc menu -> Esc resume -> F11 1024x768 ->
+  1920x1080 -> back -> menu Fullscreen (Down, Down, Return) to 1920x1080 -> F11 back -> menu Restart
+  Map (Down, Return; `play: map restarted (e1m1)` + respawn log) -> menu Quit (Down x3, Return) ->
+  exit 0, 115 fps, glGetError 0. Screenshots: `/tmp/opencode/bq_menu.png` (--menu-at 30),
+  `/tmp/opencode/bq_menu_live.png` (live Esc), `/tmp/opencode/bq_resumed.png`, `/tmp/opencode/bq_fs.png`
+  (1920x1080 fullscreen play), `/tmp/opencode/bq_play.png`. Scripted play still works:
+  `--frames 300 --play-input "walk=60,jump=8"` moves the player, no menu, glGetError 0.
+- `pilot/models.blood` gained `ModelHandle.BspModel { index }` + `ModelStore.bsp_model(id) ->
+  Option<view BspModelData { batches: Vec<WorldBatch>, textures: Vec<WorldTexture> }>` for standalone
+  `maps/b_*.bsp` models (needs `ModelStore.set_palette(palette)` before load_named; without it
+  load_named prints "no palette set for BSP model" and returns a placeholder). Engine matches updated:
+  `snapshot_counts` now returns `(brush, bsp, alias, sprite, placeholder)`; `draw_snapshot_entities`
+  renders `.BspModel` via `bsp_model_batches` (cached per model id in `pr.bsp_ids`/`pr.bsp_batches`:
+  upload its own textures into `pr.texture_ids`, convert batches to DrawBatches, draw with the brush
+  transform: push/translate(origin)/Rz(yaw)/Ry(+pitch)/Rx(roll)/pop); `append_entities` in
+  world_scene.blood counts `.BspModel` as skipped_unknown (engine's free-fly store sets no palette).
+  In a mirror with game calling `set_palette`, e1m1 snapshot = brush 29 / bsp 20 / alias 29 /
+  placeholder 0 and all 20 draw (warnings 0, glGetError 0); real repo game has not wired set_palette
+  yet, so they stay placeholders until the game lane adds it.

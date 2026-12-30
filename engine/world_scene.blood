@@ -500,6 +500,12 @@ priv fn append_entities(mut loader: EntityLoader, mut fs: q1fs.Fs, mut store: q1
                 note_model(mut loader, id.to_u64())
                 loader.sprites_placed += 1
             }
+            .BspModel { .. } => {
+                // Standalone maps/b_*.bsp brush models are consumed from the
+                // game snapshot in play mode; the free-fly viewer's engine
+                // store has no palette set, so count any as unknown here.
+                loader.skipped_unknown += 1
+            }
             .None => {
                 // Placeholder from ModelStore (missing/unparseable asset).
                 loader.warnings += 1
