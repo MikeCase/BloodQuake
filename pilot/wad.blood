@@ -1,0 +1,253 @@
+// Copyright (C) 1996-1997 Id Software, Inc.
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License
+// as published by the Free Software Foundation; either version 2
+// of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+//
+// See the GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program; if not, write to the Free Software
+// Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+//
+// Transliterated from id Software's WinQuake wad.c (wad.h types and constants
+// folded in; the COM_LoadHunkFile call becomes Wad.parse over an owned buffer).
+
+namespace q1fs
+
+//===============
+//   TYPES
+//===============
+
+pub const CMP_NONE: u8 = 0
+pub const CMP_LZSS: u8 = 1
+
+pub const TYP_NONE: u8 = 0
+pub const TYP_LABEL: u8 = 1
+
+pub const TYP_LUMPY: u8 = 64 // 64 + grab command number
+pub const TYP_PALETTE: u8 = 64
+pub const TYP_QTEX: u8 = 65
+pub const TYP_QPIC: u8 = 66
+pub const TYP_SOUND: u8 = 67
+pub const TYP_MIPTEX: u8 = 68
+
+pub const HEADER_SIZE: u64 = 12
+pub const LUMPINFO_SIZE: u64 = 32
+
+/// `lumpinfo_t`. `type` is a keyword in Blood, so the field is `lump_type`.
+@derive(Copy, Eq, Show)
+pub struct LumpInfo {
+    pub filepos: i32
+    pub disksize: i32
+    pub size: i32
+    pub lump_type: u8
+    pub compression: u8
+    pub pad1: u8
+    pub pad2: u8
+    pub name: [u8; 16]
+}
+
+/// The C code called Sys_Error for these; here they are values.
+@derive(Copy, Eq, Show)
+pub enum WadError {
+    BadId
+    Truncated
+    BadNumLumps
+    BadLumpOffset
+    LumpNotFound
+    BadLumpNum
+}
+
+pub fn cleanup_name(name: str) -> [u8; 16] {
+    let out = [0u8; 16]
+    let i: u64 = 0
+    while i < 16 && i < name.len() {
+        let c = name.byte(i)
+        if c == 0 {
+            break
+        }
+        if c >= 'A' && c <= 'Z' {
+            out[i] = c + ('a' - 'A')
+        } else {
+            out[i] = c
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn cleanup_bytes(input: [u8]) -> [u8; 16] {
+    let out = [0u8; 16]
+    let i: u64 = 0
+    while i < 16 && i < input.len() {
+        let c = input[i]
+        if c == 0 {
+            break
+        }
+        if c >= 'A' && c <= 'Z' {
+            out[i] = c + ('a' - 'A')
+        } else {
+            out[i] = c
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn read_u32_le(b: std.bytes.Bytes, at: u64) -> u32 {
+    b.byte(at).to_u32()
+        | (b.byte(at + 1).to_u32() << 8)
+        | (b.byte(at + 2).to_u32() << 16)
+        | (b.byte(at + 3).to_u32() << 24)
+}
+
+priv fn read_i32_le(b: std.bytes.Bytes, at: u64) -> i32 {
+    read_u32_le(b, at).to_i32()
+}
+
+/// `SwapPic`: LittleLong on both qpic_t ints, written back little-endian.
+/// On a little-endian host LittleLong is the identity, so an owned LE buffer
+/// keeps the same bytes; the read/write still pins the on-disk order.
+priv fn swap_pic(mut data: std.bytes.Bytes, at: u64) {
+    let width = read_u32_le(data, at)
+    let height = read_u32_le(data, at + 4)
+    data.put_u32_le(at, width)
+    data.put_u32_le(at + 4, height)
+}
+
+/// A parsed WAD2 image. Owns the bytes (M3 will hand it a hunk-backed buffer)
+/// plus the decoded lump table, so views into it stay valid with the Wad.
+pub struct Wad {
+    priv data: std.bytes.Bytes
+    priv lumps: Vec<LumpInfo>
+}
+
+/// `W_LoadWadFile`, minus the hunk file read: validates the WAD2 header,
+/// decodes the lump table in order, cleans names and swaps QPIC headers in
+/// place. Offsets are bounds-checked, which the C code never did.
+pub fn Wad.parse(move data: std.bytes.Bytes) -> Wad fails { WadError } {
+    if data.len() < HEADER_SIZE {
+        fail WadError.Truncated
+    }
+
+    if data.byte(0) != 'W'
+        || data.byte(1) != 'A'
+        || data.byte(2) != 'D'
+        || data.byte(3) != '2'
+    {
+        fail WadError.BadId
+    }
+
+    let numlumps = read_i32_le(data, 4)
+    let infotableofs = read_i32_le(data, 8)
+    if numlumps < 0 {
+        fail WadError.BadNumLumps
+    }
+    if infotableofs < 0 || infotableofs.to_u64() > data.len() {
+        fail WadError.BadLumpOffset
+    }
+
+    let n = numlumps.to_u64()
+    let table = infotableofs.to_u64()
+    let remaining = data.len() - table
+    if n > remaining / LUMPINFO_SIZE {
+        fail WadError.Truncated
+    }
+
+    let lumps: Vec<LumpInfo> = Vec.with_capacity(n)
+    for i in 0..n {
+        let at = table + i * LUMPINFO_SIZE
+        let filepos = read_i32_le(data, at)
+        let disksize = read_i32_le(data, at + 4)
+        let size = read_i32_le(data, at + 8)
+        let lump_type = data.byte(at + 12)
+        let compression = data.byte(at + 13)
+        let pad1 = data.byte(at + 14)
+        let pad2 = data.byte(at + 15)
+        let raw_name = [0u8; 16]
+        for j in 0..16 {
+            raw_name[j] = data.byte(at + 16 + j)
+        }
+        let name = cleanup_bytes(raw_name)
+
+        if filepos < 0 || size < 0 {
+            fail WadError.BadLumpOffset
+        }
+        let start = filepos.to_u64()
+        let len = size.to_u64()
+        if start > data.len() || len > data.len() - start {
+            fail WadError.BadLumpOffset
+        }
+
+        if lump_type == TYP_QPIC {
+            if data.len() < 8 || start > data.len() - 8 {
+                fail WadError.BadLumpOffset
+            }
+            swap_pic(mut data, start)
+        }
+
+        lumps.push(LumpInfo {
+            filepos,
+            disksize,
+            size,
+            lump_type,
+            compression,
+            pad1,
+            pad2,
+            name,
+        })
+    }
+
+    Wad { data, lumps }
+}
+
+pub fn Wad.num_lumps(w: Wad) -> u64 {
+    w.lumps.len()
+}
+
+pub fn Wad.lumps(w: Wad) -> [LumpInfo] {
+    w.lumps.view_of()
+}
+
+pub fn Wad.bytes(w: Wad) -> [u8] {
+    w.data.view_of()
+}
+
+/// `W_GetLumpinfo`: clean the name, then first lump whose cleaned 16-byte
+/// name matches (strcmp over the zero-padded names, same result).
+pub fn Wad.get_lumpinfo(w: Wad, name: str) -> LumpInfo fails { WadError } {
+    let clean = cleanup_name(name)
+    for lump in w.lumps {
+        if lump.name == clean {
+            return lump
+        }
+    }
+    fail WadError.LumpNotFound
+}
+
+priv fn lump_slice(w: Wad, lump: LumpInfo) -> [u8] {
+    let start = lump.filepos.to_u64()
+    w.data.view_range(start, start + lump.size.to_u64())
+}
+
+/// `W_GetLumpName`: the data bytes of the named lump.
+pub fn Wad.get_lump_name(w: Wad, name: str) -> [u8] fails { WadError } {
+    let lump = w.get_lumpinfo(name)?
+    lump_slice(w, lump)
+}
+
+/// `W_GetLumpNum`. The C guard `num < 0 || num > wad_numlumps` lets
+/// `num == wad_numlumps` slip through to an out-of-bounds lump; here any
+/// `num >= numlumps` fails BadLumpNum instead.
+pub fn Wad.get_lump_num(w: Wad, num: u64) -> [u8] fails { WadError } {
+    if num >= w.lumps.len() {
+        fail WadError.BadLumpNum
+    }
+    lump_slice(w, w.lumps[num])
+}

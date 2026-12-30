@@ -1,0 +1,230 @@
+namespace q1fs
+
+// Synthetic WAD2 fixtures. Layout: 12-byte header, 32-byte lumpinfo entries
+// starting at 12, lump data after the table.
+
+priv fn push_name(mut b: std.bytes.Bytes, name: str) {
+    let i: u64 = 0
+    while i < 16 {
+        if i < name.len() {
+            b.push_byte(name.byte(i))
+        } else {
+            b.push_byte(0)
+        }
+        i += 1
+    }
+}
+
+priv fn lump_entry(
+    mut b: std.bytes.Bytes,
+    filepos: i32,
+    disksize: i32,
+    size: i32,
+    lump_type: u8,
+    name: str,
+) {
+    b.push_u32_le(filepos.to_u32())
+    b.push_u32_le(disksize.to_u32())
+    b.push_u32_le(size.to_u32())
+    b.push_byte(lump_type)
+    b.push_byte(CMP_NONE)
+    b.push_byte(0)
+    b.push_byte(0)
+    push_name(mut b, name)
+}
+
+priv fn header(numlumps: u32, infotableofs: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(64)
+    b.push_bytes([0x57, 0x41, 0x44, 0x32]) // "WAD2"
+    b.push_u32_le(numlumps)
+    b.push_u32_le(infotableofs)
+    b
+}
+
+/// 4 lumps:
+///   0 "ConChars"  TYP_QPIC at 140, qpic 256x128 + 4 data bytes (12 bytes)
+///   1 "PALETTE"   TYP_PALETTE at 152, 8 bytes that look like 256x128 but must not be touched
+///   2 "ABCDEFGHIJKLMNOP" TYP_LABEL at 162, size 0 (full 16-char, no NUL)
+///   3 "Gfx.Wad"   TYP_NONE at 160, "ok" (2 bytes)
+priv fn valid_wad() -> std.bytes.Bytes {
+    let b = header(4, 12)
+    lump_entry(mut b, 140, 12, 12, TYP_QPIC, "ConChars")
+    lump_entry(mut b, 152, 8, 8, TYP_PALETTE, "PALETTE")
+    lump_entry(mut b, 162, 0, 0, TYP_LABEL, "ABCDEFGHIJKLMNOP")
+    lump_entry(mut b, 160, 2, 2, TYP_NONE, "Gfx.Wad")
+    assert b.len() == 140
+    b.push_u32_le(256)
+    b.push_u32_le(128)
+    b.push_bytes([0x11, 0x22, 0x33, 0x44])
+    b.push_bytes([0x00, 0x01, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00])
+    b.push_bytes([0x6f, 0x6b])
+    assert b.len() == 162
+    b
+}
+
+priv fn read_u32_at(s: [u8], at: u64) -> u32 {
+    s[at].to_u32()
+        | (s[at + 1].to_u32() << 8)
+        | (s[at + 2].to_u32() << 16)
+        | (s[at + 3].to_u32() << 24)
+}
+
+test "cleanup_name lowercases and zero-pads to 16 (not spaces)" {
+    let cleaned = cleanup_name("ConChars")
+    assert cleaned[0] == 'c' && cleaned[1] == 'o' && cleaned[2] == 'n'
+    assert cleaned[7] == 's'
+    for i in 8..16 {
+        assert cleaned[i] == 0
+    }
+
+    let upper = cleanup_name("GFX.WAD")
+    assert upper[0] == 'g' && upper[1] == 'f' && upper[2] == 'x' && upper[3] == '.'
+    assert upper[4] == 'w' && upper[5] == 'a' && upper[6] == 'd' && upper[7] == 0
+
+    let long = cleanup_name("ABCDEFGHIJKLMNOPQ")
+    assert long[0] == 'a' && long[15] == 'p'
+
+    let empty = cleanup_name("")
+    for i in 0..16 {
+        assert empty[i] == 0
+    }
+}
+
+test "valid wad decodes header and lump table" {
+    let w = Wad.parse(move valid_wad())?
+    assert w.num_lumps() == 4
+    let ls = w.lumps()
+    assert ls[0].name[0] == 'c' && ls[0].name[7] == 's' && ls[0].name[8] == 0
+    assert ls[0].lump_type == TYP_QPIC
+    assert ls[0].filepos == 140 && ls[0].size == 12
+    assert ls[1].name[0] == 'p' && ls[1].name[6] == 'e' && ls[1].name[7] == 0
+    assert ls[1].lump_type == TYP_PALETTE
+    assert ls[2].name[0] == 'a' && ls[2].name[15] == 'p'
+    assert ls[3].name[0] == 'g' && ls[3].name[6] == 'd' && ls[3].name[7] == 0
+    assert ls[3].size == 2
+}
+
+test "lookup by name is case-insensitive" {
+    let w = Wad.parse(move valid_wad())?
+    assert w.get_lump_name("ConChars")? == w.get_lump_name("CONCHARS")?
+    assert w.get_lump_name("conchars")?.len() == 12
+    assert w.get_lump_name("Gfx.Wad")?.len() == 2
+    assert w.get_lump_name("GFX.WAD")?[0] == 0x6f && w.get_lump_name("gfx.wad")?[1] == 0x6b
+    let info = w.get_lumpinfo("GfX.WaD")?
+    assert info.filepos == 160 && info.lump_type == TYP_NONE
+}
+
+test "16-char name without NUL matches lowercase query" {
+    let w = Wad.parse(move valid_wad())?
+    assert w.get_lumpinfo("abcdefghijklmnop")?.filepos == 162
+    assert w.get_lump_name("ABCDEFGHIJKLMNOP")?.len() == 0
+}
+
+test "QPIC width and height decode after load; non-QPIC bytes untouched" {
+    let w = Wad.parse(move valid_wad())?
+    let pic = w.get_lump_name("conchars")?
+    assert pic.len() == 12
+    assert read_u32_at(pic, 0) == 256
+    assert read_u32_at(pic, 4) == 128
+    assert pic[8] == 0x11 && pic[9] == 0x22 && pic[10] == 0x33 && pic[11] == 0x44
+
+    let pal = w.get_lump_name("palette")?
+    assert pal.len() == 8
+    assert pal == [0x00, 0x01, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00]
+}
+
+test "lookup by lump number and out-of-range guard" {
+    let w = Wad.parse(move valid_wad())?
+    assert w.get_lump_num(0)? == w.get_lump_name("conchars")?
+    assert w.get_lump_num(1)?.len() == 8
+    assert w.get_lump_num(2)?.len() == 0
+    assert w.get_lump_num(3)?[0] == 0x6f && w.get_lump_num(3)?[1] == 0x6b
+
+    let e4 = try { w.get_lump_num(4)?; false } catch { WadError.BadLumpNum => true, _ => ? }
+    assert e4
+    let e99 = try { w.get_lump_num(99)?; false } catch { WadError.BadLumpNum => true, _ => ? }
+    assert e99
+}
+
+test "missing lump fails LumpNotFound" {
+    let w = Wad.parse(move valid_wad())?
+    let missing = try { w.get_lumpinfo("nope")?; false } catch { WadError.LumpNotFound => true, _ => ? }
+    assert missing
+    let missing_data = try { w.get_lump_name("nope")?; false } catch { WadError.LumpNotFound => true, _ => ? }
+    assert missing_data
+}
+
+test "bad magic fails BadId" {
+    let b = valid_wad()
+    b.set(3, '3')
+    let got = try { Wad.parse(move b)?; false } catch { WadError.BadId => true, _ => ? }
+    assert got
+
+    let b2 = valid_wad()
+    b2.set(0, 'X')
+    let got2 = try { Wad.parse(move b2)?; false } catch { WadError.BadId => true, _ => ? }
+    assert got2
+}
+
+test "truncated header fails Truncated" {
+    let short = std.bytes.Bytes.new()
+    let got = try { Wad.parse(move short)?; false } catch { WadError.Truncated => true, _ => ? }
+    assert got
+
+    let h = header(0, 12)
+    h.truncate(11)
+    let got2 = try { Wad.parse(move h)?; false } catch { WadError.Truncated => true, _ => ? }
+    assert got2
+}
+
+test "truncated lump table fails Truncated" {
+    let b = header(2, 12)
+    // Only 40 of the 64 bytes the two entries need.
+    let pad = [0u8; 40]
+    b.push_bytes(pad)
+    let got = try { Wad.parse(move b)?; false } catch { WadError.Truncated => true, _ => ? }
+    assert got
+}
+
+test "negative numlumps fails BadNumLumps" {
+    let b = header(0xffffffff, 12)
+    let got = try { Wad.parse(move b)?; false } catch { WadError.BadNumLumps => true, _ => ? }
+    assert got
+}
+
+test "lump data out of range fails BadLumpOffset" {
+    // filepos past the end of the buffer
+    let b = header(1, 12)
+    lump_entry(mut b, 500, 4, 4, TYP_NONE, "BAD")
+    let got = try { Wad.parse(move b)?; false } catch { WadError.BadLumpOffset => true, _ => ? }
+    assert got
+
+    // size runs past the end
+    let b2 = header(1, 12)
+    lump_entry(mut b2, 12, 100, 100, TYP_NONE, "BAD")
+    let got2 = try { Wad.parse(move b2)?; false } catch { WadError.BadLumpOffset => true, _ => ? }
+    assert got2
+
+    // negative filepos
+    let b3 = header(1, 12)
+    lump_entry(mut b3, -1, 4, 4, TYP_NONE, "BAD")
+    let got3 = try { Wad.parse(move b3)?; false } catch { WadError.BadLumpOffset => true, _ => ? }
+    assert got3
+
+    // QPIC lump with fewer than 8 bytes of buffer behind it
+    let b4 = header(1, 12)
+    lump_entry(mut b4, 44, 4, 4, TYP_QPIC, "PIC")
+    b4.push_bytes([0x01, 0x02, 0x03, 0x04])
+    let got4 = try { Wad.parse(move b4)?; false } catch { WadError.BadLumpOffset => true, _ => ? }
+    assert got4
+}
+
+test "infotable offset out of range fails BadLumpOffset" {
+    let b = header(1, 200)
+    let got = try { Wad.parse(move b)?; false } catch { WadError.BadLumpOffset => true, _ => ? }
+    assert got
+
+    let b2 = header(1, 0xffffffff)
+    let got2 = try { Wad.parse(move b2)?; false } catch { WadError.BadLumpOffset => true, _ => ? }
+    assert got2
+}
