@@ -314,6 +314,7 @@ priv fn build_demo_scene(grid: u64) -> Scene needs { Gl } {
     texture_ids.push(floor_tex)
     Scene {
         batches
+        sprites: Vec.new<SpriteBillboard>()
         texture_ids
         spawn: Spawn { x: 0.0, y: 0.0, z: 32.0, yaw: std.f32.PI, pitch: -0.10 }
     }
@@ -415,6 +416,7 @@ priv fn run_3d_loop(window: SdlWindow, opts: Options, move scene: Scene) -> Loop
         for bi in 0..batch_count {
             draw_textured_mesh(scene.batches[bi].texture, scene.batches[bi].mesh.view_of())
         }
+        draw_sprites(camera, scene.sprites.view_of())
         Sdl.gl_swap_window(window)
         presented += 1
     }

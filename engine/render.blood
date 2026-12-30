@@ -45,6 +45,7 @@ pub extern service Gl {
     fn bind_texture(target: u32, texture: u32) = "glBindTexture"
     fn tex_image_2d(target: u32, level: i32, internal_format: i32, width: i32, height: i32, border: i32, format: u32, kind: u32, @ptr pixels: [u8]) = "glTexImage2D"
     fn tex_parameteri(target: u32, pname: u32, param: i32) = "glTexParameteri"
+    fn alpha_func(func: u32, threshold: f32) = "glAlphaFunc"
     // client-side arrays and indexed draw
     fn enable_client_state(array: u32) = "glEnableClientState"
     fn disable_client_state(array: u32) = "glDisableClientState"
@@ -69,10 +70,13 @@ pub const GL_RENDERER: u32 = 0x1F01
 pub const GL_VENDOR: u32 = 0x1F00
 
 priv const GL_DEPTH_TEST: u32 = 0x0B71
+priv const GL_ALPHA_TEST: u32 = 0x0BC0
+priv const GL_GREATER: u32 = 0x0204
 priv const GL_LEQUAL: u32 = 0x0203
 priv const GL_SMOOTH: u32 = 0x1D01
 priv const GL_TEXTURE_2D: u32 = 0x0DE1
 priv const GL_RGB: u32 = 0x1907
+priv const GL_RGBA: u32 = 0x1908
 priv const GL_UNSIGNED_BYTE: u32 = 0x1401
 priv const GL_FLOAT: u32 = 0x1406
 priv const GL_NEAREST: u32 = 0x2600
@@ -235,6 +239,38 @@ pub fn upload_texture(width: u64, height: u64, rgb: [u8]) -> u32 needs { Gl } {
     Gl.tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT.to_i32())
     Gl.bind_texture(GL_TEXTURE_2D, 0)
     id
+}
+
+/// Upload an RGBA8 image (`width*height*4` bytes, row-major, top row first)
+/// as a GL_TEXTURE_2D with nearest filtering and repeat wrapping. Used for
+/// palette-expanded sprites (index 255 -> alpha 0). Returns 0 on bad input.
+pub fn upload_texture_rgba(width: u64, height: u64, rgba: [u8]) -> u32 needs { Gl } {
+    if width == 0 || height == 0 || rgba.len() < width * height * 4 {
+        return 0
+    }
+    let ids: [u32; 1] = [0]
+    Gl.gen_textures(1, mut ids)
+    let id = ids[0]
+    Gl.bind_texture(GL_TEXTURE_2D, id)
+    Gl.pixel_storei(GL_UNPACK_ALIGNMENT, 1)
+    Gl.tex_image_2d(GL_TEXTURE_2D, 0, GL_RGBA.to_i32(), width.to_i32(), height.to_i32(), 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba)
+    Gl.tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST.to_i32())
+    Gl.tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST.to_i32())
+    Gl.tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT.to_i32())
+    Gl.tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT.to_i32())
+    Gl.bind_texture(GL_TEXTURE_2D, 0)
+    id
+}
+
+/// Enable alpha testing (texel alpha > 0.5 passes) for sprite quads.
+pub fn begin_alpha_test() needs { Gl } {
+    Gl.enable(GL_ALPHA_TEST)
+    Gl.alpha_func(GL_GREATER, 0.5)
+}
+
+/// Disable alpha testing after sprite quads.
+pub fn end_alpha_test() needs { Gl } {
+    Gl.disable(GL_ALPHA_TEST)
 }
 
 /// Delete a texture returned by `upload_texture` (0 is a no-op).

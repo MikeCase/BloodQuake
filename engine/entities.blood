@@ -1,0 +1,271 @@
+// Copyright (C) 1996-1997 Id Software, Inc.
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License
+// as published by the Free Software Foundation; either version 2
+// of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+//
+// See the GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program; if not, write to the Free Software
+// Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+//
+// R4b entity parsing: BSP `entities` string -> Entity list, plus the standard
+// Quake classname -> model table. Quake 1 maps carry no `.mdl`/`.spr` `model`
+// key on items/monsters/lights (only `*N` brush submodels); the game progs
+// assign models by classname, so the table below mirrors id1 QuakeC.
+
+namespace bqengine
+
+/// One parsed map entity: convenience fields plus the raw key/value map.
+/// `angles` is Quake order (pitch, yaw, roll) in degrees; a bare `angle` key
+/// is yaw with pitch/roll 0 (pr_edict.c ED_ParseEdict angle hack).
+pub struct Entity {
+    pub classname: str
+    pub origin: [f32; 3]
+    pub angles: [f32; 3]
+    pub model: str
+    pub frame: i64
+    pub skin: i64
+    pub scale: f32
+    pub values: Map<str, str>
+}
+
+/// Raw value for any key on the entity (None when absent).
+pub fn Entity.lookup(e: Entity, key: str) -> Option<str> {
+    e.values.lookup(key)
+}
+
+/// Parse space-separated floats; non-numeric tokens are skipped.
+pub fn parse_f32s(s: str) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let parts = s.split(" ")
+    for i in 0..parts.len() {
+        let p = parts[i].trim()
+        if p.len() > 0 {
+            match try { std.num.parse_f64(p)? } {
+                .Ok(v) => out.push(v.to_f32())
+                .Err(_) => {}
+            }
+        }
+    }
+    out
+}
+
+/// Parse a BSP `entities` lump into entities. Handles `{`/`}` blocks, quoted
+/// keys and values (multi-line values allowed, `\"` escapes a quote inside a
+/// value, other backslashes stay literal), and `//` comments outside quotes.
+pub fn parse_entities(text: str) -> Vec<Entity> {
+    let out: Vec<Entity> = []
+    let toks: Vec<str> = []
+    let pos: u64 = 0
+    let n = text.len()
+    let in_entity = false
+    while pos < n {
+        let c = text.byte(pos)
+        if c == '/' && pos + 1 < n && text.byte(pos + 1) == '/' {
+            pos += 2
+            while pos < n && text.byte(pos) != '\n' {
+                pos += 1
+            }
+        } else if c == '"' {
+            pos += 1
+            let buf = std.bytes.Bytes.new()
+            while pos < n {
+                let ch = text.byte(pos)
+                if ch == '\\' && pos + 1 < n && text.byte(pos + 1) == '"' {
+                    buf.push_byte('"')
+                    pos += 2
+                } else if ch == '"' {
+                    pos += 1
+                    break
+                } else {
+                    buf.push_byte(ch)
+                    pos += 1
+                }
+            }
+            if in_entity {
+                toks.push(buf.to_str() ?? "")
+            }
+        } else if c == '{' {
+            if in_entity {
+                // Unterminated previous block: salvage it.
+                out.push(entity_from_pairs(move toks))
+                toks = []
+            }
+            in_entity = true
+            pos += 1
+        } else if c == '}' {
+            if in_entity {
+                out.push(entity_from_pairs(move toks))
+                toks = []
+                in_entity = false
+            }
+            pos += 1
+        } else {
+            pos += 1
+        }
+    }
+    if in_entity {
+        // Unterminated final block (truncated entities lump): salvage it.
+        out.push(entity_from_pairs(move toks))
+    }
+    out
+}
+
+priv fn entity_from_pairs(move pairs: Vec<str>) -> Entity {
+    let values: Map<str, str> = Map.new<str, str>()
+    let classname: str = ""
+    let origin_s: str = ""
+    let angle_s: str = ""
+    let angles_s: str = ""
+    let model: str = ""
+    let frame_s: str = ""
+    let skin_s: str = ""
+    let scale_s: str = ""
+    let i: u64 = 0
+    while i + 1 < pairs.len() {
+        let k = pairs[i]
+        let v = pairs[i + 1]
+        if k == "classname" {
+            classname = v.clone()
+        } else if k == "origin" {
+            origin_s = v.clone()
+        } else if k == "angle" {
+            angle_s = v.clone()
+        } else if k == "angles" {
+            angles_s = v.clone()
+        } else if k == "model" {
+            model = v.clone()
+        } else if k == "frame" {
+            frame_s = v.clone()
+        } else if k == "skin" {
+            skin_s = v.clone()
+        } else if k == "scale" {
+            scale_s = v.clone()
+        }
+        values.insert(k.clone(), v.clone())
+        i += 2
+    }
+
+    let origin: [f32; 3] = [0.0, 0.0, 0.0]
+    if origin_s.len() > 0 {
+        let xs = parse_f32s(origin_s)
+        origin[0] = xs.get(0) ?? 0.0
+        origin[1] = xs.get(1) ?? 0.0
+        origin[2] = xs.get(2) ?? 0.0
+    }
+    let angles: [f32; 3] = [0.0, 0.0, 0.0]
+    if angles_s.len() > 0 {
+        let xs = parse_f32s(angles_s)
+        angles[0] = xs.get(0) ?? 0.0
+        angles[1] = xs.get(1) ?? 0.0
+        angles[2] = xs.get(2) ?? 0.0
+    } else if angle_s.len() > 0 {
+        // pr_edict.c: "angle" is rewritten to "0 <angle> 0".
+        angles[1] = parse_f32s(angle_s).get(0) ?? 0.0
+    }
+
+    let frame: i64 = if frame_s.len() > 0 { std.num.parse_i64(frame_s) ?? 0 } else { 0 }
+    let skin: i64 = if skin_s.len() > 0 { std.num.parse_i64(skin_s) ?? 0 } else { 0 }
+    let scale: f32 = if scale_s.len() > 0 {
+        let s = (std.num.parse_f64(scale_s) ?? 1.0).to_f32()
+        if s > 0.0 { s } else { 1.0 }
+    } else {
+        1.0
+    }
+
+    Entity { classname, origin, angles, model, frame, skin, scale, values }
+}
+
+/// Standard id1 Quake classname -> (model asset, model skin). Mirrors the
+/// `setmodel` calls in id1 QuakeC (monsters/items/weapons create their models
+/// at spawn, so the BSP entity itself has no `model` key). Brush-only items
+/// (health/ammo boxes are `maps/b_*.bsp`) and model-less entities (lights,
+/// triggers, paths) return .None.
+pub fn classname_model(classname: str) -> Option<(str, i64)> {
+    // monsters (*.qc)
+    if classname == "monster_army" { return .Some(("progs/soldier.mdl", 0)) }
+    if classname == "monster_dog" { return .Some(("progs/dog.mdl", 0)) }
+    if classname == "monster_ogre" { return .Some(("progs/ogre.mdl", 0)) }
+    if classname == "monster_ogre_marksman" { return .Some(("progs/ogre.mdl", 0)) }
+    if classname == "monster_knight" { return .Some(("progs/knight.mdl", 0)) }
+    if classname == "monster_hell_knight" { return .Some(("progs/hknight.mdl", 0)) }
+    if classname == "monster_zombie" { return .Some(("progs/zombie.mdl", 0)) }
+    if classname == "monster_enforcer" { return .Some(("progs/enforcer.mdl", 0)) }
+    if classname == "monster_shambler" { return .Some(("progs/shambler.mdl", 0)) }
+    if classname == "monster_demon1" { return .Some(("progs/demon.mdl", 0)) }
+    if classname == "monster_shalrath" { return .Some(("progs/shalrath.mdl", 0)) }
+    if classname == "monster_wizard" { return .Some(("progs/wizard.mdl", 0)) }
+    if classname == "monster_fish" { return .Some(("progs/fish.mdl", 0)) }
+    if classname == "monster_boss" { return .Some(("progs/boss.mdl", 0)) }
+    if classname == "monster_tarbaby" { return .Some(("progs/tarbaby.mdl", 0)) }
+    // items (items.qc)
+    if classname == "item_armor1" { return .Some(("progs/armor.mdl", 0)) }
+    if classname == "item_armor2" { return .Some(("progs/armor.mdl", 1)) }
+    if classname == "item_armorInv" { return .Some(("progs/armor.mdl", 2)) }
+    if classname == "item_artifact_invulnerability" { return .Some(("progs/invulner.mdl", 0)) }
+    if classname == "item_artifact_envirosuit" { return .Some(("progs/suit.mdl", 0)) }
+    if classname == "item_artifact_invisibility" { return .Some(("progs/invisibl.mdl", 0)) }
+    if classname == "item_artifact_super_damage" { return .Some(("progs/quaddama.mdl", 0)) }
+    if classname == "item_key1" { return .Some(("progs/w_s_key.mdl", 0)) }
+    if classname == "item_key2" { return .Some(("progs/w_g_key.mdl", 0)) }
+    if classname == "item_sigil" { return .Some(("progs/end1.mdl", 0)) }
+    if classname == "backpack" { return .Some(("progs/backpack.mdl", 0)) }
+    // world weapons (weapons.qc)
+    if classname == "weapon_supershotgun" { return .Some(("progs/g_shot.mdl", 0)) }
+    if classname == "weapon_nailgun" { return .Some(("progs/g_nail.mdl", 0)) }
+    if classname == "weapon_supernailgun" { return .Some(("progs/g_nail2.mdl", 0)) }
+    if classname == "weapon_grenadelauncher" { return .Some(("progs/g_rock.mdl", 0)) }
+    if classname == "weapon_rocketlauncher" { return .Some(("progs/g_rock2.mdl", 0)) }
+    if classname == "weapon_lightning" { return .Some(("progs/g_light.mdl", 0)) }
+    // lights (lights.qc)
+    if classname == "light_fluoro" { return .Some(("progs/s_light.spr", 0)) }
+    if classname == "light_fluorospark" { return .Some(("progs/s_light.spr", 0)) }
+    if classname == "light_globe" { return .Some(("progs/s_light.spr", 0)) }
+    if classname == "light_torch_small_walltorch" { return .Some(("progs/flame.mdl", 0)) }
+    if classname == "light_flame_large_yellow" { return .Some(("progs/flame2.mdl", 0)) }
+    if classname == "light_flame_small_yellow" { return .Some(("progs/flame2.mdl", 0)) }
+    if classname == "light_flame_small_white" { return .Some(("progs/flame2.mdl", 0)) }
+    // misc (misc.qc)
+    if classname == "misc_teleporttrain" { return .Some(("progs/teleport.mdl", 0)) }
+    .None
+}
+
+test "entities_parse" {
+    let ents = "// comment\n{\n\"classname\" \"worldspawn\"\n\"wad\" \"gfx/base.wad\"\n}\n{\n\"origin\" \"480 -352 88\"\n\"classname\" \"item_armor1\"\n\"angle\" \"90\"\n}\n{\n\"classname\" \"monster_army\"\n\"origin\" \"616 72 40\"\n\"angles\" \"0 180 0\"\n\"frame\" \"3\"\n\"skin\" \"1\"\n\"scale\" \"2\"\n\"message\" \"multi\nline \\\"quoted\\\" value\"\n}\n{\n\"classname\" \"func_door\"\n\"model\" \"*2\"\n\"origin\" \"-1 2 3\"\n}"
+    let list = parse_entities(ents)
+    assert list.len() == 4
+    assert list[0].classname == "worldspawn" && list[0].origin[0] == 0.0
+    let a = list[1]
+    assert a.classname == "item_armor1"
+    assert a.origin[0] == 480.0 && a.origin[1] == -352.0 && a.origin[2] == 88.0
+    assert a.angles[0] == 0.0 && a.angles[1] == 90.0 && a.angles[2] == 0.0
+    assert a.model.len() == 0
+    let m = list[2]
+    assert m.classname == "monster_army"
+    assert m.angles[0] == 0.0 && m.angles[1] == 180.0 && m.angles[2] == 0.0
+    assert m.frame == 3 && m.skin == 1 && m.scale == 2.0
+    assert (m.lookup("message") ?? "").eq("multi\nline \"quoted\" value")
+    let d = list[3]
+    assert d.model == "*2" && d.origin[0] == -1.0 && d.origin[2] == 3.0
+    // Malformed tail: unclosed block is salvaged.
+    let tail = parse_entities("{\n\"classname\" \"light\"\n\"origin\" \"1 2 3\"")
+    assert tail.len() == 1 && tail[0].classname == "light" && tail[0].origin[2] == 3.0
+}
+
+test "classname_model_table" {
+    assert (classname_model("monster_army") ?? ("", 0)).0.eq("progs/soldier.mdl")
+    let armor = classname_model("item_armor2") ?? ("", 0)
+    assert armor.0.eq("progs/armor.mdl") && armor.1 == 1
+    let spr = classname_model("light_fluorospark") ?? ("", 0)
+    assert spr.0.eq("progs/s_light.spr")
+    assert classname_model("light") is .None
+    assert classname_model("func_door") is .None
+    assert classname_model("item_health") is .None
+}

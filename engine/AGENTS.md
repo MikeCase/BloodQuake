@@ -83,3 +83,48 @@ Run `blood check` and `blood test` after edits (both auto-sync disk).
 - Summary output is written once at loop exit (buffered), so an interactive run prints nothing while
   running. SDL_Init installs SIGINT/SIGTERM handlers that post `SDL_QUIT`, so `kill <pid>` ends the loop
   cleanly: defers run, textures free, summary + `glGetError` print, exit 0.
+
+## Scars (blood 0.0.23, from R4b static entities: MDL + SPR)
+
+- Files: `entities.blood` (`parse_entities`, `Entity`, `parse_f32s`, `classname_model`), `entity_models.blood`
+  (`ANORMS` 162 normals, `rotation_apply`, `alias_shade`, `expand_rgb`/`expand_rgba`, `mdl_mesh`),
+  `world_scene.blood` (+`SpriteBillboard`, `Scene.sprites`, `draw_sprites`, MDL/SPR caches and
+  `append_entities`), `render.blood` (+`upload_texture_rgba`, `begin/end_alpha_test`, `glAlphaFunc`).
+  `window.blood` draws `draw_sprites(camera, scene.sprites.view_of())` after the batch loop.
+- Quake 1 BSP entities carry NO `.mdl`/`.spr` `model` key for items/monsters/lights — only `*N` brush
+  submodels. Models come from QuakeC by classname (verified against progs.dat strings), so
+  `classname_model` maps classname -> (asset, skin): monsters, weapons (g_*.mdl), items (armor.mdl
+  skin 0/1/2), keys, artifacts, light_fluoro/fluorospark/globe -> `progs/s_light.spr`, flames -> flame*.mdl.
+  Health/ammo pickups are brush boxes (`maps/b_*.bsp`) -> counted as skipped nomodel. Explicit
+  `"model" "progs/x.mdl|.spr"` still works when a map/mod provides it; `*N` -> skipped brush.
+- MDL UVs (gl_mesh.c BuildTris): `s = st.s; if tri.facesfront == 0 && st.onseam != 0 { s += skinwidth/2 }`;
+  `u=(s+0.5)/skinwidth`, `v=(t+0.5)/skinheight`; no v-flip. Positions: `vertex_position(frame, 0, vi)`
+  already includes scale + scale_origin, then rotate + translate by entity origin.
+- Entity rotation (gl_rmain.c R_RotateForEntity): `Rz(yaw) * Ry(-pitch) * Rx(roll)` with angles in
+  degrees (pitch, yaw, roll); `"angle"` is yaw only (pr_edict.c anglehack), `"angles"` is "p y r".
+  Quake yaw 0 faces +X, +90 faces +Y — same convention as `Camera.yaw`.
+- Alias shade: GLQuake `shadevector = normalize(cos(-yaw), sin(-yaw), 1)` dotted with the
+  `lightnormalindex` normal from anorms.h; here mapped to grey `clamp(0.45 + 0.75*max(dot,0), 0, 1)`.
+  Table indices: 5=+Z, 84=-Z, 52=+X, 143=-X. No lightmap sampling at entity origin (lighting is
+  position-independent; noted as a gap).
+- Sprites (gl_model.c + gl_rmain.c): rect `up=origin[1]`, `down=origin[1]-height`, `left=origin[0]`,
+  `right=width+origin[0]`; QUADS vertex/UV order (left,down) uv(0,1), (left,up) uv(0,0), (right,up)
+  uv(1,0), (right,down) uv(1,1); palette index 255 -> alpha 0, RGBA upload + GL_ALPHA_TEST
+  (`glAlphaFunc(GL_GREATER, 0.5)`); camera `right`/`up` basis for parallel billboards; drawn after
+  batches; entity `"scale"` multiplies rect offsets. Oriented sprites / group animation not handled.
+  The sprite currently shows (light_fluoro) is visible as the orange lamp glow in e1m1.
+- Lint traps: enum error catch arms must name variants (`q1fs.FsError { .. }` is refused); a catch-all
+  `_ => .None` that only bumps a counter still trips `silent_catch` — report via
+  `std.sys.Stdio.eprintln(msg)` in the arm and add `std.sys.Stdio` to the helper's `needs` (propagates up).
+  `SpriteBillboard` needed `@derive(Copy)`. On `str` it is `key.push(x)`, not `push_str`; use
+  `std.text.show(u64)` for u64 -> str keys.
+- Bounds/robustness: `mdl_mesh` clamps bad vertindex to 0; out-of-range entity skin falls back to skin 0;
+  unreadable MDL/SPR are caught, warned on stderr and counted (`warnings`), never abort the map load.
+- e1m1 counts: 369 entities; 54 MDL entities from 11 unique models (16,486 entity tris), 8 sprite
+  entities (1 unique: s_light.spr); skipped brush=57, nomodel=250, unknown=0, warnings=0. Totals:
+  122 batches, 96,468 verts, 32,156 tris. Perf: ~1.07 ms/frame uncapped (~934 fps), vsync ~114-117 fps
+  at 1024x768. Debug views: `--spawn 220,1520,-160,180` (soldier + dog), `--spawn 480,260,80,90`
+  (trigger room + lamp sprite). Clean shot: `import -window <id from xwininfo -root -tree>`.
+- Other lanes editing `pilot/phys.blood` / `pilot/bsp.blood` or `qc/` can transiently break the
+  workspace load (`unbound_name`, `old_syntax`); scoped `blood check <files...>` still works, and a
+  mirrored temp workspace (copied pilot+engine, no qc) builds/runs when the real one is mid-flight.

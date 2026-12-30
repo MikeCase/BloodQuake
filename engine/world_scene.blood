@@ -15,8 +15,9 @@
 // along with this program; if not, write to the Free Software
 // Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 //
-// R3b world loading: q1fs packs + BSP + palette -> GL texture ids and
-// interleaved mesh buffers, plus the info_player_start camera spawn.
+// R3b/R4b world loading: q1fs packs + BSP + palette -> GL texture ids and
+// interleaved mesh buffers for world surfaces and static entities (MDL pose 0,
+// SPR billboards), plus the info_player_start camera spawn.
 
 namespace bqengine
 
@@ -37,9 +38,25 @@ pub struct DrawBatch {
     pub mesh: Vec<f32>
 }
 
-/// GL-ready scene: draw batches, GL texture names to free, and the camera spawn.
+/// Camera-facing sprite quad: GL texture name, world origin, and the frame
+/// rect offsets from gl_model.c Mod_LoadSpriteFrame (`down = origin[1] - h`,
+/// `up = origin[1]`, `left = origin[0]`, `right = w + origin[0]`).
+@derive(Copy) pub struct SpriteBillboard {
+    pub texture: u32
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub left: f32
+    pub right: f32
+    pub up: f32
+    pub down: f32
+}
+
+/// GL-ready scene: draw batches (world + MDL entities), sprite billboards,
+/// GL texture names to free, and the camera spawn.
 pub struct Scene {
     pub batches: Vec<DrawBatch>
+    pub sprites: Vec<SpriteBillboard>
     pub texture_ids: Vec<u32>
     pub spawn: Spawn
 }
@@ -58,6 +75,16 @@ pub struct WorldStats {
     pub batches: u64
     pub vertices: u64
     pub triangles: u64
+    pub entities: u64
+    pub entity_mdl: u64
+    pub entity_sprites: u64
+    pub entity_models_loaded: u64
+    pub entity_sprites_loaded: u64
+    pub entity_triangles: u64
+    pub entity_skipped_brush: u64
+    pub entity_skipped_nomodel: u64
+    pub entity_skipped_unknown: u64
+    pub entity_warnings: u64
 }
 
 /// Load-time failures that are not q1fs errors.
@@ -152,7 +179,7 @@ pub fn parse_spawn(entities: str) -> Spawn {
 }
 
 priv fn spawn_from_entity(origin: str, angle: str) -> Spawn {
-    let xs = parse_floats(origin)
+    let xs = parse_f32s(origin)
     let ox: f32 = xs.get(0) ?? 0.0
     let oy: f32 = xs.get(1) ?? 0.0
     let oz: f32 = xs.get(2) ?? 0.0
@@ -174,21 +201,6 @@ priv fn parse_yaw_deg(angle: str) -> f32 {
     }
     let v = (std.num.parse_f64(t) ?? 0.0).to_f32()
     if v < 0.0 { 0.0 } else { v }
-}
-
-priv fn parse_floats(s: str) -> Vec<f32> {
-    let out: Vec<f32> = []
-    let parts = s.split(" ")
-    for i in 0..parts.len() {
-        let p = parts[i].trim()
-        if p.len() > 0 {
-            match try { std.num.parse_f64(p)? } {
-                .Ok(v) => out.push(v.to_f32())
-                .Err(_) => {}
-            }
-        }
-    }
-    out
 }
 
 /// Populate `fs` from `target`: a single `.pak` file, or an id1 directory
@@ -243,9 +255,265 @@ pub fn load_packs(mut fs: q1fs.Fs, target: str) -> u64 needs { std.sys.Fs } fail
     fs.num_packs()
 }
 
-/// Load the map from `target` (id1 dir or .pak), upload every texture once and
-/// convert every batch to the 8-float interleaved mesh layout.
-pub fn load_world_scene(target: str, map_file: str) -> (Scene, WorldStats) needs { std.sys.Fs, Gl } fails { q1fs.FsError, q1fs.HunkError, q1fs.BspError, q1fs.PaletteError, std.sys.IoError, SceneError } {
+//=============================================================================
+// Static entity models (R4b)
+//=============================================================================
+
+/// Working state while turning entities into draw batches and billboards.
+priv struct EntityLoader {
+    batches: Vec<DrawBatch>
+    sprites: Vec<SpriteBillboard>
+    texture_ids: Vec<u32>
+    mdl_names: Vec<str>
+    mdls: Vec<q1fs.Mdl>
+    spr_names: Vec<str>
+    sprs: Vec<q1fs.Spr>
+    tex_cache: Map<str, u32>
+    models_loaded: u64
+    sprites_loaded: u64
+    drawn: u64
+    sprites_placed: u64
+    skipped_brush: u64
+    skipped_nomodel: u64
+    skipped_unknown: u64
+    warnings: u64
+    entity_triangles: u64
+    entity_vertices: u64
+}
+
+/// Load an MDL once per unique name (cached in `loader`). A parse/IO failure
+/// bumps `warnings` and returns .None instead of aborting the map load.
+priv fn load_mdl_cached(mut loader: EntityLoader, mut fs: q1fs.Fs, name: str) -> Option<u64> needs { std.sys.Fs, std.sys.Stdio } {
+    for i in 0..loader.mdl_names.len() {
+        if loader.mdl_names[i] == name {
+            return .Some(i)
+        }
+    }
+    let loaded: Option<q1fs.Mdl> = try { .Some(q1fs.load_mdl_file(mut fs, name)?) } catch {
+        _ => {
+            loader.warnings += 1
+            let msg = "warning: failed to load model "
+            msg.push(name)
+            msg.push("\n")
+            std.sys.Stdio.eprintln(msg)
+            .None
+        }
+    }
+    let .Some(mdl) = loaded else {
+        return .None
+    }
+    loader.models_loaded += 1
+    loader.mdl_names.push(name.clone())
+    loader.mdls.push(move mdl)
+    .Some(loader.mdls.len() - 1)
+}
+
+/// Load a SPR once per unique name.
+priv fn load_spr_cached(mut loader: EntityLoader, mut fs: q1fs.Fs, name: str) -> Option<u64> needs { std.sys.Fs, std.sys.Stdio } {
+    for i in 0..loader.spr_names.len() {
+        if loader.spr_names[i] == name {
+            return .Some(i)
+        }
+    }
+    let loaded: Option<q1fs.Spr> = try { .Some(q1fs.load_spr_file(mut fs, name)?) } catch {
+        _ => {
+            loader.warnings += 1
+            let msg = "warning: failed to load sprite "
+            msg.push(name)
+            msg.push("\n")
+            std.sys.Stdio.eprintln(msg)
+            .None
+        }
+    }
+    let .Some(spr) = loaded else {
+        return .None
+    }
+    loader.sprites_loaded += 1
+    loader.spr_names.push(name.clone())
+    loader.sprs.push(move spr)
+    .Some(loader.sprs.len() - 1)
+}
+
+/// Upload (or reuse) the RGB texture for skin `skin_req` of model `midx`.
+/// Skin indices out of range fall back to skin 0. Colormap (player colors) is
+/// not applied.
+priv fn mdl_texture(mut loader: EntityLoader, midx: u64, name: str, skin_req: i64, palette: q1fs.Palette) -> u32 needs { Gl } {
+    let skin_count = q1fs.Mdl.skin_count(loader.mdls[midx])
+    let skin: u64 = if skin_req < 0 || skin_req.to_u64() >= skin_count { 0 } else { skin_req.to_u64() }
+    let key = name.clone()
+    key.push("#")
+    key.push(std.text.show(skin))
+    let cached = loader.tex_cache.lookup(key)
+    if cached is .Some(id) {
+        return id
+    }
+    let w = loader.mdls[midx].skinwidth
+    let h = loader.mdls[midx].skinheight
+    let .Some(pixels) = q1fs.Mdl.skin_pixels(loader.mdls[midx], skin, 0) else {
+        loader.warnings += 1
+        return 0
+    }
+    let rgb = expand_rgb(palette, pixels)
+    let id = upload_texture(w, h, rgb.view_of())
+    if id == 0 {
+        loader.warnings += 1
+        return 0
+    }
+    loader.tex_cache.insert(key, id)
+    loader.texture_ids.push(id)
+    id
+}
+
+/// Upload (or reuse) the RGBA texture for sprite frame 0, image 0.
+priv fn sprite_texture(mut loader: EntityLoader, sidx: u64, name: str, palette: q1fs.Palette) -> u32 needs { Gl } {
+    let cached = loader.tex_cache.lookup(name)
+    if cached is .Some(id) {
+        return id
+    }
+    let .Some(pixels) = q1fs.Spr.image_pixels(loader.sprs[sidx], 0, 0) else {
+        loader.warnings += 1
+        return 0
+    }
+    let .Some(dims) = q1fs.Spr.image_dims(loader.sprs[sidx], 0, 0) else {
+        loader.warnings += 1
+        return 0
+    }
+    let (w32, h32) = dims
+    let rgba = expand_rgba(palette, pixels)
+    let id = upload_texture_rgba(w32.to_u64(), h32.to_u64(), rgba.view_of())
+    if id == 0 {
+        loader.warnings += 1
+        return 0
+    }
+    loader.tex_cache.insert(name.clone(), id)
+    loader.texture_ids.push(id)
+    id
+}
+
+/// Turn every entity into static draw data: `*N` brush submodels are skipped,
+/// explicit `.mdl`/`.spr` model keys are honored, otherwise the classname
+/// table picks the model. MDL entities become world-space draw batches (pose
+/// 0 / frame 0 or the entity `frame`), sprite entities become billboards.
+priv fn append_entities(mut loader: EntityLoader, mut fs: q1fs.Fs, entities: Vec<Entity>, palette: q1fs.Palette) needs { std.sys.Fs, Gl, std.sys.Stdio } {
+    for ei in 0..entities.len() {
+        let model_field = entities[ei].model.clone()
+        if model_field.len() > 0 && model_field.starts_with("*") {
+            loader.skipped_brush += 1
+            continue
+        }
+        let classname = entities[ei].classname.clone()
+        let picked: Option<(str, i64)> = if model_field.len() > 0 {
+            .Some((model_field, entities[ei].skin))
+        } else {
+            classname_model(classname)
+        }
+        let .Some((model, table_skin)) = picked else {
+            loader.skipped_nomodel += 1
+            continue
+        }
+        let skin: i64 = if entities[ei].skin != 0 { entities[ei].skin } else { table_skin }
+
+        if model.ends_with(".spr") {
+            let sidx: u64 = match load_spr_cached(mut loader, mut fs, model) {
+                .Some(v) => v
+                .None => continue
+            }
+            let tex = sprite_texture(mut loader, sidx, model, palette)
+            if tex == 0 {
+                continue
+            }
+            let dims = q1fs.Spr.image_dims(loader.sprs[sidx], 0, 0)
+            let org = q1fs.Spr.image_origin(loader.sprs[sidx], 0, 0)
+            let .Some(d) = dims else {
+                loader.warnings += 1
+                continue
+            }
+            let .Some(o) = org else {
+                loader.warnings += 1
+                continue
+            }
+            let scale = entities[ei].scale
+            let w = d.0.to_f32()
+            let h = d.1.to_f32()
+            let ox = o[0].to_f32()
+            let oy = o[1].to_f32()
+            loader.sprites.push(SpriteBillboard {
+                texture: tex
+                x: entities[ei].origin[0]
+                y: entities[ei].origin[1]
+                z: entities[ei].origin[2]
+                left: ox * scale
+                right: (w + ox) * scale
+                up: oy * scale
+                down: (oy - h) * scale
+            })
+            loader.sprites_placed += 1
+            continue
+        }
+
+        if model.ends_with(".mdl") {
+            let midx: u64 = match load_mdl_cached(mut loader, mut fs, model) {
+                .Some(v) => v
+                .None => continue
+            }
+            let tex = mdl_texture(mut loader, midx, model, skin, palette)
+            if tex == 0 {
+                continue
+            }
+            let mesh = mdl_mesh(loader.mdls[midx], entities[ei].frame, entities[ei].origin, entities[ei].angles)
+            let tris = mesh.len() / VERTEX_FLOATS / 3
+            loader.entity_triangles += tris
+            loader.entity_vertices += tris * 3
+            loader.batches.push(DrawBatch { texture: tex, mesh })
+            loader.drawn += 1
+            continue
+        }
+
+        loader.skipped_unknown += 1
+    }
+}
+
+/// Draw camera-facing sprite billboards (alpha-tested RGBA quads). Mirrors
+/// gl_rmain.c R_DrawSpriteModel: camera up/right for parallel sprites, frame
+/// rect offsets composed around the entity origin, GL_QUADS order emitted as
+/// two triangles, white colour, no depth-sorting.
+pub fn draw_sprites(camera: Camera, sprites: [SpriteBillboard]) needs { Gl } {
+    if sprites.len() == 0 {
+        return
+    }
+    let (rx, ry, rz) = camera_right(camera)
+    let (ux, uy, uz) = camera_up(camera)
+    begin_alpha_test()
+    let quad = Vec.with_capacity(6 * VERTEX_FLOATS)
+    for i in 0..sprites.len() {
+        let s = sprites[i]
+        quad.clear()
+        let lx = s.x + rx * s.left
+        let ly = s.y + ry * s.left
+        let lz = s.z + rz * s.left
+        let rxw = s.x + rx * s.right
+        let ryw = s.y + ry * s.right
+        let rzw = s.z + rz * s.right
+        // (left, down) uv (0,1)
+        push_vertex(mut quad, lx + ux * s.down, ly + uy * s.down, lz + uz * s.down, 0.0, 1.0, 1.0, 1.0, 1.0)
+        // (left, up) uv (0,0)
+        push_vertex(mut quad, lx + ux * s.up, ly + uy * s.up, lz + uz * s.up, 0.0, 0.0, 1.0, 1.0, 1.0)
+        // (right, up) uv (1,0)
+        push_vertex(mut quad, rxw + ux * s.up, ryw + uy * s.up, rzw + uz * s.up, 1.0, 0.0, 1.0, 1.0, 1.0)
+        // (left, down) uv (0,1)
+        push_vertex(mut quad, lx + ux * s.down, ly + uy * s.down, lz + uz * s.down, 0.0, 1.0, 1.0, 1.0, 1.0)
+        // (right, up) uv (1,0)
+        push_vertex(mut quad, rxw + ux * s.up, ryw + uy * s.up, rzw + uz * s.up, 1.0, 0.0, 1.0, 1.0, 1.0)
+        // (right, down) uv (1,1)
+        push_vertex(mut quad, rxw + ux * s.down, ryw + uy * s.down, rzw + uz * s.down, 1.0, 1.0, 1.0, 1.0, 1.0)
+        draw_textured_mesh(s.texture, quad.view_of())
+    }
+    end_alpha_test()
+}
+
+/// Load the map from `target` (id1 dir or .pak), upload every texture once,
+/// convert world batches and static entity models to interleaved meshes.
+pub fn load_world_scene(target: str, map_file: str) -> (Scene, WorldStats) needs { std.sys.Fs, Gl, std.sys.Stdio } fails { q1fs.FsError, q1fs.HunkError, q1fs.BspError, q1fs.PaletteError, std.sys.IoError, SceneError } {
     let fs = q1fs.Fs.new(4 * 1024 * 1024)
     let packs = load_packs(mut fs, target)?
     if packs == 0 {
@@ -254,24 +522,10 @@ pub fn load_world_scene(target: str, map_file: str) -> (Scene, WorldStats) needs
     let bsp = q1fs.load_bsp_file(mut fs, map_file)?
     let palette = q1fs.load_palette(mut fs, "gfx/palette.lmp")?
     let spawn = parse_spawn(bsp.entities)
-    let stats_counts = WorldStats {
-        packs
-        bsp_version: bsp.version
-        bsp_faces: bsp.faces.len()
-        bsp_planes: bsp.planes.len()
-        bsp_vertices: bsp.vertices.len()
-        bsp_texinfos: bsp.texinfos.len()
-        bsp_textures: bsp.textures.len()
-        bsp_entity_bytes: bsp.entities.len()
-        textures: 0
-        batches: 0
-        vertices: 0
-        triangles: 0
-    }
 
     let world = q1fs.build_world(bsp, palette)
     let tex_count = world.textures.len()
-    let texture_ids: Vec<u32> = Vec.with_capacity(tex_count)
+    let texture_ids: Vec<u32> = Vec.with_capacity(tex_count + 16)
     for ti in 0..tex_count {
         let w = world.textures[ti].width
         let h = world.textures[ti].height
@@ -280,7 +534,7 @@ pub fn load_world_scene(target: str, map_file: str) -> (Scene, WorldStats) needs
     }
 
     let batch_count = world.batches.len()
-    let batches: Vec<DrawBatch> = Vec.with_capacity(batch_count)
+    let batches: Vec<DrawBatch> = Vec.with_capacity(batch_count + 64)
     let total_verts: u64 = 0
     for bi in 0..batch_count {
         let tex_index = world.batches[bi].texture
@@ -295,21 +549,61 @@ pub fn load_world_scene(target: str, map_file: str) -> (Scene, WorldStats) needs
         batches.push(DrawBatch { texture: tid, mesh })
     }
 
-    let stats = WorldStats {
-        packs: stats_counts.packs
-        bsp_version: stats_counts.bsp_version
-        bsp_faces: stats_counts.bsp_faces
-        bsp_planes: stats_counts.bsp_planes
-        bsp_vertices: stats_counts.bsp_vertices
-        bsp_texinfos: stats_counts.bsp_texinfos
-        bsp_textures: stats_counts.bsp_textures
-        bsp_entity_bytes: stats_counts.bsp_entity_bytes
-        textures: tex_count
-        batches: batch_count
-        vertices: total_verts
-        triangles: total_verts / 3
+    let entities = parse_entities(bsp.entities)
+    let entity_count = entities.len()
+    let loader = EntityLoader {
+        batches
+        sprites: Vec.with_capacity(16)
+        texture_ids
+        mdl_names: []
+        mdls: []
+        spr_names: []
+        sprs: []
+        tex_cache: Map.new<str, u32>()
+        models_loaded: 0
+        sprites_loaded: 0
+        drawn: 0
+        sprites_placed: 0
+        skipped_brush: 0
+        skipped_nomodel: 0
+        skipped_unknown: 0
+        warnings: 0
+        entity_triangles: 0
+        entity_vertices: 0
     }
-    (Scene { batches, texture_ids, spawn }, stats)
+    append_entities(mut loader, mut fs, entities, palette)
+
+    let stats = WorldStats {
+        packs
+        bsp_version: bsp.version
+        bsp_faces: bsp.faces.len()
+        bsp_planes: bsp.planes.len()
+        bsp_vertices: bsp.vertices.len()
+        bsp_texinfos: bsp.texinfos.len()
+        bsp_textures: bsp.textures.len()
+        bsp_entity_bytes: bsp.entities.len()
+        textures: tex_count
+        batches: batch_count + loader.drawn
+        vertices: total_verts + loader.entity_vertices
+        triangles: total_verts / 3 + loader.entity_triangles
+        entities: entity_count
+        entity_mdl: loader.drawn
+        entity_sprites: loader.sprites_placed
+        entity_models_loaded: loader.models_loaded
+        entity_sprites_loaded: loader.sprites_loaded
+        entity_triangles: loader.entity_triangles
+        entity_skipped_brush: loader.skipped_brush
+        entity_skipped_nomodel: loader.skipped_nomodel
+        entity_skipped_unknown: loader.skipped_unknown
+        entity_warnings: loader.warnings
+    }
+    let scene = Scene {
+        batches: loader.batches
+        sprites: loader.sprites
+        texture_ids: loader.texture_ids
+        spawn
+    }
+    (scene, stats)
 }
 
 /// Append the loading summary to `out` (pure formatting; no services).
@@ -342,6 +636,28 @@ pub fn append_world_stats(mut out: std.bytes.Bytes, s: WorldStats, map_file: str
     out.push_u64(s.vertices)
     out.push_str(" triangles: ")
     out.push_u64(s.triangles)
+    out.push_byte('\n')
+    out.push_str("entities: ")
+    out.push_u64(s.entities)
+    out.push_str(" mdl_drawn: ")
+    out.push_u64(s.entity_mdl)
+    out.push_str(" sprites_placed: ")
+    out.push_u64(s.entity_sprites)
+    out.push_str(" models_loaded: ")
+    out.push_u64(s.entity_models_loaded)
+    out.push_str(" sprites_loaded: ")
+    out.push_u64(s.entity_sprites_loaded)
+    out.push_str(" entity_triangles: ")
+    out.push_u64(s.entity_triangles)
+    out.push_byte('\n')
+    out.push_str("entities_skipped: brush=")
+    out.push_u64(s.entity_skipped_brush)
+    out.push_str(" nomodel=")
+    out.push_u64(s.entity_skipped_nomodel)
+    out.push_str(" unknown=")
+    out.push_u64(s.entity_skipped_unknown)
+    out.push_str(" warnings=")
+    out.push_u64(s.entity_warnings)
     out.push_byte('\n')
 }
 

@@ -1,0 +1,352 @@
+// Copyright (C) 1996-1997 Id Software, Inc.
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License
+// as published by the Free Software Foundation; either version 2
+// of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+//
+// See the GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program; if not, write to the Free Software
+// Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+//
+// R4b static entity geometry: MDL pose-0 triangle mesh with GLQuake UV and
+// lightnormal shading, entity rotation (R_RotateForEntity), and palette
+// expansion for skins/sprites. No animation, no brush submodels.
+
+namespace bqengine
+
+/// Degrees -> radians.
+pub const DEG_TO_RAD: f32 = 0.017453292
+
+/// Number of quantized vertex normals in Quake's alias model table.
+pub const NUM_NORMALS: u64 = 162
+
+/// r_avertexnormals from WinQuake anorms.h (162 normals, flat xyz).
+const ANORMS: [f32; 486] = [
+-0.525731, 0.000000, 0.850651,
+    -0.442863, 0.238856, 0.864188,
+    -0.295242, 0.000000, 0.955423,
+    -0.309017, 0.500000, 0.809017,
+    -0.162460, 0.262866, 0.951056,
+    0.000000, 0.000000, 1.000000,
+    0.000000, 0.850651, 0.525731,
+    -0.147621, 0.716567, 0.681718,
+    0.147621, 0.716567, 0.681718,
+    0.000000, 0.525731, 0.850651,
+    0.309017, 0.500000, 0.809017,
+    0.525731, 0.000000, 0.850651,
+    0.295242, 0.000000, 0.955423,
+    0.442863, 0.238856, 0.864188,
+    0.162460, 0.262866, 0.951056,
+    -0.681718, 0.147621, 0.716567,
+    -0.809017, 0.309017, 0.500000,
+    -0.587785, 0.425325, 0.688191,
+    -0.850651, 0.525731, 0.000000,
+    -0.864188, 0.442863, 0.238856,
+    -0.716567, 0.681718, 0.147621,
+    -0.688191, 0.587785, 0.425325,
+    -0.500000, 0.809017, 0.309017,
+    -0.238856, 0.864188, 0.442863,
+    -0.425325, 0.688191, 0.587785,
+    -0.716567, 0.681718, -0.147621,
+    -0.500000, 0.809017, -0.309017,
+    -0.525731, 0.850651, 0.000000,
+    0.000000, 0.850651, -0.525731,
+    -0.238856, 0.864188, -0.442863,
+    0.000000, 0.955423, -0.295242,
+    -0.262866, 0.951056, -0.162460,
+    0.000000, 1.000000, 0.000000,
+    0.000000, 0.955423, 0.295242,
+    -0.262866, 0.951056, 0.162460,
+    0.238856, 0.864188, 0.442863,
+    0.262866, 0.951056, 0.162460,
+    0.500000, 0.809017, 0.309017,
+    0.238856, 0.864188, -0.442863,
+    0.262866, 0.951056, -0.162460,
+    0.500000, 0.809017, -0.309017,
+    0.850651, 0.525731, 0.000000,
+    0.716567, 0.681718, 0.147621,
+    0.716567, 0.681718, -0.147621,
+    0.525731, 0.850651, 0.000000,
+    0.425325, 0.688191, 0.587785,
+    0.864188, 0.442863, 0.238856,
+    0.688191, 0.587785, 0.425325,
+    0.809017, 0.309017, 0.500000,
+    0.681718, 0.147621, 0.716567,
+    0.587785, 0.425325, 0.688191,
+    0.955423, 0.295242, 0.000000,
+    1.000000, 0.000000, 0.000000,
+    0.951056, 0.162460, 0.262866,
+    0.850651, -0.525731, 0.000000,
+    0.955423, -0.295242, 0.000000,
+    0.864188, -0.442863, 0.238856,
+    0.951056, -0.162460, 0.262866,
+    0.809017, -0.309017, 0.500000,
+    0.681718, -0.147621, 0.716567,
+    0.850651, 0.000000, 0.525731,
+    0.864188, 0.442863, -0.238856,
+    0.809017, 0.309017, -0.500000,
+    0.951056, 0.162460, -0.262866,
+    0.525731, 0.000000, -0.850651,
+    0.681718, 0.147621, -0.716567,
+    0.681718, -0.147621, -0.716567,
+    0.850651, 0.000000, -0.525731,
+    0.809017, -0.309017, -0.500000,
+    0.864188, -0.442863, -0.238856,
+    0.951056, -0.162460, -0.262866,
+    0.147621, 0.716567, -0.681718,
+    0.309017, 0.500000, -0.809017,
+    0.425325, 0.688191, -0.587785,
+    0.442863, 0.238856, -0.864188,
+    0.587785, 0.425325, -0.688191,
+    0.688191, 0.587785, -0.425325,
+    -0.147621, 0.716567, -0.681718,
+    -0.309017, 0.500000, -0.809017,
+    0.000000, 0.525731, -0.850651,
+    -0.525731, 0.000000, -0.850651,
+    -0.442863, 0.238856, -0.864188,
+    -0.295242, 0.000000, -0.955423,
+    -0.162460, 0.262866, -0.951056,
+    0.000000, 0.000000, -1.000000,
+    0.295242, 0.000000, -0.955423,
+    0.162460, 0.262866, -0.951056,
+    -0.442863, -0.238856, -0.864188,
+    -0.309017, -0.500000, -0.809017,
+    -0.162460, -0.262866, -0.951056,
+    0.000000, -0.850651, -0.525731,
+    -0.147621, -0.716567, -0.681718,
+    0.147621, -0.716567, -0.681718,
+    0.000000, -0.525731, -0.850651,
+    0.309017, -0.500000, -0.809017,
+    0.442863, -0.238856, -0.864188,
+    0.162460, -0.262866, -0.951056,
+    0.238856, -0.864188, -0.442863,
+    0.500000, -0.809017, -0.309017,
+    0.425325, -0.688191, -0.587785,
+    0.716567, -0.681718, -0.147621,
+    0.688191, -0.587785, -0.425325,
+    0.587785, -0.425325, -0.688191,
+    0.000000, -0.955423, -0.295242,
+    0.000000, -1.000000, 0.000000,
+    0.262866, -0.951056, -0.162460,
+    0.000000, -0.850651, 0.525731,
+    0.000000, -0.955423, 0.295242,
+    0.238856, -0.864188, 0.442863,
+    0.262866, -0.951056, 0.162460,
+    0.500000, -0.809017, 0.309017,
+    0.716567, -0.681718, 0.147621,
+    0.525731, -0.850651, 0.000000,
+    -0.238856, -0.864188, -0.442863,
+    -0.500000, -0.809017, -0.309017,
+    -0.262866, -0.951056, -0.162460,
+    -0.850651, -0.525731, 0.000000,
+    -0.716567, -0.681718, -0.147621,
+    -0.716567, -0.681718, 0.147621,
+    -0.525731, -0.850651, 0.000000,
+    -0.500000, -0.809017, 0.309017,
+    -0.238856, -0.864188, 0.442863,
+    -0.262866, -0.951056, 0.162460,
+    -0.864188, -0.442863, 0.238856,
+    -0.809017, -0.309017, 0.500000,
+    -0.688191, -0.587785, 0.425325,
+    -0.681718, -0.147621, 0.716567,
+    -0.442863, -0.238856, 0.864188,
+    -0.587785, -0.425325, 0.688191,
+    -0.309017, -0.500000, 0.809017,
+    -0.147621, -0.716567, 0.681718,
+    -0.425325, -0.688191, 0.587785,
+    -0.162460, -0.262866, 0.951056,
+    0.442863, -0.238856, 0.864188,
+    0.162460, -0.262866, 0.951056,
+    0.309017, -0.500000, 0.809017,
+    0.147621, -0.716567, 0.681718,
+    0.000000, -0.525731, 0.850651,
+    0.425325, -0.688191, 0.587785,
+    0.587785, -0.425325, 0.688191,
+    0.688191, -0.587785, 0.425325,
+    -0.955423, 0.295242, 0.000000,
+    -0.951056, 0.162460, 0.262866,
+    -1.000000, 0.000000, 0.000000,
+    -0.850651, 0.000000, 0.525731,
+    -0.955423, -0.295242, 0.000000,
+    -0.951056, -0.162460, 0.262866,
+    -0.864188, 0.442863, -0.238856,
+    -0.951056, 0.162460, -0.262866,
+    -0.809017, 0.309017, -0.500000,
+    -0.864188, -0.442863, -0.238856,
+    -0.951056, -0.162460, -0.262866,
+    -0.809017, -0.309017, -0.500000,
+    -0.681718, 0.147621, -0.716567,
+    -0.681718, -0.147621, -0.716567,
+    -0.850651, 0.000000, -0.525731,
+    -0.688191, 0.587785, -0.425325,
+    -0.587785, 0.425325, -0.688191,
+    -0.425325, 0.688191, -0.587785,
+    -0.425325, -0.688191, -0.587785,
+    -0.587785, -0.425325, -0.688191,
+    -0.688191, -0.587785, -0.425325,
+]
+
+/// Apply Quake entity rotation to a point, matching gl_rmain.c
+/// R_RotateForEntity: Rz(yaw) * Ry(-pitch) * Rx(roll), angles in degrees
+/// (pitch, yaw, roll). Translation by the entity origin is the caller's job.
+pub fn rotation_apply(angles_deg: [f32; 3], x: f32, y: f32, z: f32) -> (f32, f32, f32) {
+    let (pitch_s, pitch_c) = std.f32.sin_cos(-angles_deg[0] * DEG_TO_RAD)
+    let (yaw_s, yaw_c) = std.f32.sin_cos(angles_deg[1] * DEG_TO_RAD)
+    let (roll_s, roll_c) = std.f32.sin_cos(angles_deg[2] * DEG_TO_RAD)
+    // Rx(roll)
+    let y1 = y * roll_c - z * roll_s
+    let z1 = y * roll_s + z * roll_c
+    // Ry(-pitch)
+    let x2 = x * pitch_c + z1 * pitch_s
+    let z2 = -x * pitch_s + z1 * pitch_c
+    // Rz(yaw)
+    let x3 = x2 * yaw_c - y1 * yaw_s
+    let y3 = x2 * yaw_s + y1 * yaw_c
+    (x3, y3, z2)
+}
+
+/// Alias vertex shade: GLQuake builds a shade vector from the entity yaw
+/// (gl_rmain.c: shadevector = normalize(cos(-yaw), sin(-yaw), 1)) and dots
+/// it with the vertex's quantized normal. Mapped to a 0..1 grey with ambient
+/// 0.45 so faces turned away from the light stay readable.
+pub fn alias_shade(lightnormal: u8, yaw_deg: f32) -> f32 {
+    let idx: u64 = if lightnormal.to_u64() >= NUM_NORMALS { 0 } else { lightnormal.to_u64() }
+    let nx = ANORMS[idx * 3]
+    let ny = ANORMS[idx * 3 + 1]
+    let nz = ANORMS[idx * 3 + 2]
+    let (s, c) = std.f32.sin_cos(-yaw_deg * DEG_TO_RAD)
+    let lz = 1.0
+    let inv = 1.0 / std.f32.pow(c * c + s * s + lz * lz, 0.5)
+    let dot = nx * c * inv + ny * s * inv + nz * lz * inv
+    let d = if dot > 0.0 { dot } else { 0.0 }
+    std.f32.clamp(0.45 + 0.75 * d, 0.0, 1.0)
+}
+
+/// Palette-expand an 8-bit indexed image into RGB8 (3 bytes per pixel).
+pub fn expand_rgb(palette: q1fs.Palette, pixels: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(pixels.len() * 3)
+    for i in 0..pixels.len() {
+        let (r, g, b) = q1fs.Palette.rgb(palette, pixels[i])
+        out.push(r)
+        out.push(g)
+        out.push(b)
+    }
+    out
+}
+
+/// Palette-expand an 8-bit indexed sprite into RGBA8; index 255 is transparent.
+pub fn expand_rgba(palette: q1fs.Palette, pixels: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(pixels.len() * 4)
+    for i in 0..pixels.len() {
+        let idx = pixels[i]
+        if idx == 255 {
+            out.push(0)
+            out.push(0)
+            out.push(0)
+            out.push(0)
+        } else {
+            let (r, g, b) = q1fs.Palette.rgb(palette, idx)
+            out.push(r)
+            out.push(g)
+            out.push(b)
+            out.push(255)
+        }
+    }
+    out
+}
+
+/// Build the static interleaved mesh (8 f32 per vertex: world x,y,z; u,v;
+/// shade r,g,b) for one MDL entity at frame `frame`, pose 0. UVs follow
+/// gl_mesh.c BuildTris: s = (s + onseam/2 + 0.5) / skinwidth on back-side
+/// triangles (facesfront == 0), t = (t + 0.5) / skinheight, no v-flip.
+/// Positions are pose-0 `vertex_position` rotated by `angles` and translated
+/// by `origin`; colours are `alias_shade` grey (0..1).
+pub fn mdl_mesh(mdl: q1fs.Mdl, frame: i64, origin: [f32; 3], angles: [f32; 3]) -> Vec<f32> {
+    let mesh: Vec<f32> = Vec.with_capacity(q1fs.Mdl.triangle_count(mdl) * 3 * VERTEX_FLOATS)
+    let frame_count = q1fs.Mdl.frame_count(mdl)
+    let sw = mdl.skinwidth.to_f32()
+    let sh = mdl.skinheight.to_f32()
+    if frame_count == 0 || sw <= 0.0 || sh <= 0.0 {
+        return mesh
+    }
+    let frame_idx: u64 = if frame < 0 || frame.to_u64() >= frame_count { 0 } else { frame.to_u64() }
+    let .Some(pose) = q1fs.Mdl.frame_vertices(mdl, frame_idx, 0) else {
+        return mesh
+    }
+    let numtris = q1fs.Mdl.triangle_count(mdl)
+    let numverts = q1fs.Mdl.vertex_count(mdl)
+    if mdl.triangles.len() < numtris {
+        return mesh
+    }
+    let yaw_deg = angles[1]
+    let t: u64 = 0
+    while t < numtris {
+        let tri = mdl.triangles[t]
+        let facesfront = tri.facesfront != 0
+        let c: u64 = 0
+        while c < 3 {
+            let vi_raw = tri.vertindex[c]
+            let vi: u64 = if vi_raw < 0 || vi_raw.to_u64() >= numverts || vi_raw.to_u64() >= pose.len() {
+                0
+            } else {
+                vi_raw.to_u64()
+            }
+            let st = mdl.stverts[vi]
+            let s0 = st.s.to_f32()
+            let s = if !facesfront && st.onseam != 0 { s0 + sw * 0.5 } else { s0 }
+            let u = (s + 0.5) / sw
+            let v = (st.t.to_f32() + 0.5) / sh
+            let pos = q1fs.Mdl.vertex_position(mdl, frame_idx, 0, vi) ?? [0.0, 0.0, 0.0]
+            let (rx, ry, rz) = rotation_apply(angles, pos[0], pos[1], pos[2])
+            let shade = alias_shade(pose[vi].lightnormalindex, yaw_deg)
+            push_vertex(mut mesh, rx + origin[0], ry + origin[1], rz + origin[2], u, v, shade, shade, shade)
+            c += 1
+        }
+        t += 1
+    }
+    mesh
+}
+
+test "alias_rotation" {
+    // yaw +90 takes model +X to world +Y (Quake angle 90 faces +Y).
+    let (x, y, z) = rotation_apply([0.0, 90.0, 0.0], 1.0, 0.0, 0.0)
+    assert near(x, 0.0) && near(y, 1.0) && near(z, 0.0)
+    // pitch +90 is Ry(-90): model +X goes to +Z.
+    let (px, py, pz) = rotation_apply([90.0, 0.0, 0.0], 1.0, 2.0, 0.0)
+    assert near(px, 0.0) && near(py, 2.0) && near(pz, 1.0)
+    // roll +90 takes model +Y to +Z.
+    let (rx, ry, rz) = rotation_apply([0.0, 0.0, 90.0], 0.0, 1.0, 0.0)
+    assert near(rx, 0.0) && near(ry, 0.0) && near(rz, 1.0)
+    // Identity keeps the point.
+    let (ix, iy, iz) = rotation_apply([0.0, 0.0, 0.0], 3.0, -4.0, 5.0)
+    assert near(ix, 3.0) && near(iy, -4.0) && near(iz, 5.0)
+    // Composition order: yaw 90 then pitch 90 is not commutative; the C does
+    // Ry(-pitch) then Rz(yaw): +X -> +Z (pitch) -> +Z (yaw leaves Z alone).
+    let (cx, cy, cz) = rotation_apply([90.0, 90.0, 0.0], 1.0, 0.0, 0.0)
+    assert near(cx, 0.0) && near(cy, 0.0) && near(cz, 1.0)
+}
+
+test "alias_shade_table" {
+    // Index 5 is the +Z normal, index 84 is -Z: top face is brighter than bottom.
+    let top = alias_shade(5, 0.0)
+    let bottom = alias_shade(84, 0.0)
+    assert top > 0.9 && bottom >= 0.44 && bottom < 0.46
+    assert top <= 1.0 && bottom >= 0.0
+    // Out-of-range index falls back to normal 0 (no trap).
+    let oob = alias_shade(200, 45.0)
+    assert oob >= 0.0 && oob <= 1.0
+    // Yaw rotates the light: index 52 is the +X normal, 143 is -X. At yaw 0 the
+    // light vector leans +X (cos 0, sin 0, 1), so +X is bright and -X is dim;
+    // yaw 180 swaps them.
+    let posx_at_0 = alias_shade(52, 0.0)
+    let negx_at_0 = alias_shade(143, 0.0)
+    let posx_at_180 = alias_shade(52, 180.0)
+    assert posx_at_0 > 0.9 && negx_at_0 < 0.5 && posx_at_180 < 0.5
+}
