@@ -1,0 +1,223 @@
+// BloodQuake pilot: pure-data world builder. Turns the parsed BSP faces +
+// palette into render-ready triangle batches for a GL 1.x renderer.
+//
+// Formulas matched from WinQuake:
+//   texture UV: gl_rsurf.c BuildSurfaceDisplayList (lines 1494-1502):
+//     s = (DotProduct(pos, vecs[0]) + vecs[0][3]) / texture.width
+//     t = (DotProduct(pos, vecs[1]) + vecs[1][3]) / texture.height
+//     drawn as glTexCoord2f(v[3], v[4]) (gl_rsurf.c 333/344) with rows
+//     uploaded top-to-bottom (gl_draw.c GL_Upload8 1185-1223) -> NO v-flip.
+//   lightmap sample coords follow GLQuake's per-surface extents:
+//     s = (dot(pos, vecs[0]) + vecs[0][3] - texturemins[0]) >> 4
+//     t = (dot(pos, vecs[1]) + vecs[1][3] - texturemins[1]) >> 4
+//     face lm size = (extents>>4)+1 in each axis, sample = lightmap[t*smax+s].
+//     Only light style styles[0] is used (static); styles past 0 ignored.
+//     Contract simplification: lightmap byte is expanded as palette.rgb(byte).
+//   sky/liquid faces are emitted as ordinary textured geometry (no warp).
+
+namespace q1fs
+
+@derive(Copy)
+pub struct WorldVertex {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub u: f32
+    pub v: f32
+    pub r: u8
+    pub g: u8
+    pub b: u8
+}
+
+pub struct WorldBatch {
+    pub texture: u64
+    pub vertices: Vec<WorldVertex>
+}
+
+pub struct WorldTexture {
+    pub name: str
+    pub width: u64
+    pub height: u64
+    pub rgb: Vec<u8>
+}
+
+pub struct World {
+    pub textures: Vec<WorldTexture>
+    pub batches: Vec<WorldBatch>
+}
+
+pub fn build_world(bsp: Bsp, palette: Palette) -> World {
+    // Expand every bsp texture with level-0 pixels into RGB, preserving BSP
+    // order; map[b] = Some(world index) or None when the slot was missing.
+    let textures: Vec<WorldTexture> = Vec.with_capacity(bsp.textures.len())
+    let map: Vec<Option<u64>> = Vec.with_capacity(bsp.textures.len())
+    for i in 0..bsp.textures.len() {
+        let mapped: Option<u64> = .None
+        if bsp.textures[i] is .Some(tex) {
+            let w = tex.width.to_u64()
+            let h = tex.height.to_u64()
+            if w > 0 && h > 0 {
+                let wh = w * h
+                if tex.pixels.len() >= wh && wh <= std.u64.MAX / 3 {
+                    let rgb: Vec<u8> = Vec.with_capacity(wh * 3)
+                    for k in 0..wh {
+                        let c = palette.rgb(tex.pixels[k])
+                        rgb.push(c.0)
+                        rgb.push(c.1)
+                        rgb.push(c.2)
+                    }
+                    let wi = textures.len()
+                    textures.push(WorldTexture {
+                        name: tex.name_str(),
+                        width: w,
+                        height: h,
+                        rgb,
+                    })
+                    mapped = .Some(wi)
+                }
+            }
+        }
+        map.push(mapped)
+    }
+
+    let batches: Vec<WorldBatch> = Vec.with_capacity(textures.len())
+    let batch_slots: Vec<Option<u64>> = Vec.with_capacity(textures.len())
+    for _ in 0..textures.len() {
+        batch_slots.push(.None)
+    }
+
+    for fi in 0..bsp.faces.len() {
+        let f = bsp.faces[fi]
+        if f.numedges < 3 {
+            continue
+        }
+        if f.texinfo >= bsp.texinfos.len() {
+            continue
+        }
+        let tx = bsp.texinfos[f.texinfo]
+
+        let world_tex: u64 = 0
+        let has_tex = false
+        if tx.texture is .Some(ti) {
+            if ti < map.len() {
+                if map[ti] is .Some(wi) {
+                    world_tex = wi
+                    has_tex = true
+                }
+            }
+        }
+        if !has_tex {
+            continue
+        }
+
+        let n = f.numedges.to_u64()
+        let corners: Vec<u64> = Vec.with_capacity(n)
+        let corners_ok = for c in 0..n {
+            match bsp.face_vertex_index(fi, c) {
+                .Some(vi) => corners.push(vi),
+                .None => break false,
+            }
+        } else {
+            true
+        }
+        if !corners_ok {
+            continue
+        }
+
+        let smax = ((f.extents[0].to_i64() >> 4) + 1).to_u64()
+        let tmax = ((f.extents[1].to_i64() >> 4) + 1).to_u64()
+        let tw = textures[world_tex].width.to_f32()
+        let th = textures[world_tex].height.to_f32()
+
+        // Resolve one WorldVertex per face corner.
+        let face_verts: Vec<WorldVertex> = Vec.with_capacity(n)
+        for c in 0..n {
+            let vi = corners[c]
+            let pos = bsp.vertices[vi].position
+
+            let s_raw = pos[0] * tx.vecs[0][0]
+                + pos[1] * tx.vecs[0][1]
+                + pos[2] * tx.vecs[0][2]
+                + tx.vecs[0][3]
+            let t_raw = pos[0] * tx.vecs[1][0]
+                + pos[1] * tx.vecs[1][1]
+                + pos[2] * tx.vecs[1][2]
+                + tx.vecs[1][3]
+
+            let r: u8 = 255
+            let g: u8 = 255
+            let b: u8 = 255
+            if f.styles[0] != 255 && f.lightofs >= 0 {
+                match bsp.face_lightmap(fi) {
+                    .Some(lm) => {
+                        let local_s = s_raw - f.texturemins[0].to_f32()
+                        let local_t = t_raw - f.texturemins[1].to_f32()
+                        let raw_s = local_s.to_i64() >> 4
+                        let raw_t = local_t.to_i64() >> 4
+                        let si = if raw_s < 0 {
+                            0
+                        } else if raw_s.to_u64() >= smax {
+                            smax - 1
+                        } else {
+                            raw_s.to_u64()
+                        }
+                        let ti = if raw_t < 0 {
+                            0
+                        } else if raw_t.to_u64() >= tmax {
+                            tmax - 1
+                        } else {
+                            raw_t.to_u64()
+                        }
+                        let idx = ti * smax + si
+                        if idx < lm.len() {
+                            let col = palette.rgb(lm[idx])
+                            r = col.0
+                            g = col.1
+                            b = col.2
+                        }
+                    }
+                    .None => {}
+                }
+            }
+
+            face_verts.push(WorldVertex {
+                x: pos[0],
+                y: pos[1],
+                z: pos[2],
+                u: s_raw / tw,
+                v: t_raw / th,
+                r,
+                g,
+                b,
+            })
+        }
+
+        // Get or create the batch for this world texture.
+        let batch_idx: u64 = 0
+        match batch_slots[world_tex] {
+            .Some(bi) => {
+                batch_idx = bi
+            }
+            .None => {
+                let bi = batches.len()
+                batches.push(WorldBatch {
+                    texture: world_tex,
+                    vertices: Vec.with_capacity((n - 2) * 3),
+                })
+                batch_slots[world_tex] = .Some(bi)
+                batch_idx = bi
+            }
+        }
+
+        // Convex fan from corner 0: (0, i, i+1).
+        let i: u64 = 1
+        while i + 1 < n {
+            batches[batch_idx].vertices.push(face_verts[0])
+            batches[batch_idx].vertices.push(face_verts[i])
+            batches[batch_idx].vertices.push(face_verts[i + 1])
+            i += 1
+        }
+    }
+
+    World { textures, batches }
+}

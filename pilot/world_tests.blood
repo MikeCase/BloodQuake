@@ -1,0 +1,295 @@
+namespace q1fs
+
+// Synthetic world-builder fixtures: a quad face (texture texa, lightmapped)
+// and a triangle face (texture texb, no lightmap).
+
+priv fn wt_f32(mut b: std.bytes.Bytes, v: f32) {
+    b.push_u32_le(std.f32.to_bits(v))
+}
+
+priv fn wt_name16(mut b: std.bytes.Bytes, s: str) {
+    for i in 0..16u64 {
+        if i < s.len() {
+            b.push_byte(s.byte(i))
+        } else {
+            b.push_byte(0)
+        }
+    }
+}
+
+priv fn wt_miptex(mut b: std.bytes.Bytes, name: str, fill: u8) {
+    wt_name16(mut b, name)
+    b.push_u32_le(16)
+    b.push_u32_le(16)
+    b.push_u32_le(40)
+    b.push_u32_le(296)
+    b.push_u32_le(360)
+    b.push_u32_le(376)
+    for k in 0..340u64 {
+        if k < 256 {
+            b.push_byte(fill)
+        } else {
+            b.push_byte(0)
+        }
+    }
+}
+
+priv fn wt_quad_bsp() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for _ in 0..BSP_HEADER_SIZE {
+        b.push_byte(0)
+    }
+    let offs: [u32; 15] = [0; 15]
+    let lens: [u32; 15] = [0; 15]
+
+    // entities
+    offs[LUMP_ENTITIES] = b.len().to_u32()
+    b.push_str("worldspawn")
+    lens[LUMP_ENTITIES] = (b.len() - offs[LUMP_ENTITIES].to_u64()).to_u32()
+
+    // plane z=1
+    offs[LUMP_PLANES] = b.len().to_u32()
+    wt_f32(mut b, 0.0)
+    wt_f32(mut b, 0.0)
+    wt_f32(mut b, 1.0)
+    wt_f32(mut b, 0.0)
+    b.push_u32_le(2)
+    lens[LUMP_PLANES] = (b.len() - offs[LUMP_PLANES].to_u64()).to_u32()
+
+    // textures: texa (0x11 pixels), texb (0x22 pixels)
+    offs[LUMP_TEXTURES] = b.len().to_u32()
+    b.push_u32_le(2)
+    b.push_u32_le(12) // dmiptexlump header 4 + 2*4
+    b.push_u32_le(392) // 12 + 380
+    wt_miptex(mut b, "texa", 0x11)
+    wt_miptex(mut b, "texb", 0x22)
+    lens[LUMP_TEXTURES] = (b.len() - offs[LUMP_TEXTURES].to_u64()).to_u32()
+
+    // vertices: A(0,0,0) B(16,0,0) C(16,16,0) D(0,16,0)
+    offs[LUMP_VERTEXES] = b.len().to_u32()
+    wt_f32(mut b, 0.0)
+    wt_f32(mut b, 0.0)
+    wt_f32(mut b, 0.0)
+    wt_f32(mut b, 16.0)
+    wt_f32(mut b, 0.0)
+    wt_f32(mut b, 0.0)
+    wt_f32(mut b, 16.0)
+    wt_f32(mut b, 16.0)
+    wt_f32(mut b, 0.0)
+    wt_f32(mut b, 0.0)
+    wt_f32(mut b, 16.0)
+    wt_f32(mut b, 0.0)
+    lens[LUMP_VERTEXES] = (b.len() - offs[LUMP_VERTEXES].to_u64()).to_u32()
+
+    // texinfos: s=(1,0,0,0), t=(0,1,0,0); texinfo 0 -> miptex 0, texinfo 1 -> 1
+    offs[LUMP_TEXINFO] = b.len().to_u32()
+    for m in 0..2u64 {
+        wt_f32(mut b, 1.0)
+        wt_f32(mut b, 0.0)
+        wt_f32(mut b, 0.0)
+        wt_f32(mut b, 0.0)
+        wt_f32(mut b, 0.0)
+        wt_f32(mut b, 1.0)
+        wt_f32(mut b, 0.0)
+        wt_f32(mut b, 0.0)
+        b.push_u32_le(m.to_u32())
+        b.push_u32_le(0)
+    }
+    lens[LUMP_TEXINFO] = (b.len() - offs[LUMP_TEXINFO].to_u64()).to_u32()
+
+    // faces: face0 quad texinfo0 lightofs0 style0;
+    //        face1 triangle texinfo1 styles all 255 lightofs -1
+    offs[LUMP_FACES] = b.len().to_u32()
+    b.push_u16_le(0)
+    b.push_u16_le(0)
+    b.push_u32_le(0)
+    b.push_u16_le(4)
+    b.push_u16_le(0)
+    b.push_byte(0)
+    b.push_byte(255)
+    b.push_byte(255)
+    b.push_byte(255)
+    b.push_u32_le(0)
+    b.push_u16_le(0)
+    b.push_u16_le(0)
+    b.push_u32_le(0)
+    b.push_u16_le(3)
+    b.push_u16_le(1)
+    b.push_byte(255)
+    b.push_byte(255)
+    b.push_byte(255)
+    b.push_byte(255)
+    b.push_u32_le((-1i32).to_u32())
+    lens[LUMP_FACES] = (b.len() - offs[LUMP_FACES].to_u64()).to_u32()
+
+    // lighting: 4 samples
+    offs[LUMP_LIGHTING] = b.len().to_u32()
+    b.push_bytes([0x10, 0x20, 0x30, 0x40])
+    lens[LUMP_LIGHTING] = (b.len() - offs[LUMP_LIGHTING].to_u64()).to_u32()
+
+    // edges: e0=(0,0), e1=(0,1), e2=(1,2), e3=(2,3), e4=(3,0)
+    offs[LUMP_EDGES] = b.len().to_u32()
+    b.push_u16_le(0)
+    b.push_u16_le(0)
+    b.push_u16_le(0)
+    b.push_u16_le(1)
+    b.push_u16_le(1)
+    b.push_u16_le(2)
+    b.push_u16_le(2)
+    b.push_u16_le(3)
+    b.push_u16_le(3)
+    b.push_u16_le(0)
+    lens[LUMP_EDGES] = (b.len() - offs[LUMP_EDGES].to_u64()).to_u32()
+
+    // surfedges: [1,2,3,4] -> quad corners 0,1,2,3
+    offs[LUMP_SURFEDGES] = b.len().to_u32()
+    b.push_u32_le(1)
+    b.push_u32_le(2)
+    b.push_u32_le(3)
+    b.push_u32_le(4)
+    lens[LUMP_SURFEDGES] = (b.len() - offs[LUMP_SURFEDGES].to_u64()).to_u32()
+
+    b.put_u32_le(0, BSPVERSION.to_u32())
+    for i in 0..HEADER_LUMPS {
+        b.put_u32_le(4 + i * 8, offs[i])
+        b.put_u32_le(8 + i * 8, lens[i])
+    }
+    b.into_vec()
+}
+
+priv fn wt_u32(raw: [u8], at: u64) -> u32 {
+    raw[at].to_u32()
+        | (raw[at + 1].to_u32() << 8)
+        | (raw[at + 2].to_u32() << 16)
+        | (raw[at + 3].to_u32() << 24)
+}
+
+priv fn wt_patch_u32(raw: Vec<u8>, at: u64, v: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(raw.len())
+    b.push_bytes(raw.view_of())
+    b.put_u32_le(at, v)
+    b.into_vec()
+}
+
+priv fn wt_patch_u16(raw: Vec<u8>, at: u64, v: u16) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(raw.len())
+    b.push_bytes(raw.view_of())
+    b.put_u16_le(at, v)
+    b.into_vec()
+}
+
+priv fn wt_lump_ofs(raw: Vec<u8>, lump: u64) -> u64 {
+    wt_u32(raw, 4 + lump * 8).to_u64()
+}
+
+priv fn wt_palette() -> Palette fails { PaletteError } {
+    let v: Vec<u8> = Vec.with_capacity(PALETTE_SIZE)
+    for i in 0..256u64 {
+        v.push(i.to_u8())
+        v.push((i / 2).to_u8())
+        v.push((255 - i).to_u8())
+    }
+    Palette.parse(v.view_of())?
+}
+
+test "quad face triangulates with expected UVs and lightmap colours" {
+    let bsp = Bsp.parse(std.bytes.Bytes.from_vec(wt_quad_bsp()))?
+    let pal = wt_palette()?
+    let world = build_world(bsp, pal)
+
+    assert world.textures.len() == 2
+    assert world.textures[0].name == "texa"
+    assert world.textures[0].width == 16 && world.textures[0].height == 16
+    assert world.textures[0].rgb.len() == 768
+    assert world.textures[0].rgb[0] == 17 && world.textures[0].rgb[1] == 8 && world.textures[0].rgb[2] == 238
+    assert world.textures[1].name == "texb"
+    assert world.textures[1].rgb[0] == 34 && world.textures[1].rgb[1] == 17 && world.textures[1].rgb[2] == 221
+
+    assert world.batches.len() == 2
+    assert world.batches[0].texture == 0
+    assert world.batches[1].texture == 1
+
+    // Face 0 is a quad: fan (0,1,2) + (0,2,3) = 2 triangles = 6 vertices.
+    let v = world.batches[0].vertices
+    assert v.len() == 6
+    assert v.len() % 3 == 0
+
+    // A (0,0,0): u0 v0, lightmap index 0 -> palette[0x10] = 16,8,239
+    assert v[0].x == 0.0 && v[0].y == 0.0 && v[0].z == 0.0
+    assert v[0].u == 0.0 && v[0].v == 0.0
+    assert v[0].r == 16 && v[0].g == 8 && v[0].b == 239
+
+    // B (16,0,0): u1 v0, lightmap index 1 -> palette[0x20] = 32,16,223
+    assert v[1].x == 16.0 && v[1].y == 0.0
+    assert v[1].u == 1.0 && v[1].v == 0.0
+    assert v[1].r == 32 && v[1].g == 16 && v[1].b == 223
+
+    // C (16,16,0): u1 v1, lightmap index 3 -> palette[0x40] = 64,32,191
+    assert v[2].x == 16.0 && v[2].y == 16.0
+    assert v[2].u == 1.0 && v[2].v == 1.0
+    assert v[2].r == 64 && v[2].g == 32 && v[2].b == 191
+
+    // Second triangle starts at A again.
+    assert v[3].x == 0.0 && v[3].y == 0.0 && v[3].u == 0.0 && v[3].v == 0.0
+    assert v[3].r == 16 && v[3].g == 8 && v[3].b == 239
+
+    // C again, then D (0,16,0): lightmap index 2 -> palette[0x30] = 48,24,207
+    assert v[4].x == 16.0 && v[4].y == 16.0 && v[4].u == 1.0 && v[4].v == 1.0
+    assert v[4].r == 64 && v[4].g == 32 && v[4].b == 191
+    assert v[5].x == 0.0 && v[5].y == 16.0 && v[5].u == 0.0 && v[5].v == 1.0
+    assert v[5].r == 48 && v[5].g == 24 && v[5].b == 207
+
+    // Face 1: triangle with no lightmap (styles[0] == 255, lightofs -1) -> white.
+    let v2 = world.batches[1].vertices
+    assert v2.len() == 3
+    assert v2[0].x == 0.0 && v2[1].x == 16.0 && v2[2].x == 16.0 && v2[2].y == 16.0
+    assert v2[0].u == 0.0 && v2[1].u == 1.0 && v2[2].v == 1.0
+    assert v2[0].r == 255 && v2[0].g == 255 && v2[0].b == 255
+    assert v2[1].r == 255 && v2[1].g == 255 && v2[1].b == 255
+    assert v2[2].r == 255 && v2[2].g == 255 && v2[2].b == 255
+}
+
+test "faces sharing a texture accumulate into one batch" {
+    let raw = wt_quad_bsp()
+    let face_ofs = wt_lump_ofs(raw, LUMP_FACES)
+    // Patch face1's texinfo (second face +10 bytes) to 0.
+    let patched = wt_patch_u16(raw, face_ofs + 20 + 10, 0)
+    let bsp = Bsp.parse(std.bytes.Bytes.from_vec(patched))?
+    let pal = wt_palette()?
+    let world = build_world(bsp, pal)
+
+    assert world.batches.len() == 1
+    assert world.batches[0].texture == 0
+    let v = world.batches[0].vertices
+    // 6 vertices from quad + 3 from triangle.
+    assert v.len() == 9
+    assert v[6].r == 255 && v[6].g == 255 && v[6].b == 255
+    assert v[6].x == 0.0 && v[7].x == 16.0 && v[8].x == 16.0
+}
+
+test "missing texture skips faces and yields no batches" {
+    let raw = wt_quad_bsp()
+    let tex_ofs = wt_lump_ofs(raw, LUMP_TEXTURES)
+    // dataofs[0] and dataofs[1] -> -1
+    let p0 = wt_patch_u32(raw, tex_ofs + 4, 0xffffffff)
+    let p1 = wt_patch_u32(p0, tex_ofs + 8, 0xffffffff)
+    let bsp = Bsp.parse(std.bytes.Bytes.from_vec(p1))?
+    let pal = wt_palette()?
+    let world = build_world(bsp, pal)
+    assert world.textures.len() == 0
+    assert world.batches.len() == 0
+}
+
+test "lightofs -1 makes a styled face white" {
+    let raw = wt_quad_bsp()
+    let face_ofs = wt_lump_ofs(raw, LUMP_FACES)
+    // Face0 lightofs at +16 -> -1 (style0 remains 0).
+    let patched = wt_patch_u32(raw, face_ofs + 16, 0xffffffff)
+    let bsp = Bsp.parse(std.bytes.Bytes.from_vec(patched))?
+    let pal = wt_palette()?
+    let world = build_world(bsp, pal)
+    let v = world.batches[0].vertices
+    assert v.len() == 6
+    assert v[0].r == 255 && v[0].g == 255 && v[0].b == 255
+    assert v[2].r == 255 && v[2].g == 255 && v[2].b == 255
+}

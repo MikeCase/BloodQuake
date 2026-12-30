@@ -20,7 +20,7 @@ with WASD + mouse from `e1m1.bsp` in the user's PAK0.
 |---|---|
 | R0 smoke | done — `bqengine` opens SDL2+GL 4.6 window, presents frames |
 | R1 BSP loader | done — `bsp.blood`: BSP29 + miptex + palette (`e1m1`: 5516 faces, 81 textures) |
-| R2 world geometry | faces → GL vertex/lightmap arrays, texture + lightmap upload |
+| R2 world geometry | done — `world.blood`: e1m1 → 81 textures, 68 batches, 15,670 tris, per-vertex lightmap colour |
 | R3 renderer + camera | render e1m1, free-fly camera, quit — first light |
 | R4 models | MDL alias/sprite loader + renderer |
 | R5 game | QuakeC VM (`progs.dat`), server physics/edicts |
