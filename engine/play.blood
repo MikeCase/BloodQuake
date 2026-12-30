@@ -1,0 +1,548 @@
+// Copyright (C) 1996-1997 Id Software, Inc.
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License
+// as published by the Free Software Foundation; either version 2
+// of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+//
+// See the GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program; if not, write to the Free Software
+// Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+//
+// R5 play mode (`--play`): the playable loop. Map geometry comes from
+// `load_play_geometry` (world submodel 0 + per-submodel brush meshes, no static
+// BSP entities); the game (`bqgame.load_game`) boots QuakeC and is stepped with
+// a `Cmd` built from SDL input each frame; everything dynamic is drawn from the
+// resulting `Snapshot` (brush submodels, alias models, sprites, viewmodel).
+
+namespace bqengine
+
+// Play tuning (Quake cmd units/s; Shift doubles forward/side speed).
+priv const PLAY_FORWARD_SPEED: f32 = 200.0
+priv const PLAY_SIDE_SPEED: f32 = 350.0
+priv const PLAY_UP_SPEED: f32 = 200.0
+/// Mouse look sensitivity in Quake degrees per pixel.
+priv const PLAY_LOOK_DEG_PER_PX: f32 = 0.15
+priv const PLAY_MAX_PITCH: f32 = 89.0
+// SDL scancodes 30..37 are the digit keys 1..8 (impulse 1..8).
+priv const PLAY_DIGIT_1: u32 = 30
+priv const PLAY_DIGIT_8: u32 = 37
+
+/// Scripted input phases for `--play-input "walk=N,jump=N,fire=N"`, executed
+/// in that fixed order from frame 0: N frames `forwardmove=200`, then N frames
+/// with the jump button (bit1), then N frames with the attack button (bit0).
+/// Missing keys default to 0.
+@derive(Copy) pub struct PlayScript {
+    pub walk: u64 = 0
+    pub jump: u64 = 0
+    pub fire: u64 = 0
+}
+
+/// Parse `walk=N,jump=N,fire=N` (comma-separated, any order; unknown keys and
+/// malformed values are ignored).
+pub fn parse_play_input(s: str) -> PlayScript {
+    let sc = PlayScript {}
+    let parts = s.split(",")
+    for i in 0..parts.len() {
+        let p = parts[i].trim()
+        if p.len() > 0 {
+            let eq = p.find("=") ?? p.len()
+            let n: u64 = if eq < p.len() { std.num.parse_u64(p[eq + 1..].trim()) ?? 0 } else { 0 }
+            let k = p[0..eq]
+            if k == "walk" {
+                sc.walk = n
+            } else if k == "jump" {
+                sc.jump = n
+            } else if k == "fire" {
+                sc.fire = n
+            }
+        }
+    }
+    sc
+}
+
+/// Keys / buttons held between SDL events during play.
+@derive(Copy) priv struct PlayKeys {
+    forward: bool = false
+    back: bool = false
+    left: bool = false
+    right: bool = false
+    jump: bool = false
+    attack: bool = false
+    fast: bool = false
+}
+
+/// Build one `Cmd` from held keys plus the scripted phase for `frame`.
+/// `forwardmove` = (W - S + script walk) * 200, `sidemove` = (D - A) * 350,
+/// Shift doubles both; buttons bit0 = attack (LMB or `fire`), bit1 = jump
+/// (Space or `jump`); `upmove` stays 0; `view_angles` is Quake (pitch, yaw,
+/// roll) degrees.
+priv fn build_play_cmd(keys: PlayKeys, script: PlayScript, frame: u64, view_angles: [f32; 3], impulse: u8) -> Cmd {
+    let walk_on = frame < script.walk
+    let jump_end = script.walk + script.jump
+    let fire_end = jump_end + script.fire
+    let jump_on = frame >= script.walk && frame < jump_end
+    let fire_on = frame >= jump_end && frame < fire_end
+    let mul: f32 = if keys.fast { 2.0 } else { 1.0 }
+    let fwd = axis(keys.forward, keys.back) + (if walk_on { 1.0 } else { 0.0 })
+    let f = if fwd > 1.0 {
+        1.0
+    } else if fwd < -1.0 {
+        -1.0
+    } else {
+        fwd
+    }
+    let side = axis(keys.right, keys.left)
+    let b_attack: u8 = if keys.attack || fire_on { 1 } else { 0 }
+    let b_jump: u8 = if keys.jump || jump_on { 2 } else { 0 }
+    Cmd {
+        forwardmove: f * PLAY_FORWARD_SPEED * mul
+        sidemove: side * PLAY_SIDE_SPEED * mul
+        upmove: 0.0
+        buttons: b_attack | b_jump
+        impulse
+        view_angles
+    }
+}
+
+/// Render-side state for a play session: palette for skin/sprite expansion,
+/// GL texture cache, scratch sprite list and per-frame entity counters.
+priv struct PlayRender {
+    palette: q1fs.Palette
+    tex_cache: Map<str, u32>
+    texture_ids: Vec<u32>
+    sprites: Vec<SpriteBillboard>
+    warnings: u64
+    entity_brush: u64
+    entity_alias: u64
+    entity_sprite: u64
+    entity_placeholder: u64
+}
+
+/// Upload (or reuse) the RGB skin texture for alias model `id` (skin `skin_req`;
+/// out-of-range falls back to skin 0). Cache key `"a<id>#<skin>"`.
+priv fn alias_tex(mut pr: PlayRender, store: q1fs.ModelStore, id: q1fs.ModelId, skin_req: i64) -> u32 needs { Gl } {
+    let .Some(mdl) = store.alias(id) else {
+        pr.warnings += 1
+        return 0
+    }
+    let skin_count = q1fs.Mdl.skin_count(mdl)
+    let skin: u64 = if skin_req < 0 || skin_req.to_u64() >= skin_count { 0 } else { skin_req.to_u64() }
+    let key = "a"
+    key.push(std.text.show(id.to_u64()))
+    key.push("#")
+    key.push(std.text.show(skin))
+    let cached = pr.tex_cache.lookup(key)
+    if cached is .Some(tex) {
+        return tex
+    }
+    let w = mdl.skinwidth
+    let h = mdl.skinheight
+    let .Some(pixels) = q1fs.Mdl.skin_pixels(mdl, skin, 0) else {
+        pr.warnings += 1
+        return 0
+    }
+    let rgb = expand_rgb(pr.palette, pixels)
+    let tex = upload_texture(w, h, rgb.view_of())
+    if tex == 0 {
+        pr.warnings += 1
+        return 0
+    }
+    pr.tex_cache.insert(key, tex)
+    pr.texture_ids.push(tex)
+    tex
+}
+
+/// Upload (or reuse) the RGBA texture for sprite `id` (frame 0, image 0).
+/// Cache key `"s<id>"`.
+priv fn sprite_tex(mut pr: PlayRender, store: q1fs.ModelStore, id: q1fs.ModelId) -> u32 needs { Gl } {
+    let key = "s"
+    key.push(std.text.show(id.to_u64()))
+    let cached = pr.tex_cache.lookup(key)
+    if cached is .Some(tex) {
+        return tex
+    }
+    let .Some(spr) = store.sprite(id) else {
+        pr.warnings += 1
+        return 0
+    }
+    let .Some(pixels) = q1fs.Spr.image_pixels(spr, 0, 0) else {
+        pr.warnings += 1
+        return 0
+    }
+    let .Some(dims) = q1fs.Spr.image_dims(spr, 0, 0) else {
+        pr.warnings += 1
+        return 0
+    }
+    let (w32, h32) = dims
+    let rgba = expand_rgba(pr.palette, pixels)
+    let tex = upload_texture_rgba(w32.to_u64(), h32.to_u64(), rgba.view_of())
+    if tex == 0 {
+        pr.warnings += 1
+        return 0
+    }
+    pr.tex_cache.insert(key, tex)
+    pr.texture_ids.push(tex)
+    tex
+}
+
+/// Count snapshot entities by ModelStore handle kind:
+/// (brush submodels, alias models, sprites, placeholders).
+pub fn snapshot_counts(store: q1fs.ModelStore, entities: [RenderEntity]) -> (u64, u64, u64, u64) {
+    let brush: u64 = 0
+    let alias: u64 = 0
+    let sprite: u64 = 0
+    let placeholder: u64 = 0
+    for i in 0..entities.len() {
+        let id: q1fs.ModelId = entities[i].model
+        match store.handle(id) {
+            .Brush { .. } => brush += 1
+            .Alias { .. } => alias += 1
+            .Sprite { .. } => sprite += 1
+            .None => placeholder += 1
+        }
+    }
+    (brush, alias, sprite, placeholder)
+}
+
+/// Draw the snapshot's dynamic entities under the current camera matrices:
+///   - Brush { submodel } -> the shared map-space submodel batches with the
+///     GLQuake brush transform (translate origin; Rz(yaw), Ry(+pitch), Rx(roll));
+///     submodel 0 / unknown are counted as placeholders and skipped.
+///   - Alias -> `mdl_mesh` at the entity origin/angles/frame (`store.alias`),
+///     RGB skin texture from the palette.
+///   - Sprite -> camera-facing billboard quad (`store.sprite`), RGBA alpha test.
+///   - None (kind-0 placeholders like `maps/b_*.bsp`) -> skipped.
+/// Counts are recorded in `pr` for the end-of-run summary.
+priv fn draw_snapshot_entities(mut pr: PlayRender, store: q1fs.ModelStore, brush_meshes: [Vec<DrawBatch>], entities: [RenderEntity], camera: Camera) needs { Gl } {
+    pr.sprites.clear()
+    pr.entity_brush = 0
+    pr.entity_alias = 0
+    pr.entity_sprite = 0
+    pr.entity_placeholder = 0
+    for i in 0..entities.len() {
+        let re = entities[i]
+        let id: q1fs.ModelId = re.model
+        match store.handle(id) {
+            .Brush { submodel } => {
+                let sm = submodel.to_u64()
+                if submodel == 0 || sm >= brush_meshes.len() {
+                    pr.entity_placeholder += 1
+                    continue
+                }
+                let sub_count = brush_meshes[sm].len()
+                if sub_count == 0 {
+                    continue
+                }
+                Gl.push_matrix()
+                Gl.translatef(re.origin[0], re.origin[1], re.origin[2])
+                Gl.rotatef(re.angles[1], 0.0, 0.0, 1.0)
+                Gl.rotatef(re.angles[0], 0.0, 1.0, 0.0)
+                Gl.rotatef(re.angles[2], 1.0, 0.0, 0.0)
+                for bi in 0..sub_count {
+                    draw_textured_mesh(brush_meshes[sm][bi].texture, brush_meshes[sm][bi].mesh.view_of())
+                }
+                Gl.pop_matrix()
+                pr.entity_brush += 1
+            }
+            .Alias { .. } => {
+                let tex = alias_tex(mut pr, store, id, re.skin.to_i64())
+                if tex == 0 {
+                    continue
+                }
+                let .Some(mdl) = store.alias(id) else {
+                    pr.warnings += 1
+                    continue
+                }
+                let mesh = mdl_mesh(mdl, re.frame.to_i64(), re.origin, re.angles)
+                draw_textured_mesh(tex, mesh.view_of())
+                pr.entity_alias += 1
+            }
+            .Sprite { .. } => {
+                let tex = sprite_tex(mut pr, store, id)
+                if tex == 0 {
+                    continue
+                }
+                let .Some(spr) = store.sprite(id) else {
+                    pr.warnings += 1
+                    continue
+                }
+                let dims = q1fs.Spr.image_dims(spr, 0, 0)
+                let org = q1fs.Spr.image_origin(spr, 0, 0)
+                let .Some(d) = dims else {
+                    pr.warnings += 1
+                    continue
+                }
+                let .Some(o) = org else {
+                    pr.warnings += 1
+                    continue
+                }
+                let w = d.0.to_f32()
+                let h = d.1.to_f32()
+                let ox = o[0].to_f32()
+                let oy = o[1].to_f32()
+                pr.sprites.push(SpriteBillboard {
+                    texture: tex
+                    x: re.origin[0]
+                    y: re.origin[1]
+                    z: re.origin[2]
+                    left: ox
+                    right: w + ox
+                    up: oy
+                    down: oy - h
+                })
+                pr.entity_sprite += 1
+            }
+            .None => {
+                pr.entity_placeholder += 1
+            }
+        }
+    }
+    draw_sprites(camera, pr.sprites.view_of())
+}
+
+/// Draw the first-person weapon model. GLQuake sets `viewent.origin = eye`
+/// (`ent->origin + viewheight`, view.c:927-928) and `viewent.angles =
+/// cl.viewangles` (view.c:923), i.e. the snapshot view origin/angles, then
+/// draws it with the normal alias transform; R_DrawViewModel squeezes the depth
+/// range to the near 30% so the gun never pokes through walls
+/// (gl_rmain.c:710-713). No bob/idle offsets.
+priv fn draw_viewmodel(mut pr: PlayRender, store: q1fs.ModelStore, view: ViewState, vm_opt: Option<RenderEntity>) needs { Gl } {
+    let .Some(vm) = vm_opt else {
+        return
+    }
+    let id: q1fs.ModelId = vm.model
+    let .Some(mdl) = store.alias(id) else {
+        return
+    }
+    let tex = alias_tex(mut pr, store, id, vm.skin.to_i64())
+    if tex == 0 {
+        return
+    }
+    let mesh = mdl_mesh(mdl, vm.frame.to_i64(), view.origin, view.angles)
+    Gl.depth_range(0.0, 0.3)
+    draw_textured_mesh(tex, mesh.view_of())
+    Gl.depth_range(0.0, 1.0)
+}
+
+/// Run the playable loop (`--play`). Loads map geometry + boots the game,
+/// prints startup stats/log/snapshot counts into `out`, then per frame: build
+/// Cmd from input (WASD/mouse/Space/LMB/1..8 + `--play-input` script), `game.step`,
+/// `game.fill_snapshot`, draw world + snapshot entities + viewmodel, swap.
+pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> LoopStats needs { Sdl, Gl, std.sys.Fs, std.sys.Stdio } fails { q1fs.FsError, q1fs.HunkError, q1fs.BspError, q1fs.PaletteError, q1qc.ProgsError, q1qc.VmError, std.sys.IoError, bqgame.FieldsError, bqgame.LoadError, SceneError } {
+    let level = bqgame.level_name_for(opts.map)
+    let map_file = bqgame.map_file_for(level)
+    out.push_str("play: loading map $level ($map_file)\n")
+    let geom = load_play_geometry(opts.target, map_file)?
+    let scene = geom.0
+    let wstats = geom.1
+    let palette = geom.2
+    let game = bqgame.load_game(opts.target, level)?
+    let script = parse_play_input(opts.play_input)
+
+    let pr = PlayRender {
+        palette
+        tex_cache: Map.new<str, u32>()
+        texture_ids: Vec.with_capacity(32)
+        sprites: Vec.with_capacity(8)
+        warnings: 0
+        entity_brush: 0
+        entity_alias: 0
+        entity_sprite: 0
+        entity_placeholder: 0
+    }
+
+    let snap = Snapshot.empty()
+    game.fill_snapshot(mut snap)
+    let (start_brush, start_alias, start_sprite, start_ph) = snapshot_counts(game.srv.models, snap.entities.view_of())
+
+    out.push_str("world: map=$map_file textures=${wstats.textures} batches=${wstats.batches} vertices=${wstats.vertices} triangles=${wstats.triangles} brush_submodels=${wstats.brush_submodels}\n")
+    out.push_str("play: level=$level game_models=${game.srv.models.count()} game_models_version=${game.srv.models.version()} faulted=${faulted_text(game.srv.faulted)}\n")
+    out.push_str("snapshot: entities=${snap.entities.len()} brush=$start_brush alias=$start_alias sprite=$start_sprite placeholder=$start_ph\n")
+    append_viewmodel_line(mut out, game.srv.models, snap.viewmodel)
+    out.push_str("play view start: x=${snap.view.origin[0]} y=${snap.view.origin[1]} z=${snap.view.origin[2]} angles=(${snap.view.angles[0]}, ${snap.view.angles[1]}, ${snap.view.angles[2]})\n")
+    if opts.play_input.len() > 0 {
+        out.push_str("play-input: walk=${script.walk} jump=${script.jump} fire=${script.fire}\n")
+    }
+
+    let log_seen: u64 = 0
+    while log_seen < game.srv.log.len() {
+        out.push_str("log: ")
+        out.push_str(game.srv.log[log_seen])
+        out.push_byte('\n')
+        log_seen += 1
+    }
+
+    // Camera/mouse-look state. view_angles is what we send in Cmd (Quake
+    // pitch, yaw, roll degrees; pitch negative = looking up). Boot snapshot
+    // view angles are v_angle = 0 (PutClientInServer only sets `angles`), so
+    // start from the map's info_player_start facing; the game's first step
+    // copies Cmd.view_angles into v_angle.
+    let spawn_yaw_deg = scene.spawn.yaw * 180.0 / std.f32.PI
+    let view_angles: [f32; 3] = [0.0, spawn_yaw_deg, 0.0]
+    let keys = PlayKeys {}
+    let pending_impulse: u8 = 0
+    let mouse_dx: f32 = 0.0
+    let mouse_dy: f32 = 0.0
+    let presented: u64 = 0
+    let start_ms = Sdl.get_ticks64()
+    let relative_mouse = Sdl.set_relative_mouse_mode(1)
+    defer Sdl.set_relative_mouse_mode(0)
+    let drain = SdlEvent { bytes: [0; 56] }
+    while Sdl.poll_event(mut drain) != 0 {
+    }
+    let last_ms = Sdl.get_ticks64()
+    let running = true
+    let first_frame = true
+
+    while running && !frame_done(presented, opts.frames) {
+        mouse_dx = 0.0
+        mouse_dy = 0.0
+        let event = SdlEvent { bytes: [0; 56] }
+        while Sdl.poll_event(mut event) != 0 {
+            let kind = event_u32(event, 0)
+            if kind == SDL_QUIT {
+                running = false
+            } else if kind == SDL_KEYDOWN || kind == SDL_KEYUP {
+                let down = kind == SDL_KEYDOWN
+                let sc = event_u32(event, 16)
+                if down && sc == SDL_SCANCODE_ESCAPE {
+                    running = false
+                } else if sc == SDL_SCANCODE_W {
+                    keys.forward = down
+                } else if sc == SDL_SCANCODE_S {
+                    keys.back = down
+                } else if sc == SDL_SCANCODE_A {
+                    keys.left = down
+                } else if sc == SDL_SCANCODE_D {
+                    keys.right = down
+                } else if sc == SDL_SCANCODE_SPACE {
+                    keys.jump = down
+                } else if sc == SDL_SCANCODE_LSHIFT {
+                    keys.fast = down
+                } else if down && sc >= PLAY_DIGIT_1 && sc <= PLAY_DIGIT_8 {
+                    pending_impulse = (sc - (PLAY_DIGIT_1 - 1)).to_u8()
+                }
+            } else if kind == SDL_MOUSEBUTTONDOWN || kind == SDL_MOUSEBUTTONUP {
+                // SDL_MouseButtonEvent: button at byte 16 (SDL_BUTTON_LEFT = 1).
+                if event.bytes[16] == 1 {
+                    keys.attack = kind == SDL_MOUSEBUTTONDOWN
+                }
+            } else if kind == SDL_MOUSEMOTION {
+                // SDL_MouseMotionEvent: xrel at byte 28, yrel at byte 32 (Sint32).
+                if !first_frame {
+                    mouse_dx += event_u32(event, 28).to_i32().to_f32()
+                    mouse_dy += event_u32(event, 32).to_i32().to_f32()
+                }
+            }
+        }
+
+        let now_ms = Sdl.get_ticks64()
+        let raw_dt = (now_ms - last_ms).to_f32() * 0.001
+        let dt = std.f32.clamp(raw_dt, 0.001, 0.1)
+        last_ms = now_ms
+
+        // Mouse look in Quake convention: mouse up (dy < 0) looks up (pitch
+        // decreases); mouse right (dx > 0) turns right (yaw decreases).
+        view_angles[0] = std.f32.clamp(view_angles[0] + mouse_dy * PLAY_LOOK_DEG_PER_PX, -PLAY_MAX_PITCH, PLAY_MAX_PITCH)
+        view_angles[1] -= mouse_dx * PLAY_LOOK_DEG_PER_PX
+
+        let cmd = build_play_cmd(keys, script, presented, view_angles, pending_impulse)
+        pending_impulse = 0
+        game.step(dt, cmd)
+        game.fill_snapshot(mut snap)
+
+        while log_seen < game.srv.log.len() {
+            out.push_str("log: ")
+            out.push_str(game.srv.log[log_seen])
+            out.push_byte('\n')
+            log_seen += 1
+        }
+
+        // Quake pitch positive looks down; Camera.pitch positive looks up. Roll
+        // is not applied to the camera.
+        let camera = Camera.at(snap.view.origin[0], snap.view.origin[1], snap.view.origin[2], snap.view.angles[1] * DEG_TO_RAD, -snap.view.angles[0] * DEG_TO_RAD)
+        Gl.clear_color(0.05, 0.06, 0.09, 1.0)
+        begin_frame_3d(camera, WIDTH, HEIGHT)
+        Gl.clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
+        let batch_count = scene.batches.len()
+        for bi in 0..batch_count {
+            draw_textured_mesh(scene.batches[bi].texture, scene.batches[bi].mesh.view_of())
+        }
+        draw_snapshot_entities(mut pr, game.srv.models, scene.brush_meshes.view_of(), snap.entities.view_of(), camera)
+        draw_viewmodel(mut pr, game.srv.models, snap.view, snap.viewmodel)
+        Sdl.gl_swap_window(window)
+        presented += 1
+        first_frame = false
+    }
+
+    let (end_brush, end_alias, end_sprite, end_ph) = snapshot_counts(game.srv.models, snap.entities.view_of())
+    out.push_str("play view end: x=${snap.view.origin[0]} y=${snap.view.origin[1]} z=${snap.view.origin[2]} angles=(${snap.view.angles[0]}, ${snap.view.angles[1]}, ${snap.view.angles[2]})\n")
+    out.push_str("play end: health=${snap.health} ammo=${snap.currentammo} weapon=${snap.weapon} time=${snap.time} faulted=${faulted_text(game.srv.faulted)}\n")
+    out.push_str("play snapshot end: entities=${snap.entities.len()} brush=$end_brush alias=$end_alias sprite=$end_sprite placeholder=$end_ph\n")
+    out.push_str("play drawn: last-frame brush=${pr.entity_brush} alias=${pr.entity_alias} sprite=${pr.entity_sprite} placeholder=${pr.entity_placeholder} warnings=${pr.warnings}\n")
+
+    let tex_count = scene.texture_ids.len()
+    for ti in 0..tex_count {
+        delete_texture(scene.texture_ids[ti])
+    }
+    let play_tex_count = pr.texture_ids.len()
+    for ti in 0..play_tex_count {
+        delete_texture(pr.texture_ids[ti])
+    }
+    LoopStats {
+        presented
+        elapsed_ms: Sdl.get_ticks64() - start_ms
+        gl_error: Gl.get_error()
+        relative_mouse
+    }
+}
+
+priv fn faulted_text(f: bool) -> str {
+    if f {
+        "true"
+    } else {
+        "false"
+    }
+}
+
+priv fn append_viewmodel_line(mut out: std.bytes.Bytes, store: q1fs.ModelStore, wm: Option<RenderEntity>) {
+    match wm {
+        .Some(vm) => {
+            let id: q1fs.ModelId = vm.model
+            let name = store.name_of(id)
+            out.push_str("viewmodel: $name frame=${vm.frame} skin=${vm.skin}\n")
+        }
+        .None => {
+            out.push_str("viewmodel: none\n")
+        }
+    }
+}
+
+test "play_input_script" {
+    let a = parse_play_input("walk=120,jump=8,fire=20")
+    assert a.walk == 120 && a.jump == 8 && a.fire == 20
+    let b = parse_play_input("")
+    assert b.walk == 0 && b.jump == 0 && b.fire == 0
+    let c = parse_play_input("fire=5, walk=3 ,bogus=9")
+    assert c.walk == 3 && c.jump == 0 && c.fire == 5
+    assert parse_play_input("walk=nope").walk == 0
+    // Cmd builder: script phases in order (walk, then jump, then fire).
+    let none = PlayKeys {}
+    let view: [f32; 3] = [0.0, 90.0, 0.0]
+    let cmd0 = build_play_cmd(none, a, 0, view, 0)
+    assert cmd0.forwardmove == 200.0 && cmd0.sidemove == 0.0 && cmd0.buttons == 0
+    let cmd_jump = build_play_cmd(none, a, 125, view, 0)
+    assert cmd_jump.forwardmove == 0.0 && cmd_jump.buttons == 2
+    let cmd_fire = build_play_cmd(none, a, 133, view, 3)
+    assert cmd_fire.buttons == 1 && cmd_fire.impulse == 3
+    let cmd_after = build_play_cmd(none, a, 200, view, 0)
+    assert cmd_after.buttons == 0 && cmd_after.forwardmove == 0.0
+    assert cmd_fire.view_angles[1] == 90.0
+}

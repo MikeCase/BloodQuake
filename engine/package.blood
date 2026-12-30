@@ -4,6 +4,8 @@ Package {
     entry: "bqengine.main"
     deps: [
         Dep { name: "q1fs", source: .Path { path: "../pilot" } }
+        Dep { name: "bqgame", source: .Path { path: "../game" } }
+        Dep { name: "q1qc", source: .Path { path: "../qc" } }
     ]
     ffi: .Some { value: Ffi {
         symbols: ["SDL_*", "gl*"]

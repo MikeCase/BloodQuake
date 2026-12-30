@@ -211,6 +211,7 @@ pub struct G {
     pub world_g: u64
     pub time_g: u64
     pub frametime_g: u64
+    pub force_retouch_g: u64
     pub mapname_g: u64
     pub skill_g: u64
     pub deathmatch_g: u64
@@ -252,6 +253,7 @@ pub fn G.resolve(p: q1qc.Progs) -> G fails { FieldsError } {
         world_g: bq_global(p, "world")?
         time_g: bq_global(p, "time")?
         frametime_g: bq_global(p, "frametime")?
+        force_retouch_g: bq_global(p, "force_retouch")?
         mapname_g: bq_global(p, "mapname")?
         skill_g: bq_global(p, "skill")?
         deathmatch_g: bq_global(p, "deathmatch")?

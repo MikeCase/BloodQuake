@@ -178,3 +178,73 @@ Run `blood check` and `blood test` after edits (both auto-sync disk).
   and `blood build`/`test` (unhandled_failure / old_syntax in their files); `blood check <engine
   files>`, `blood lint <engine files>`, `blood test bqengine.<names>` and `blood build` (when engine's
   own build succeeds) still pin the problem to them.
+
+## Scars (blood 0.0.23, from R5 play mode: `--play`)
+
+- `engine/package.blood` deps: `q1fs` (../pilot), `bqgame` (../game), `q1qc` (../qc). `game/snapshot.blood`
+  has NO `namespace bqgame` line, so from engine its types are referenced UNQUALIFIED (`Cmd`, `Snapshot`,
+  `RenderEntity`, `ViewState`) — `bqgame.Cmd` is `unbound_name`; functions from namespaced game files are
+  `bqgame.load_game`, `bqgame.level_name_for`, `bqgame.map_file_for`. Snapshot `RenderEntity.model: u32`
+  converts to `q1fs.ModelId` via `let id: q1fs.ModelId = re.model`.
+- Files: `play.blood` (`PlayScript`/`parse_play_input`, `build_play_cmd`, `PlayRender` tex cache,
+  `alias_tex`/`sprite_tex`, `snapshot_counts`, `draw_snapshot_entities`, `draw_viewmodel`, `run_play`);
+  `world_scene.blood` split into `load_map_geometry(target, map_file, with_entities)` with
+  `load_world_scene` (static entities, free-fly) and `load_play_geometry` (world submodel 0 + brush
+  meshes + palette, no static BSP entities); `render.blood` `Gl.depth_range` (`glDepthRange`);
+  `window.blood` `DemoMode.Play`, `Options.play`/`play_input`, `--play` / `--play-input` flags, SDL
+  `SDL_MOUSEBUTTONDOWN/UP` (0x401/0x402).
+- Play flow (`run_play`): `level = bqgame.level_name_for(opts.map)`, `map_file = bqgame.map_file_for(level)`;
+  `load_play_geometry(target, map_file)` for GL map geometry; `let game = bqgame.load_game(target, level)?`;
+  `let snap = Snapshot.empty(); game.fill_snapshot(mut snap)`; per frame: build Cmd ->
+  `game.step(dt, cmd)` -> `game.fill_snapshot(mut snap)` -> camera from `snap.view` -> draw world
+  (scene.batches) + snapshot entities + viewmodel -> swap. `dt = clamp((now-last)/1000, 0.001, 0.1)`
+  (ms ticks). Exit frees scene.texture_ids + PlayRender.texture_ids.
+- Input mapping: W/S/A/D -> forwardmove ±200, sidemove ±350 (±A/D), Shift x2; Space -> buttons bit1
+  (jump); LMB (SDL button 1, event bytes[16]) -> bit0 (attack); digits 1..8 (SDL scancodes 30..37) ->
+  impulse 1..8 on press edge; mouse motion (xrel byte 28, yrel byte 32) -> view_angles: pitch += dy *
+  0.15 deg (clamp ±89, mouse up -> pitch decreases = look up), yaw -= dx * 0.15; roll 0. Same
+  mouse-warp drain + first-frame ignore as free-fly. `--play-input "walk=N,jump=N,fire=N"` adds fixed
+  phases from frame 0: N walk frames (forwardmove 200), then N jump-button frames, then N fire frames.
+  Boot `v_angle` is 0, so the engine seeds `view_angles[1]` from `scene.spawn.yaw` (map
+  info_player_start) and the game's step copies Cmd.view_angles into v_angle from the first frame.
+- Camera conversion from snapshot: `Camera.at(view.origin, yaw_rad = angles[1]*DEG_TO_RAD,
+  pitch_rad = -angles[0]*DEG_TO_RAD)` — Quake pitch positive looks down, Camera.pitch positive looks up.
+- Snapshot entities by `game.srv.models.handle(id)`: Brush{submodel} -> shared `scene.brush_meshes`
+  with GL matrix transform (translate origin; Rz(yaw), Ry(+pitch), Rx(roll); submodel 0 / missing =
+  placeholder skip); Alias -> `mdl_mesh(mdl, re.frame, re.origin, re.angles)` + palette RGB skin
+  (cache "a<id>#<skin>"); Sprite -> billboard quad at origin with frame-0 rect + RGBA (cache "s<id>");
+  None (kind-0 placeholders, e.g. `maps/b_*.bsp` health/ammo pickups) -> counted, skipped. Alias meshes
+  are rebuilt per entity per frame (29 alias entities e1m1, fine); textures cached.
+- Viewmodel: GLQuake viewent origin = eye (`ent->origin + viewheight`, view.c:927-928), angles =
+  cl.viewangles (view.c:923); drawn with the normal alias transform at `snap.view.origin/angles`
+  (`mdl_mesh(mdl, vm.frame, snap.view.origin, snap.view.angles)`), with the R_DrawViewModel depth-range
+  hack (`glDepthRange(0.0, 0.3)` around it, then `(0.0, 1.0)`) so the gun never pokes through walls.
+  No bob/idle offsets. Snapshot viewmodel RenderEntity origin/angles are [0,0,0]; use snap.view.
+- e1m1 play boot: 78 snapshot entities = 29 brush (doors/platforms/buttons/walls), 29 alias (monsters/
+  items), 0 sprites, 20 kind-0 placeholders (maps/b_*.bsp pickups; game ModelStore logs "unknown model
+  type" to stderr during load_game — expected); viewmodel progs/v_shot.mdl; game model store count 100
+  version 100; log "player" / " entered the game"; health 100 ammo 25 weapon 1; faulted=false.
+- Real `Game.step` (game lane) lands in `game/` later; until then a MIRROR-ONLY
+  `game/stub_step.blood` (`pub fn Game.step(mut g: Game, dt: f32, cmd: Cmd) {}`) lets static snapshot
+  rendering compile/run in `/tmp/opencode/bqws-play` — never put the stub in the real repo. With the
+  stub the view stays at the boot snapshot (v_angle 0 -> looking +X) and the viewmodel still renders.
+
+## Scars (R5 play verification, real Game.step from game/frame.blood)
+
+- `--play --frames 3` e1m1: `play view start: x=480.0 y=-352.0 z=111.0 angles=(0.0, 90.0, 0.0)`
+  (yaw seeded from info_player_start; the game's first step copies Cmd.view_angles into v_angle, so
+  snapshot view angles become (0,90,0)); after 3 frames z=110.6584, time 1.024; log lines "player",
+  " entered the game" (+ game physics "walkmonster in wall at" warnings); faulted=false; glGetError 0.
+- `--play --frames 400 --play-input "walk=120,jump=8,fire=20"` (DISPLAY=:0, 1.6 s screenshot):
+  view end x=480.0 y=27.296627 z=46.000614 angles=(0,90,0) — walked ~379 units + dropped to the floor
+  (spawn eye 111 -> standing 46); ammo 25 -> 24 (attack fired); health 100; time 4.372; snapshot
+  78 -> 72 entities (brush 29, alias 27, placeholder 16); faulted=false; 400/400 frames, 3395 ms,
+  8487 us/frame, 117 fps, glGetError 0. `--play-input "walk=180"` alone: view end (480, -4.68, 47.2).
+  Screenshots: `/tmp/opencode/bq_play.png` (after walk+jump+fire), `/tmp/opencode/bq_play_spawn.png`
+  (static spawn), `/tmp/opencode/bq_play_walk.png` (after walk=180): first-person e1m1 corridor view with
+  the v_shot shotgun viewmodel bottom-center, world textures and doorway brush geometry, no HUD.
+- Workspace state at handoff: `blood check` ok; `blood lint` has 2 findings in game/ files (other
+  lane's `manual_for_else` in entity.blood, `unused_local` in phys.blood); workspace `blood test`
+  137/138 with 1 failing game test (`bqgame.bq phys brush trace and drop`, game/phys_tests.blood);
+  engine's 14 tests all pass; engine scoped check/lint clean. The mirror stub in
+  `/tmp/opencode/bqws-play` was dropped once real `Game.step` landed.

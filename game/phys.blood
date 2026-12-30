@@ -1,0 +1,1437 @@
+// phys.blood — server physics (WinQuake sv_phys.c / sv_user.c / sv_move.c).
+//
+// Callbacks (touch, impact, blocked, think, PlayerPreThink/PostThink) run
+// through bq_exec, which catches VmError (log + srv.faulted + stats.qc_errors)
+// so a broken scriptor never takes the frame loop down. Edict fields are read
+// and written through the tolerant bq_* accessors in entity.blood; movement
+// collision is q1fs.sv_move over world + PhysWorld.brushes (SOLID_BSP only);
+// SOLID_BBOX/SLIDEBOX edicts are not in the clip list (known gap).
+//
+// Mirrored from C (non-QUAKE2 branches):
+//   SV_RunClients -> SV_ClientThink (angles/fixangle, DropPunchAngle,
+//     WaterJump / WaterMove / AirMove) then SV_Physics (StartFrame, per-edict
+//     dispatch, sv.time += host_frametime).
+//   SV_Physics_Client: PlayerPreThink, CheckVelocity, RunThink, CheckWater /
+//     AddGravity / CheckStuck / WalkMove (WALK), Physics_Toss, FlyMove,
+//     Noclipped origin, LinkEdict(ent,true), PlayerPostThink.
+//   SV_Physics_Pusher / SV_PushMove: ltime/nextthink, mv whole brush,
+//     push overlapping solids (blocked callback restores everything),
+//     pusher think when thinktime <= ltime.
+//   SV_Physics_Toss / SV_Physics_Step / SV_Physics_None / SV_Physics_Noclip.
+//   SV_movestep / SV_StepDirection / SV_NewChaseDir / SV_MoveToGoal.
+
+namespace bqgame
+
+pub const SV_AIM_DEFAULT: f32 = 0.93
+pub const DAMAGE_AIM: i32 = 2
+pub const DI_NODIR: f32 = -1.0
+pub const SV_STEPSIZE: f32 = 18.0
+
+//=============================================================================
+// Config / small helpers
+//=============================================================================
+
+/// MoveVars from the server cvars (sv_maxvelocity, edgefriction, cl_roll*
+/// have no Cvars slot; defaults match WinQuake's cvar registrations).
+pub fn bq_movevars(srv: Server) -> q1fs.MoveVars {
+    q1fs.MoveVars {
+        friction: srv.cvars.sv_friction
+        stopspeed: srv.cvars.sv_stopspeed
+        gravity: srv.cvars.sv_gravity
+        maxspeed: srv.cvars.sv_maxspeed
+        accelerate: srv.cvars.sv_accelerate
+        maxvelocity: q1fs.SV_MAXVELOCITY_DEFAULT
+        stepsize: q1fs.SV_STEPSIZE_DEFAULT
+        edgefriction: q1fs.SV_EDGEFRICTION_DEFAULT
+        nostep: srv.cvars.sv_nostep != 0.0
+        rollangle: q1fs.CL_ROLLANGLE_DEFAULT
+        rollspeed: q1fs.CL_ROLLSPEED_DEFAULT
+    }
+}
+
+/// Deterministic xorshift for the rand()&3 / rand()&1 uses in SV_MoveToGoal
+/// and SV_NewChaseDir (the VM's own rng is private when no QC call happens).
+pub fn bq_nav_rand(mut srv: Server) -> u32 {
+    srv.nav_rand = srv.nav_rand ^ (srv.nav_rand << 13)
+    srv.nav_rand = srv.nav_rand ^ (srv.nav_rand >> 7)
+    srv.nav_rand = srv.nav_rand ^ (srv.nav_rand << 17)
+    (srv.nav_rand & 0x7fffffff).to_u32()
+}
+
+pub fn bq_read_ps(vm: q1qc.Vm, srv: Server, ed: u64) -> q1fs.PlayerState {
+    q1fs.PlayerState {
+        origin: bq_ev(vm, ed, srv.fields.origin)
+        velocity: bq_ev(vm, ed, srv.fields.velocity)
+        v_angle: bq_ev(vm, ed, srv.fields.v_angle)
+        angles: bq_ev(vm, ed, srv.fields.angles)
+        view_ofs: bq_ev(vm, ed, srv.fields.view_ofs)
+        punchangle: bq_ev(vm, ed, srv.fields.punchangle)
+        mins: bq_ev(vm, ed, srv.fields.mins)
+        maxs: bq_ev(vm, ed, srv.fields.maxs)
+        oldorigin: bq_ev(vm, ed, srv.fields.oldorigin)
+        movedir: bq_ev(vm, ed, srv.fields.movedir)
+        flags: bq_ei(vm, ed, srv.fields.flags)
+        movetype: bq_ei(vm, ed, srv.fields.movetype)
+        solid: bq_ei(vm, ed, srv.fields.solid)
+        waterlevel: bq_ei(vm, ed, srv.fields.waterlevel)
+        watertype: bq_ei(vm, ed, srv.fields.watertype)
+        health: bq_ef(vm, ed, srv.fields.health)
+        teleport_time: bq_ef(vm, ed, srv.fields.teleport_time)
+        time: srv.time
+        groundentity: bq_ee(vm, ed, srv.fields.groundentity)
+    }
+}
+
+pub fn bq_write_ps(mut vm: q1qc.Vm, srv: Server, ed: u64, ps: q1fs.PlayerState) {
+    bq_esv(mut vm, ed, srv.fields.origin, ps.origin)
+    bq_esv(mut vm, ed, srv.fields.velocity, ps.velocity)
+    bq_esv(mut vm, ed, srv.fields.v_angle, ps.v_angle)
+    bq_esv(mut vm, ed, srv.fields.angles, ps.angles)
+    bq_esv(mut vm, ed, srv.fields.view_ofs, ps.view_ofs)
+    bq_esv(mut vm, ed, srv.fields.punchangle, ps.punchangle)
+    bq_esv(mut vm, ed, srv.fields.mins, ps.mins)
+    bq_esv(mut vm, ed, srv.fields.maxs, ps.maxs)
+    bq_esv(mut vm, ed, srv.fields.oldorigin, ps.oldorigin)
+    bq_esv(mut vm, ed, srv.fields.movedir, ps.movedir)
+    bq_esi(mut vm, ed, srv.fields.flags, ps.flags)
+    bq_esi(mut vm, ed, srv.fields.movetype, ps.movetype)
+    bq_esi(mut vm, ed, srv.fields.solid, ps.solid)
+    bq_esi(mut vm, ed, srv.fields.waterlevel, ps.waterlevel)
+    bq_esi(mut vm, ed, srv.fields.watertype, ps.watertype)
+    bq_esf(mut vm, ed, srv.fields.health, ps.health)
+    bq_esf(mut vm, ed, srv.fields.teleport_time, ps.teleport_time)
+    bq_ese(mut vm, ed, srv.fields.groundentity, ps.groundentity)
+}
+
+//=============================================================================
+// Basic entity physics helpers
+//=============================================================================
+
+/// SV_CheckVelocity: NaN cleanup and +/- sv_maxvelocity clamp.
+pub fn bq_check_velocity(mut vm: q1qc.Vm, srv: Server, ed: u64) {
+    let vel = bq_ev(vm, ed, srv.fields.velocity)
+    let org = bq_ev(vm, ed, srv.fields.origin)
+    let changed = false
+    for i in 0..3u64 {
+        if std.f32.is_nan(vel[i]) {
+            vel[i] = 0.0
+            changed = true
+        }
+        if std.f32.is_nan(org[i]) {
+            org[i] = 0.0
+            changed = true
+        }
+        if vel[i] > q1fs.SV_MAXVELOCITY_DEFAULT {
+            vel[i] = q1fs.SV_MAXVELOCITY_DEFAULT
+            changed = true
+        } else if vel[i] < -q1fs.SV_MAXVELOCITY_DEFAULT {
+            vel[i] = -q1fs.SV_MAXVELOCITY_DEFAULT
+            changed = true
+        }
+    }
+    if changed {
+        bq_esv(mut vm, ed, srv.fields.velocity, vel)
+        bq_esv(mut vm, ed, srv.fields.origin, org)
+    }
+}
+
+/// SV_AddGravity (retail id1 progs has no per-entity gravity field -> 1.0).
+pub fn bq_add_gravity(mut vm: q1qc.Vm, srv: Server, ed: u64, dt: f32) {
+    let vel = bq_ev(vm, ed, srv.fields.velocity)
+    vel[2] -= srv.cvars.sv_gravity * dt
+    bq_esv(mut vm, ed, srv.fields.velocity, vel)
+}
+
+/// SV_CheckWater: feet, waist, eye point contents -> waterlevel 0..3 and
+/// watertype. Returns waterlevel > 1.
+pub fn bq_check_water(mut vm: q1qc.Vm, srv: Server, ed: u64) -> bool {
+    let origin = bq_ev(vm, ed, srv.fields.origin)
+    let mins = bq_ev(vm, ed, srv.fields.mins)
+    let maxs = bq_ev(vm, ed, srv.fields.maxs)
+    let view_ofs = bq_ev(vm, ed, srv.fields.view_ofs)
+    let point = [origin[0], origin[1], origin[2] + mins[2] + 1.0]
+    let waterlevel: i32 = 0
+    let watertype: i32 = q1fs.CONTENTS_EMPTY
+    let cont0 = bq_point_contents(srv, point)
+    if cont0 <= q1fs.CONTENTS_WATER {
+        watertype = cont0
+        waterlevel = 1
+        point[2] = origin[2] + (mins[2] + maxs[2]) * 0.5
+        let cont1 = bq_point_contents(srv, point)
+        if cont1 <= q1fs.CONTENTS_WATER {
+            waterlevel = 2
+            point[2] = origin[2] + view_ofs[2]
+            let cont2 = bq_point_contents(srv, point)
+            if cont2 <= q1fs.CONTENTS_WATER {
+                waterlevel = 3
+            }
+        }
+    }
+    bq_esi(mut vm, ed, srv.fields.waterlevel, waterlevel)
+    bq_esi(mut vm, ed, srv.fields.watertype, watertype)
+    waterlevel > 1
+}
+
+/// SV_CheckWaterTransition (non-QUAKE2): contents at the edict origin; plays
+/// misc/h2ohit1.wav on enter/leave. Note the C quirk: in air waterlevel is
+/// assigned the contents value.
+pub fn bq_check_water_transition(mut vm: q1qc.Vm, mut srv: Server, ed: u64) {
+    let origin = bq_ev(vm, ed, srv.fields.origin)
+    let cont = bq_point_contents(srv, origin)
+    let wt = bq_ei(vm, ed, srv.fields.watertype)
+    if wt == 0 {
+        bq_esi(mut vm, ed, srv.fields.watertype, cont)
+        bq_esi(mut vm, ed, srv.fields.waterlevel, 1)
+        return
+    }
+    if cont <= q1fs.CONTENTS_WATER {
+        if wt == q1fs.CONTENTS_EMPTY {
+            bq_emit_sound(mut srv, ed, 0, "misc/h2ohit1.wav", 255, 1.0)
+        }
+        bq_esi(mut vm, ed, srv.fields.watertype, cont)
+        bq_esi(mut vm, ed, srv.fields.waterlevel, 1)
+    } else {
+        if wt != q1fs.CONTENTS_EMPTY {
+            bq_emit_sound(mut srv, ed, 0, "misc/h2ohit1.wav", 255, 1.0)
+        }
+        bq_esi(mut vm, ed, srv.fields.watertype, q1fs.CONTENTS_EMPTY)
+        bq_esi(mut vm, ed, srv.fields.waterlevel, cont)
+    }
+}
+
+/// SV_CheckStuck: stuck -> oldorigin, then a 3x3x18 grid above origin.
+pub fn bq_check_stuck(mut vm: q1qc.Vm, mut srv: Server, ed: u64) {
+    if !bq_test_entity_position(vm, srv, ed) {
+        let org = bq_ev(vm, ed, srv.fields.origin)
+        bq_esv(mut vm, ed, srv.fields.oldorigin, org)
+        return
+    }
+    let org = bq_ev(vm, ed, srv.fields.origin)
+    let oldorg = bq_ev(vm, ed, srv.fields.oldorigin)
+    bq_esv(mut vm, ed, srv.fields.origin, oldorg)
+    if !bq_test_entity_position(vm, srv, ed) {
+        srv.stats.unstuck += 1
+        bq_link_edict(mut vm, mut srv, ed, true)
+        return
+    }
+    let z = 0u64
+    while z < 18 {
+        let i = -1i64
+        while i <= 1 {
+            let j = -1i64
+            while j <= 1 {
+                let probe = [org[0] + i.to_f32(), org[1] + j.to_f32(), org[2] + z.to_f32()]
+                bq_esv(mut vm, ed, srv.fields.origin, probe)
+                if !bq_test_entity_position(vm, srv, ed) {
+                    srv.stats.unstuck += 1
+                    bq_link_edict(mut vm, mut srv, ed, true)
+                    return
+                }
+                j += 1
+            }
+            i += 1
+        }
+        z += 1
+    }
+    bq_esv(mut vm, ed, srv.fields.origin, org)
+}
+
+/// SV_PushEntity: mv by push with clipping, link + touch triggers, impact
+/// on the hit entity; velocity untouched.
+pub fn bq_push_entity(mut vm: q1qc.Vm, mut srv: Server, ed: u64, push: [f32; 3]) -> q1fs.Trace {
+    srv.stats.pushes += 1
+    let origin = bq_ev(vm, ed, srv.fields.origin)
+    let mins = bq_ev(vm, ed, srv.fields.mins)
+    let maxs = bq_ev(vm, ed, srv.fields.maxs)
+    let end = bq_vadd(origin, push)
+    let mt = bq_ei(vm, ed, srv.fields.movetype)
+    let solid = bq_ei(vm, ed, srv.fields.solid)
+    let mtype: i32 = if mt == q1fs.MOVETYPE_FLYMISSILE {
+        q1fs.MOVE_MISSILE
+    } else if solid == q1fs.SOLID_TRIGGER || solid == q1fs.SOLID_NOT {
+        q1fs.MOVE_NOMONSTERS
+    } else {
+        q1fs.MOVE_NORMAL
+    }
+    let trace = bq_sv_move(srv, origin, mins, maxs, end, mtype, .Some(ed))
+    bq_esv(mut vm, ed, srv.fields.origin, trace.endpos)
+    bq_link_edict(mut vm, mut srv, ed, true)
+    if (trace.fraction < 1.0 || trace.startsolid) && !vm.is_free(ed) {
+        bq_impact(mut vm, mut srv, ed, trace.ent)
+    }
+    trace
+}
+
+/// SV_FlyMove: slide a box along up to 5 clip planes (4 bumps), with
+/// SV_Impact on each hit. Returns (blocked flags, last vertical-wall trace).
+pub fn bq_fly_move(mut vm: q1qc.Vm, mut srv: Server, ed: u64, time: f32) -> (i32, q1fs.Trace) {
+    srv.stats.flymoves += 1
+    let blocked: i32 = 0
+    let original_velocity = bq_ev(vm, ed, srv.fields.velocity)
+    let primal_velocity = bq_ev(vm, ed, srv.fields.velocity)
+    let numplanes = 0u64
+    let planes: [[f32; 3]; 5] = [[0.0f32, 0.0, 0.0]; 5]
+    let steptrace = q1fs.Trace.at_end(bq_ev(vm, ed, srv.fields.origin))
+    let time_left = time
+    let bump = 0u64
+    while bump < 4 {
+        let vel = bq_ev(vm, ed, srv.fields.velocity)
+        if vel[0] == 0.0 && vel[1] == 0.0 && vel[2] == 0.0 {
+            break
+        }
+        let origin = bq_ev(vm, ed, srv.fields.origin)
+        let lmins = bq_ev(vm, ed, srv.fields.mins)
+        let lmaxs = bq_ev(vm, ed, srv.fields.maxs)
+        let end = [origin[0] + time_left * vel[0], origin[1] + time_left * vel[1], origin[2] + time_left * vel[2]]
+        let trace = bq_sv_move(srv, origin, lmins, lmaxs, end, q1fs.MOVE_NORMAL, .Some(ed))
+        if trace.allsolid {
+            bq_esv(mut vm, ed, srv.fields.velocity, [0.0, 0.0, 0.0])
+            return (3, steptrace)
+        }
+        if trace.fraction > 0.0 {
+            bq_esv(mut vm, ed, srv.fields.origin, trace.endpos)
+            original_velocity = bq_ev(vm, ed, srv.fields.velocity)
+            numplanes = 0
+        }
+        if trace.fraction == 1.0 {
+            break
+        }
+        if trace.plane_normal[2] > 0.7 {
+            blocked |= 1
+            let tsolid = bq_ei(vm, trace.ent, srv.fields.solid)
+            if tsolid == q1fs.SOLID_BSP {
+                let fl = bq_ei(vm, ed, srv.fields.flags) | q1fs.FL_ONGROUND
+                bq_esi(mut vm, ed, srv.fields.flags, fl)
+                bq_ese(mut vm, ed, srv.fields.groundentity, trace.ent)
+            }
+        }
+        if trace.plane_normal[2] == 0.0 {
+            blocked |= 2
+            steptrace = trace
+        }
+        bq_impact(mut vm, mut srv, ed, trace.ent)
+        if vm.is_free(ed) {
+            break
+        }
+        time_left -= time_left * trace.fraction
+        if numplanes >= 5 {
+            bq_esv(mut vm, ed, srv.fields.velocity, [0.0, 0.0, 0.0])
+            return (3, steptrace)
+        }
+        planes[numplanes] = trace.plane_normal
+        numplanes += 1
+
+        let vel_now = bq_ev(vm, ed, srv.fields.velocity)
+        let new_velocity = [0.0f32, 0.0, 0.0]
+        let found = false
+        let i = 0u64
+        while i < numplanes {
+            let clipped = q1fs.clip_velocity(original_velocity, planes[i], 1.0)
+            let nv = clipped.1
+            let ok = true
+            let j = 0u64
+            while j < numplanes {
+                if j != i && bq_vdot(nv, planes[j]) < 0.0 {
+                    ok = false
+                }
+                j += 1
+            }
+            if ok {
+                new_velocity = nv
+                found = true
+                break
+            }
+            i += 1
+        }
+        if found {
+            bq_esv(mut vm, ed, srv.fields.velocity, new_velocity)
+        } else {
+            if numplanes != 2 {
+                bq_esv(mut vm, ed, srv.fields.velocity, [0.0, 0.0, 0.0])
+                return (7, steptrace)
+            }
+            let dir = bq_vcross(planes[0], planes[1])
+            let d = bq_vdot(dir, vel_now)
+            bq_esv(mut vm, ed, srv.fields.velocity, bq_vscale(dir, d))
+        }
+        let vel_after = bq_ev(vm, ed, srv.fields.velocity)
+        if bq_vdot(vel_after, primal_velocity) <= 0.0 {
+            bq_esv(mut vm, ed, srv.fields.velocity, [0.0, 0.0, 0.0])
+            return (blocked, steptrace)
+        }
+        bump += 1
+    }
+    (blocked, steptrace)
+}
+
+/// SV_WallFriction (steptrace from SV_FlyMove's vertical wall hit).
+pub fn bq_wall_friction(mut vm: q1qc.Vm, srv: Server, ed: u64, trace: q1fs.Trace) {
+    let v_angle = bq_ev(vm, ed, srv.fields.v_angle)
+    let av = q1fs.angle_vectors(v_angle)
+    let forward = av.0
+    let d0 = bq_vdot(trace.plane_normal, forward)
+    let d = d0 + 0.5
+    if d >= 0.0 {
+        return
+    }
+    let vel = bq_ev(vm, ed, srv.fields.velocity)
+    let i = bq_vdot(trace.plane_normal, vel)
+    let into = bq_vscale(trace.plane_normal, i)
+    let side = bq_vsub(vel, into)
+    vel[0] = side[0] * (1.0 + d)
+    vel[1] = side[1] * (1.0 + d)
+    bq_esv(mut vm, ed, srv.fields.velocity, vel)
+}
+
+/// SV_TryUnstick: push 2 units in 8 directions, retry FlyMove(0.1).
+pub fn bq_try_unstick(mut vm: q1qc.Vm, mut srv: Server, ed: u64, oldvel: [f32; 3]) -> i32 {
+    let oldorg = bq_ev(vm, ed, srv.fields.origin)
+    let i = 0u64
+    while i < 8 {
+        let dir = [0.0f32, 0.0, 0.0]
+        if i == 0 {
+            dir[0] = 2.0
+        } else if i == 1 {
+            dir[1] = 2.0
+        } else if i == 2 {
+            dir[0] = -2.0
+        } else if i == 3 {
+            dir[1] = -2.0
+        } else if i == 4 {
+            dir[0] = 2.0
+            dir[1] = 2.0
+        } else if i == 5 {
+            dir[0] = -2.0
+            dir[1] = 2.0
+        } else if i == 6 {
+            dir[0] = 2.0
+            dir[1] = -2.0
+        } else {
+            dir[0] = -2.0
+            dir[1] = -2.0
+        }
+        let _ = bq_push_entity(mut vm, mut srv, ed, dir)
+        if vm.is_free(ed) {
+            return 7
+        }
+        bq_esv(mut vm, ed, srv.fields.velocity, [oldvel[0], oldvel[1], 0.0])
+        let r = bq_fly_move(mut vm, mut srv, ed, 0.1)
+        let clip = r.0
+        let org = bq_ev(vm, ed, srv.fields.origin)
+        if std.f32.abs(oldorg[1] - org[1]) > 4.0 || std.f32.abs(oldorg[0] - org[0]) > 4.0 {
+            return clip
+        }
+        bq_esv(mut vm, ed, srv.fields.origin, oldorg)
+        i += 1
+    }
+    bq_esv(mut vm, ed, srv.fields.velocity, [0.0, 0.0, 0.0])
+    7
+}
+
+/// SV_WalkMove (players only): FlyMove, then step up 18 / forward / down
+/// retry when the mv blocked on a step and we were on ground or in water.
+pub fn bq_walk_move(mut vm: q1qc.Vm, mut srv: Server, ed: u64, vars: q1fs.MoveVars, dt: f32) {
+    srv.stats.walkmoves += 1
+    let flags0 = bq_ei(vm, ed, srv.fields.flags)
+    let oldonground = (flags0 & q1fs.FL_ONGROUND) != 0
+    bq_esi(mut vm, ed, srv.fields.flags, flags0 & ~q1fs.FL_ONGROUND)
+    let oldorg = bq_ev(vm, ed, srv.fields.origin)
+    let oldvel = bq_ev(vm, ed, srv.fields.velocity)
+    let r0 = bq_fly_move(mut vm, mut srv, ed, dt)
+    let clip0 = r0.0
+    let _steptrace0 = r0.1
+    if vm.is_free(ed) {
+        return
+    }
+    if (clip0 & 2) == 0 {
+        return
+    }
+    if !oldonground && bq_ei(vm, ed, srv.fields.waterlevel) == 0 {
+        return
+    }
+    if bq_ei(vm, ed, srv.fields.movetype) != q1fs.MOVETYPE_WALK {
+        return
+    }
+    if vars.nostep {
+        return
+    }
+    if (bq_ei(vm, ed, srv.fields.flags) & q1fs.FL_WATERJUMP) != 0 {
+        return
+    }
+    let nosteporg = bq_ev(vm, ed, srv.fields.origin)
+    let nostepvel = bq_ev(vm, ed, srv.fields.velocity)
+    bq_esv(mut vm, ed, srv.fields.origin, oldorg)
+    let upmove = [0.0f32, 0.0, vars.stepsize]
+    let downmove = [0.0f32, 0.0, -vars.stepsize + oldvel[2] * dt]
+    let _ = bq_push_entity(mut vm, mut srv, ed, upmove)
+    if vm.is_free(ed) {
+        return
+    }
+    bq_esv(mut vm, ed, srv.fields.velocity, [oldvel[0], oldvel[1], 0.0])
+    let r1 = bq_fly_move(mut vm, mut srv, ed, dt)
+    let clip = r1.0
+    let steptrace = r1.1
+    if vm.is_free(ed) {
+        return
+    }
+    if clip != 0 {
+        let org1 = bq_ev(vm, ed, srv.fields.origin)
+        if std.f32.abs(oldorg[1] - org1[1]) < 0.03125 && std.f32.abs(oldorg[0] - org1[0]) < 0.03125 {
+            clip = bq_try_unstick(mut vm, mut srv, ed, oldvel)
+        }
+    }
+    if (clip & 2) != 0 {
+        bq_wall_friction(mut vm, srv, ed, steptrace)
+    }
+    let downtrace = bq_push_entity(mut vm, mut srv, ed, downmove)
+    if vm.is_free(ed) {
+        return
+    }
+    if downtrace.plane_normal[2] > 0.7 {
+        if bq_ei(vm, ed, srv.fields.solid) == q1fs.SOLID_BSP {
+            let fl = bq_ei(vm, ed, srv.fields.flags) | q1fs.FL_ONGROUND
+            bq_esi(mut vm, ed, srv.fields.flags, fl)
+            bq_ese(mut vm, ed, srv.fields.groundentity, downtrace.ent)
+        }
+    } else {
+        bq_esv(mut vm, ed, srv.fields.origin, nosteporg)
+        bq_esv(mut vm, ed, srv.fields.velocity, nostepvel)
+    }
+}
+
+//=============================================================================
+// RunThink
+//=============================================================================
+
+pub fn bq_run_think(mut vm: q1qc.Vm, mut srv: Server, ed: u64, dt: f32) -> bool {
+    let thinktime0 = bq_ef(vm, ed, srv.fields.nextthink)
+    if thinktime0 <= 0.0 || thinktime0 > srv.time + dt {
+        return true
+    }
+    let thinktime = if thinktime0 < srv.time { srv.time } else { thinktime0 }
+    bq_esf(mut vm, ed, srv.fields.nextthink, 0.0)
+    let fnidx = bq_efn(vm, ed, srv.fields.think)
+    if fnidx == 0 {
+        let line = "SV_RunThink: NULL think"
+        srv.log.push(line)
+        srv.stats.qc_errors += 1
+        return true
+    }
+    bq_sgf32(mut vm, srv.g.time_g, thinktime)
+    srv.stats.thinks += 1
+    let _ = bq_exec(mut vm, mut srv, fnidx, ed, 0, "think")
+    bq_sgf32(mut vm, srv.g.time_g, srv.time)
+    !vm.is_free(ed)
+}
+
+//=============================================================================
+// SV_Physics_Pusher / SV_PushMove
+//=============================================================================
+
+priv fn bq_push_try(
+    mut vm: q1qc.Vm,
+    mut srv: Server,
+    pusher: u64,
+    check: u64,
+    mv: [f32; 3],
+    pmins: [f32; 3],
+    pmaxs: [f32; 3],
+    pushorig: [f32; 3],
+    movetime: f32,
+    mut moved: Vec<u64>,
+    mut moved_from: Vec<[f32; 3]>,
+) -> bool {
+    let mt = bq_ei(vm, check, srv.fields.movetype)
+    if mt == q1fs.MOVETYPE_PUSH || mt == q1fs.MOVETYPE_NONE || mt == q1fs.MOVETYPE_NOCLIP {
+        return false
+    }
+    let flags = bq_ei(vm, check, srv.fields.flags)
+    let ground = bq_ee(vm, check, srv.fields.groundentity)
+    let process = (flags & q1fs.FL_ONGROUND) != 0 && ground == pusher
+    if !process {
+        let cmin = bq_ev(vm, check, srv.fields.absmin)
+        let cmax = bq_ev(vm, check, srv.fields.absmax)
+        if cmin[0] >= pmaxs[0] || cmin[1] >= pmaxs[1] || cmin[2] >= pmaxs[2]
+            || cmax[0] <= pmins[0] || cmax[1] <= pmins[1] || cmax[2] <= pmins[2]
+        {
+            return false
+        }
+        process = bq_test_entity_position(vm, srv, check)
+    }
+    if !process {
+        return false
+    }
+    if mt != q1fs.MOVETYPE_WALK {
+        bq_esi(mut vm, check, srv.fields.flags, flags & ~q1fs.FL_ONGROUND)
+    }
+    let entorig = bq_ev(vm, check, srv.fields.origin)
+    moved.push(check)
+    moved_from.push(entorig)
+
+    // try moving the contacted entity with the pusher temporarily non-solid
+    bq_esi(mut vm, pusher, srv.fields.solid, q1fs.SOLID_NOT)
+    bq_sync_brush(vm, mut srv, pusher)
+    let _ = bq_push_entity(mut vm, mut srv, check, mv)
+    bq_esi(mut vm, pusher, srv.fields.solid, q1fs.SOLID_BSP)
+    if !vm.is_free(pusher) {
+        bq_sync_brush(vm, mut srv, pusher)
+    }
+    if vm.is_free(check) {
+        return false
+    }
+    let block = bq_test_entity_position(vm, srv, check)
+    if !block {
+        return false
+    }
+    let cmins = bq_ev(vm, check, srv.fields.mins)
+    let cmaxs = bq_ev(vm, check, srv.fields.maxs)
+    if cmins[0] == cmaxs[0] {
+        return false
+    }
+    let csolid = bq_ei(vm, check, srv.fields.solid)
+    if csolid == q1fs.SOLID_NOT || csolid == q1fs.SOLID_TRIGGER {
+        // corpse: shrink its box to the point
+        let newmins = [0.0f32, 0.0, cmins[2]]
+        bq_esv(mut vm, check, srv.fields.mins, newmins)
+        bq_esv(mut vm, check, srv.fields.maxs, newmins)
+        return false
+    }
+
+    // fail the mv: restore check, pusher, call blocked, mv back the rest
+    bq_esv(mut vm, check, srv.fields.origin, entorig)
+    bq_link_edict(mut vm, mut srv, check, true)
+    if !vm.is_free(pusher) {
+        bq_esv(mut vm, pusher, srv.fields.origin, pushorig)
+        bq_link_edict(mut vm, mut srv, pusher, false)
+        let lt = bq_ef(vm, pusher, srv.fields.ltime) - movetime
+        bq_esf(mut vm, pusher, srv.fields.ltime, lt)
+        let bfn = bq_efn(vm, pusher, srv.fields.blocked)
+        if bfn != 0 {
+            bq_sgf32(mut vm, srv.g.time_g, srv.time)
+            let _ = bq_exec(mut vm, mut srv, bfn, pusher, check, "blocked")
+        }
+    }
+    let k = 0u64
+    while k < moved.len() {
+        let me = moved[k]
+        if !vm.is_free(me) {
+            bq_esv(mut vm, me, srv.fields.origin, moved_from[k])
+            bq_link_edict(mut vm, mut srv, me, false)
+            srv.stats.pushes_blocked += 1
+        }
+        k += 1
+    }
+    true
+}
+
+pub fn bq_push_move(mut vm: q1qc.Vm, mut srv: Server, pusher: u64, movetime: f32) {
+    let vel = bq_ev(vm, pusher, srv.fields.velocity)
+    if vel[0] == 0.0 && vel[1] == 0.0 && vel[2] == 0.0 {
+        let lt = bq_ef(vm, pusher, srv.fields.ltime)
+        bq_esf(mut vm, pusher, srv.fields.ltime, lt + movetime)
+        return
+    }
+    let mv = [vel[0] * movetime, vel[1] * movetime, vel[2] * movetime]
+    let pabsmin = bq_ev(vm, pusher, srv.fields.absmin)
+    let pabsmax = bq_ev(vm, pusher, srv.fields.absmax)
+    let pmins = bq_vadd(pabsmin, mv)
+    let pmaxs = bq_vadd(pabsmax, mv)
+    let pushorig = bq_ev(vm, pusher, srv.fields.origin)
+    bq_esv(mut vm, pusher, srv.fields.origin, bq_vadd(pushorig, mv))
+    let lt = bq_ef(vm, pusher, srv.fields.ltime)
+    bq_esf(mut vm, pusher, srv.fields.ltime, lt + movetime)
+    bq_link_edict(mut vm, mut srv, pusher, false)
+    srv.stats.pushes_moved += 1
+
+    let moved: Vec<u64> = Vec.new<u64>()
+    let moved_from: Vec<[f32; 3]> = Vec.new<[f32; 3]>()
+    let e = 1u64
+    while e < vm.num_edicts {
+        if !vm.is_free(e) {
+            let blocked = bq_push_try(mut vm, mut srv, pusher, e, mv, pmins, pmaxs, pushorig, movetime, mut moved, mut moved_from)
+            if blocked {
+                return
+            }
+        }
+        e += 1
+    }
+}
+
+pub fn bq_physics_pusher(mut vm: q1qc.Vm, mut srv: Server, ed: u64, dt: f32) {
+    srv.stats.pushers += 1
+    let oldltime = bq_ef(vm, ed, srv.fields.ltime)
+    let thinktime = bq_ef(vm, ed, srv.fields.nextthink)
+    let movetime = 0.0
+    if thinktime < oldltime + dt {
+        movetime = thinktime - oldltime
+        if movetime < 0.0 {
+            movetime = 0.0
+        }
+    } else {
+        movetime = dt
+    }
+    if movetime != 0.0 {
+        bq_push_move(mut vm, mut srv, ed, movetime)
+    }
+    if vm.is_free(ed) {
+        return
+    }
+    let ltime = bq_ef(vm, ed, srv.fields.ltime)
+    if thinktime > oldltime && thinktime <= ltime {
+        bq_esf(mut vm, ed, srv.fields.nextthink, 0.0)
+        bq_sgf32(mut vm, srv.g.time_g, srv.time)
+        let fnidx = bq_efn(vm, ed, srv.fields.think)
+        if fnidx != 0 {
+            srv.stats.thinks += 1
+            let _ = bq_exec(mut vm, mut srv, fnidx, ed, 0, "pusher think")
+        }
+    }
+}
+
+//=============================================================================
+// SV_Physics_Toss / Step / Noclip
+//=============================================================================
+
+pub fn bq_physics_toss(mut vm: q1qc.Vm, mut srv: Server, ed: u64, dt: f32) {
+    srv.stats.tosses += 1
+    if !bq_run_think(mut vm, mut srv, ed, dt) {
+        return
+    }
+    if vm.is_free(ed) {
+        return
+    }
+    let flags = bq_ei(vm, ed, srv.fields.flags)
+    if (flags & q1fs.FL_ONGROUND) != 0 {
+        return
+    }
+    bq_check_velocity(mut vm, srv, ed)
+    let mt = bq_ei(vm, ed, srv.fields.movetype)
+    if mt != q1fs.MOVETYPE_FLY && mt != q1fs.MOVETYPE_FLYMISSILE {
+        bq_add_gravity(mut vm, srv, ed, dt)
+    }
+    let ang = bq_ev(vm, ed, srv.fields.angles)
+    let avel = bq_ev(vm, ed, srv.fields.avelocity)
+    bq_esv(mut vm, ed, srv.fields.angles, [ang[0] + dt * avel[0], ang[1] + dt * avel[1], ang[2] + dt * avel[2]])
+    let vel = bq_ev(vm, ed, srv.fields.velocity)
+    let mv = [vel[0] * dt, vel[1] * dt, vel[2] * dt]
+    let trace = bq_push_entity(mut vm, mut srv, ed, mv)
+    if trace.fraction == 1.0 {
+        return
+    }
+    if vm.is_free(ed) {
+        return
+    }
+    let backoff = if mt == q1fs.MOVETYPE_BOUNCE { 1.5 } else { 1.0 }
+    let vcur = bq_ev(vm, ed, srv.fields.velocity)
+    let clipped = q1fs.clip_velocity(vcur, trace.plane_normal, backoff)
+    let nv = clipped.1
+    bq_esv(mut vm, ed, srv.fields.velocity, nv)
+    if trace.plane_normal[2] > 0.7 {
+        if nv[2] < 60.0 || mt != q1fs.MOVETYPE_BOUNCE {
+            let fl = bq_ei(vm, ed, srv.fields.flags) | q1fs.FL_ONGROUND
+            bq_esi(mut vm, ed, srv.fields.flags, fl)
+            bq_ese(mut vm, ed, srv.fields.groundentity, trace.ent)
+            bq_esv(mut vm, ed, srv.fields.velocity, [0.0, 0.0, 0.0])
+            bq_esv(mut vm, ed, srv.fields.avelocity, [0.0, 0.0, 0.0])
+        }
+    }
+    bq_check_water_transition(mut vm, mut srv, ed)
+}
+
+pub fn bq_physics_step(mut vm: q1qc.Vm, mut srv: Server, ed: u64, dt: f32) {
+    srv.stats.steps += 1
+    let flags = bq_ei(vm, ed, srv.fields.flags)
+    if (flags & (q1fs.FL_ONGROUND | q1fs.FL_FLY | q1fs.FL_SWIM)) == 0 {
+        let vel = bq_ev(vm, ed, srv.fields.velocity)
+        let hitsound = vel[2] < srv.cvars.sv_gravity * -0.1
+        bq_add_gravity(mut vm, srv, ed, dt)
+        bq_check_velocity(mut vm, srv, ed)
+        let _ = bq_fly_move(mut vm, mut srv, ed, dt)
+        if vm.is_free(ed) {
+            return
+        }
+        bq_link_edict(mut vm, mut srv, ed, true)
+        if vm.is_free(ed) {
+            return
+        }
+        let f2 = bq_ei(vm, ed, srv.fields.flags)
+        if (f2 & q1fs.FL_ONGROUND) != 0 && hitsound {
+            bq_emit_sound(mut srv, ed, 0, "demon/dland2.wav", 255, 1.0)
+        }
+    }
+    if !bq_run_think(mut vm, mut srv, ed, dt) {
+        return
+    }
+    if vm.is_free(ed) {
+        return
+    }
+    bq_check_water_transition(mut vm, mut srv, ed)
+}
+
+pub fn bq_physics_noclip(mut vm: q1qc.Vm, mut srv: Server, ed: u64, dt: f32) {
+    if !bq_run_think(mut vm, mut srv, ed, dt) {
+        return
+    }
+    if vm.is_free(ed) {
+        return
+    }
+    let ang = bq_ev(vm, ed, srv.fields.angles)
+    let avel = bq_ev(vm, ed, srv.fields.avelocity)
+    bq_esv(mut vm, ed, srv.fields.angles, [ang[0] + dt * avel[0], ang[1] + dt * avel[1], ang[2] + dt * avel[2]])
+    let org = bq_ev(vm, ed, srv.fields.origin)
+    let vel = bq_ev(vm, ed, srv.fields.velocity)
+    bq_esv(mut vm, ed, srv.fields.origin, bq_vmad(org, dt, vel))
+    bq_link_edict(mut vm, mut srv, ed, false)
+}
+
+//=============================================================================
+// SV_Physics_Client
+//=============================================================================
+
+pub fn bq_physics_client(mut vm: q1qc.Vm, mut srv: Server, ed: u64, dt: f32) {
+    srv.stats.clients += 1
+    bq_sgf32(mut vm, srv.g.time_g, srv.time)
+    let pre = srv.funcs.player_pre_think
+    let _ = bq_exec(mut vm, mut srv, pre, ed, 0, "PlayerPreThink")
+    if vm.is_free(ed) {
+        return
+    }
+    bq_check_velocity(mut vm, srv, ed)
+    let mt = bq_ei(vm, ed, srv.fields.movetype)
+    if mt == q1fs.MOVETYPE_NONE {
+        if !bq_run_think(mut vm, mut srv, ed, dt) {
+            return
+        }
+    } else if mt == q1fs.MOVETYPE_WALK {
+        if !bq_run_think(mut vm, mut srv, ed, dt) {
+            return
+        }
+        if vm.is_free(ed) {
+            return
+        }
+        if !bq_check_water(mut vm, srv, ed) {
+            let fl = bq_ei(vm, ed, srv.fields.flags)
+            if (fl & q1fs.FL_WATERJUMP) == 0 {
+                bq_add_gravity(mut vm, srv, ed, dt)
+            }
+        }
+        bq_check_stuck(mut vm, mut srv, ed)
+        if vm.is_free(ed) {
+            return
+        }
+        let vars = bq_movevars(srv)
+        bq_walk_move(mut vm, mut srv, ed, vars, dt)
+    } else if mt == q1fs.MOVETYPE_TOSS || mt == q1fs.MOVETYPE_BOUNCE {
+        bq_physics_toss(mut vm, mut srv, ed, dt)
+    } else if mt == q1fs.MOVETYPE_FLY {
+        if !bq_run_think(mut vm, mut srv, ed, dt) {
+            return
+        }
+        if vm.is_free(ed) {
+            return
+        }
+        let _ = bq_fly_move(mut vm, mut srv, ed, dt)
+    } else if mt == q1fs.MOVETYPE_NOCLIP {
+        if !bq_run_think(mut vm, mut srv, ed, dt) {
+            return
+        }
+        if vm.is_free(ed) {
+            return
+        }
+        let org = bq_ev(vm, ed, srv.fields.origin)
+        let vel = bq_ev(vm, ed, srv.fields.velocity)
+        bq_esv(mut vm, ed, srv.fields.origin, bq_vmad(org, dt, vel))
+    } else {
+        let line = "SV_Physics_client: bad movetype"
+        srv.log.push(line)
+        srv.faulted = true
+    }
+    if vm.is_free(ed) {
+        return
+    }
+    bq_link_edict(mut vm, mut srv, ed, true)
+    if vm.is_free(ed) {
+        return
+    }
+    bq_sgf32(mut vm, srv.g.time_g, srv.time)
+    let post = srv.funcs.player_post_think
+    let _ = bq_exec(mut vm, mut srv, post, ed, 0, "PlayerPostThink")
+}
+
+//=============================================================================
+// SV_ClientThink + apply_cmd
+//=============================================================================
+
+/// Port of SV_ReadClientMove's edict writes.
+/// `fixangle` (SetAngle): when set, the server's view snaps to edict.angles
+/// and fixangle is cleared; otherwise v_angle is the command's view angles.
+/// (WinQuake always stores cmd angles into v_angle and uses fixangle only to
+/// freeze edict.angles; our snapshot contract reads v_angle+punchangle, so
+/// the snap is applied to v_angle and the flag cleared here.)
+pub fn bq_apply_cmd(mut vm: q1qc.Vm, mut srv: Server, cmd: Cmd) {
+    let pe = PLAYER_EDICT
+    let fix = bq_ef(vm, pe, srv.fields.fixangle)
+    if fix != 0.0 {
+        let ang = bq_ev(vm, pe, srv.fields.angles)
+        bq_esv(mut vm, pe, srv.fields.v_angle, ang)
+        bq_esf(mut vm, pe, srv.fields.fixangle, 0.0)
+        srv.cmd_fixangle = true
+    } else {
+        bq_esv(mut vm, pe, srv.fields.v_angle, cmd.view_angles)
+        srv.cmd_fixangle = false
+    }
+    let b0: f32 = if (cmd.buttons & 1) != 0 { 1.0 } else { 0.0 }
+    let b2: f32 = if (cmd.buttons & 2) != 0 { 1.0 } else { 0.0 }
+    bq_esf(mut vm, pe, srv.fields.button0, b0)
+    bq_esf(mut vm, pe, srv.fields.button2, b2)
+    if cmd.impulse != 0 {
+        bq_esf(mut vm, pe, srv.fields.impulse, cmd.impulse.to_u64().to_f32())
+    }
+}
+
+/// SV_ClientThink: angles (1/3 pitch, roll), DropPunchAngle, dead check,
+/// waterjump, watermove or airmove. Velocity/angle only; SV_Physics moves.
+pub fn bq_client_think(mut vm: q1qc.Vm, mut srv: Server, cmd: Cmd, dt: f32) {
+    srv.stats.client_thinks += 1
+    let pe = PLAYER_EDICT
+    if bq_ei(vm, pe, srv.fields.movetype) == q1fs.MOVETYPE_NONE {
+        return
+    }
+    let flags0 = bq_ei(vm, pe, srv.fields.flags)
+    let onground = (flags0 & q1fs.FL_ONGROUND) != 0
+
+    // DropPunchAngle
+    let punch = bq_ev(vm, pe, srv.fields.punchangle)
+    let norm = bq_vnorm(punch)
+    let plen = norm.0 - 10.0 * dt
+    let newplen = if plen < 0.0 { 0.0 } else { plen }
+    bq_esv(mut vm, pe, srv.fields.punchangle, bq_vscale(norm.1, newplen))
+
+    if bq_ef(vm, pe, srv.fields.health) <= 0.0 {
+        return
+    }
+
+    let va = bq_ev(vm, pe, srv.fields.v_angle)
+    let punch2 = bq_ev(vm, pe, srv.fields.punchangle)
+    let vsum = bq_vadd(va, punch2)
+    let angles = bq_ev(vm, pe, srv.fields.angles)
+    let vel0 = bq_ev(vm, pe, srv.fields.velocity)
+    let roll = q1fs.calc_roll(angles, vel0, q1fs.CL_ROLLANGLE_DEFAULT, q1fs.CL_ROLLSPEED_DEFAULT) * 4.0
+    angles[q1fs.ROLL] = roll
+    if !srv.cmd_fixangle {
+        angles[q1fs.PITCH] = -vsum[0] / 3.0
+        angles[q1fs.YAW] = vsum[1]
+    }
+    bq_esv(mut vm, pe, srv.fields.angles, angles)
+
+    if (flags0 & q1fs.FL_WATERJUMP) != 0 {
+        // SV_WaterJump
+        let wl = bq_ei(vm, pe, srv.fields.waterlevel)
+        let tt = bq_ef(vm, pe, srv.fields.teleport_time)
+        let nflags = flags0
+        let ntt = tt
+        if srv.time > tt || wl == 0 {
+            nflags = flags0 & ~q1fs.FL_WATERJUMP
+            ntt = 0.0
+        }
+        bq_esi(mut vm, pe, srv.fields.flags, nflags)
+        bq_esf(mut vm, pe, srv.fields.teleport_time, ntt)
+        let movedir = bq_ev(vm, pe, srv.fields.movedir)
+        let vel = bq_ev(vm, pe, srv.fields.velocity)
+        bq_esv(mut vm, pe, srv.fields.velocity, [movedir[0], movedir[1], vel[2]])
+        return
+    }
+
+    let vars = bq_movevars(srv)
+    let ucmd = q1fs.UserCmd {
+        viewangles: cmd.view_angles
+        forwardmove: cmd.forwardmove
+        sidemove: cmd.sidemove
+        upmove: cmd.upmove
+        buttons: cmd.buttons.to_u64().to_i32()
+    }
+    let wl2 = bq_ei(vm, pe, srv.fields.waterlevel)
+    let mt = bq_ei(vm, pe, srv.fields.movetype)
+    if wl2 >= 2 && mt != q1fs.MOVETYPE_NOCLIP {
+        let mut_ps = bq_read_ps(vm, srv, pe)
+        let ps = mut_ps
+        q1fs.water_move(mut ps, ucmd, vars, dt)
+        bq_esv(mut vm, pe, srv.fields.velocity, ps.velocity)
+        return
+    }
+    let ps0 = bq_read_ps(vm, srv, pe)
+    let ps = ps0
+    q1fs.air_move(srv.phys, mut ps, ucmd, vars, dt, onground, .Some(pe))
+    bq_esv(mut vm, pe, srv.fields.velocity, ps.velocity)
+}
+
+//=============================================================================
+// SV_MoveToGoal family (sv_move.c)
+//=============================================================================
+
+/// SV_CheckBottom.
+pub fn bq_check_bottom(vm: q1qc.Vm, srv: Server, ed: u64) -> bool {
+    let origin = bq_ev(vm, ed, srv.fields.origin)
+    let mins0 = bq_ev(vm, ed, srv.fields.mins)
+    let maxs0 = bq_ev(vm, ed, srv.fields.maxs)
+    let mins = bq_vadd(origin, mins0)
+    let maxs = bq_vadd(origin, maxs0)
+    let zero = [0.0f32, 0.0, 0.0]
+    let start = [mins[0], mins[1], mins[2] - 1.0]
+    let all_solid = true
+    for x in 0..2u64 {
+        for y in 0..2u64 {
+            start[0] = if x == 0 { mins[0] } else { maxs[0] }
+            start[1] = if y == 0 { mins[1] } else { maxs[1] }
+            if bq_point_contents(srv, start) != q1fs.CONTENTS_SOLID {
+                all_solid = false
+            }
+        }
+    }
+    if all_solid {
+        return true
+    }
+    let midx = (mins[0] + maxs[0]) * 0.5
+    let midy = (mins[1] + maxs[1]) * 0.5
+    let mstart = [midx, midy, mins[2]]
+    let mstop = [midx, midy, mins[2] - 2.0 * SV_STEPSIZE]
+    let mtrace = bq_sv_move(srv, mstart, zero, zero, mstop, q1fs.MOVE_NOMONSTERS, .Some(ed))
+    if mtrace.fraction == 1.0 {
+        return false
+    }
+    let mid = mtrace.endpos[2]
+    let bottom = mid
+    for x in 0..2u64 {
+        for y in 0..2u64 {
+            let cx = if x == 0 { mins[0] } else { maxs[0] }
+            let cy = if y == 0 { mins[1] } else { maxs[1] }
+            let cs = [cx, cy, mins[2]]
+            let ce = [cx, cy, mins[2] - 2.0 * SV_STEPSIZE]
+            let t = bq_sv_move(srv, cs, zero, zero, ce, q1fs.MOVE_NOMONSTERS, .Some(ed))
+            if t.fraction != 1.0 && t.endpos[2] > bottom {
+                bottom = t.endpos[2]
+            }
+            if t.fraction == 1.0 || mid - t.endpos[2] > SV_STEPSIZE {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// PF_droptofloor body: trace down 256 with the edict box (MOVE_NORMAL,
+/// passent self). On a hit this also applies origin/flags/groundentity and
+/// links (the VM's post-return field writes are the same values).
+pub fn bq_drop_to_floor(mut vm: q1qc.Vm, mut srv: Server, ed: u64) -> q1qc.DropResult {
+    srv.stats.drops += 1
+    let origin = bq_ev(vm, ed, srv.fields.origin)
+    let mins = bq_ev(vm, ed, srv.fields.mins)
+    let maxs = bq_ev(vm, ed, srv.fields.maxs)
+    let end = [origin[0], origin[1], origin[2] - 256.0]
+    let trace = bq_sv_move(srv, origin, mins, maxs, end, q1fs.MOVE_NORMAL, .Some(ed))
+    if trace.fraction == 1.0 || trace.allsolid {
+        return q1qc.DropResult { hit: false, origin: q1qc.vec3_zero(), ground: 0 }
+    }
+    bq_esv(mut vm, ed, srv.fields.origin, trace.endpos)
+    let fl = bq_ei(vm, ed, srv.fields.flags) | q1fs.FL_ONGROUND
+    bq_esi(mut vm, ed, srv.fields.flags, fl)
+    bq_ese(mut vm, ed, srv.fields.groundentity, trace.ent)
+    bq_link_edict(mut vm, mut srv, ed, false)
+    q1qc.DropResult { hit: true, origin: bq_vec(trace.endpos), ground: trace.ent }
+}
+
+/// SV_movestep: step/fall mv used by walkmove and SV_StepDirection.
+pub fn bq_movestep(mut vm: q1qc.Vm, mut srv: Server, ed: u64, mv: [f32; 3], relink: bool) -> bool {
+    srv.stats.movesteps += 1
+    let oldorg = bq_ev(vm, ed, srv.fields.origin)
+    let neworg = bq_vadd(oldorg, mv)
+    let mins = bq_ev(vm, ed, srv.fields.mins)
+    let maxs = bq_ev(vm, ed, srv.fields.maxs)
+    let flags = bq_ei(vm, ed, srv.fields.flags)
+
+    if (flags & (q1fs.FL_SWIM | q1fs.FL_FLY)) != 0 {
+        let enemy = bq_ee(vm, ed, srv.fields.enemy)
+        let i = 0u64
+        while i < 2 {
+            let no = bq_vadd(oldorg, mv)
+            if i == 0 && enemy != 0 {
+                let dz = oldorg[2] - bq_ev(vm, enemy, srv.fields.origin)[2]
+                if dz > 40.0 {
+                    no[2] -= 8.0
+                }
+                if dz < 30.0 {
+                    no[2] += 8.0
+                }
+            }
+            let trace = bq_sv_move(srv, oldorg, mins, maxs, no, q1fs.MOVE_NORMAL, .Some(ed))
+            if trace.fraction == 1.0 {
+                if (flags & q1fs.FL_SWIM) != 0 && bq_point_contents(srv, trace.endpos) == q1fs.CONTENTS_EMPTY {
+                    return false
+                }
+                bq_esv(mut vm, ed, srv.fields.origin, trace.endpos)
+                if relink {
+                    bq_link_edict(mut vm, mut srv, ed, true)
+                }
+                return true
+            }
+            if enemy == 0 {
+                break
+            }
+            i += 1
+        }
+        return false
+    }
+
+    // push down from a step height above the wished position
+    let stepped = [neworg[0], neworg[1], neworg[2] + SV_STEPSIZE]
+    let end = [stepped[0], stepped[1], stepped[2] - 2.0 * SV_STEPSIZE]
+    let trace0 = bq_sv_move(srv, stepped, mins, maxs, end, q1fs.MOVE_NORMAL, .Some(ed))
+    if trace0.allsolid {
+        return false
+    }
+    let trace = trace0
+    if trace0.startsolid {
+        stepped[2] -= SV_STEPSIZE
+        let t2 = bq_sv_move(srv, stepped, mins, maxs, end, q1fs.MOVE_NORMAL, .Some(ed))
+        if t2.allsolid || t2.startsolid {
+            return false
+        }
+        trace = t2
+    }
+    if trace.fraction == 1.0 {
+        if (flags & q1fs.FL_PARTIALGROUND) != 0 {
+            bq_esv(mut vm, ed, srv.fields.origin, bq_vadd(oldorg, mv))
+            if relink {
+                bq_link_edict(mut vm, mut srv, ed, true)
+            }
+            bq_esi(mut vm, ed, srv.fields.flags, flags & ~q1fs.FL_ONGROUND)
+            return true
+        }
+        return false
+    }
+
+    // check point traces down for dangling corners
+    bq_esv(mut vm, ed, srv.fields.origin, trace.endpos)
+    if !bq_check_bottom(vm, srv, ed) {
+        if (flags & q1fs.FL_PARTIALGROUND) != 0 {
+            if relink {
+                bq_link_edict(mut vm, mut srv, ed, true)
+            }
+            return true
+        }
+        bq_esv(mut vm, ed, srv.fields.origin, oldorg)
+        return false
+    }
+    if (flags & q1fs.FL_PARTIALGROUND) != 0 {
+        bq_esi(mut vm, ed, srv.fields.flags, flags & ~q1fs.FL_PARTIALGROUND)
+    }
+    bq_ese(mut vm, ed, srv.fields.groundentity, trace.ent)
+    if relink {
+        bq_link_edict(mut vm, mut srv, ed, true)
+    }
+    true
+}
+
+/// PF_changeyaw: turn angles[YAW] toward ideal_yaw at yaw_speed.
+pub fn bq_changeyaw(mut vm: q1qc.Vm, srv: Server, ed: u64) {
+    let angles = bq_ev(vm, ed, srv.fields.angles)
+    let current = bq_anglemod(angles[1])
+    let ideal = bq_ef(vm, ed, srv.fields.ideal_yaw)
+    let speed = bq_ef(vm, ed, srv.fields.yaw_speed)
+    if current == ideal {
+        return
+    }
+    let mv = ideal - current
+    if ideal > current {
+        if mv >= 180.0 {
+            mv -= 360.0
+        }
+    } else {
+        if mv <= -180.0 {
+            mv += 360.0
+        }
+    }
+    if mv > 0.0 {
+        if mv > speed {
+            mv = speed
+        }
+    } else {
+        if mv < -speed {
+            mv = -speed
+        }
+    }
+    angles[1] = bq_anglemod(current + mv)
+    bq_esv(mut vm, ed, srv.fields.angles, angles)
+}
+
+/// SV_StepDirection: face yaw (changeyaw), try the mv, abort the step if
+/// not turned at least 45 degrees toward it, always relink(touch=true).
+pub fn bq_step_direction(mut vm: q1qc.Vm, mut srv: Server, ed: u64, yaw: f32, dist: f32) -> bool {
+    bq_esf(mut vm, ed, srv.fields.ideal_yaw, yaw)
+    bq_changeyaw(mut vm, srv, ed)
+    let rad = yaw * (3.14159265358979323846 * 2.0 / 360.0)
+    let mv = [std.f32.cos(rad) * dist, std.f32.sin(rad) * dist, 0.0]
+    let oldorigin = bq_ev(vm, ed, srv.fields.origin)
+    if bq_movestep(mut vm, mut srv, ed, mv, false) {
+        let ang = bq_ev(vm, ed, srv.fields.angles)
+        let ideal = bq_ef(vm, ed, srv.fields.ideal_yaw)
+        let delta = ang[1] - ideal
+        if delta > 45.0 && delta < 315.0 {
+            bq_esv(mut vm, ed, srv.fields.origin, oldorigin)
+        }
+        bq_link_edict(mut vm, mut srv, ed, true)
+        return true
+    }
+    bq_link_edict(mut vm, mut srv, ed, true)
+    false
+}
+
+/// SV_NewChaseDir: 8-way chase direction selection with the C rand() bits.
+pub fn bq_new_chase_dir(mut vm: q1qc.Vm, mut srv: Server, actor: u64, goal: u64, dist: f32) {
+    let ideal = bq_ef(vm, actor, srv.fields.ideal_yaw)
+    let olddir = bq_anglemod((ideal / 45.0).to_i32_sat().to_f32() * 45.0)
+    let turnaround = bq_anglemod(olddir - 180.0)
+    let aorg = bq_ev(vm, actor, srv.fields.origin)
+    let gorg = bq_ev(vm, goal, srv.fields.origin)
+    let deltax = gorg[0] - aorg[0]
+    let deltay = gorg[1] - aorg[1]
+    let d1_0 = if deltax > 10.0 { 0.0 } else if deltax < -10.0 { 180.0 } else { DI_NODIR }
+    let d2_0 = if deltay < -10.0 { 270.0 } else if deltay > 10.0 { 90.0 } else { DI_NODIR }
+
+    // try direct route
+    if d1_0 != DI_NODIR && d2_0 != DI_NODIR {
+        let tdir = if d1_0 == 0.0 {
+            if d2_0 == 90.0 { 45.0 } else { 315.0 }
+        } else {
+            if d2_0 == 90.0 { 135.0 } else { 215.0 }
+        }
+        if tdir != turnaround && bq_step_direction(mut vm, mut srv, actor, tdir, dist) {
+            return
+        }
+    }
+    let d1 = d1_0
+    let d2 = d2_0
+    let r = bq_nav_rand(mut srv)
+    if ((r & 3) & 1) != 0 || std.f32.abs(deltay) > std.f32.abs(deltax) {
+        let tmp = d1
+        d1 = d2
+        d2 = tmp
+    }
+    if d1 != DI_NODIR && d1 != turnaround && bq_step_direction(mut vm, mut srv, actor, d1, dist) {
+        return
+    }
+    if d2 != DI_NODIR && d2 != turnaround && bq_step_direction(mut vm, mut srv, actor, d2, dist) {
+        return
+    }
+    if bq_step_direction(mut vm, mut srv, actor, olddir, dist) {
+        return
+    }
+    let r2 = bq_nav_rand(mut srv)
+    if (r2 & 1) != 0 {
+        let tdir = 0.0f32
+        while tdir <= 315.0 {
+            if tdir != turnaround && bq_step_direction(mut vm, mut srv, actor, tdir, dist) {
+                return
+            }
+            tdir += 45.0
+        }
+    } else {
+        let tdir = 315.0f32
+        while tdir >= 0.0 {
+            if tdir != turnaround && bq_step_direction(mut vm, mut srv, actor, tdir, dist) {
+                return
+            }
+            tdir -= 45.0
+        }
+    }
+    if turnaround != DI_NODIR && bq_step_direction(mut vm, mut srv, actor, turnaround, dist) {
+        return
+    }
+    bq_esf(mut vm, actor, srv.fields.ideal_yaw, olddir)
+    if !bq_check_bottom(vm, srv, actor) {
+        let fl = bq_ei(vm, actor, srv.fields.flags) | q1fs.FL_PARTIALGROUND
+        bq_esi(mut vm, actor, srv.fields.flags, fl)
+    }
+}
+
+pub fn bq_close_enough(vm: q1qc.Vm, srv: Server, ent: u64, goal: u64, dist: f32) -> bool {
+    let emin = bq_ev(vm, ent, srv.fields.absmin)
+    let emax = bq_ev(vm, ent, srv.fields.absmax)
+    let gmin = bq_ev(vm, goal, srv.fields.absmin)
+    let gmax = bq_ev(vm, goal, srv.fields.absmax)
+    for i in 0..3u64 {
+        if gmin[i] > emax[i] + dist {
+            return false
+        }
+        if gmax[i] < emin[i] - dist {
+            return false
+        }
+    }
+    true
+}
+
+/// SV_MoveToGoal (#67 body, minus the C OFS_RETURN write on the early exit;
+/// our VM's builtin ignores the return word).
+pub fn bq_movetogoal(mut vm: q1qc.Vm, mut srv: Server, self_ed: u64, goal: u64, dist: f32) {
+    srv.stats.movetogoals += 1
+    let flags = bq_ei(vm, self_ed, srv.fields.flags)
+    if (flags & (q1fs.FL_ONGROUND | q1fs.FL_FLY | q1fs.FL_SWIM)) == 0 {
+        return
+    }
+    let enemy = bq_ee(vm, self_ed, srv.fields.enemy)
+    if enemy != 0 && bq_close_enough(vm, srv, self_ed, goal, dist) {
+        return
+    }
+    let r = bq_nav_rand(mut srv)
+    let ideal = bq_ef(vm, self_ed, srv.fields.ideal_yaw)
+    if (r & 3) == 1 || !bq_step_direction(mut vm, mut srv, self_ed, ideal, dist) {
+        bq_new_chase_dir(mut vm, mut srv, self_ed, goal, dist)
+    }
+}
+
+//=============================================================================
+// PF_aim / PF_checkclient
+//=============================================================================
+
+/// PF_aim with a bbox-less SV_Move: the straight-shot check only sees BSP
+/// hits; candidate targets (takedamage == DAMAGE_AIM) are tested by tracing
+/// the point line to their center through the world/brush clip (clear iff
+/// fraction 1). Returns None for v_forward (straight-ahead/no target).
+pub fn bq_aim(vm: q1qc.Vm, mut srv: Server, ed: u64, speed: f32) -> Option<q1qc.Vec3> {
+    let _ = speed
+    srv.stats.aims += 1
+    let origin = bq_ev(vm, ed, srv.fields.origin)
+    let start = [origin[0], origin[1], origin[2] + 20.0]
+    let fw_v = q1qc.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let fw_q = srv.g.get_vec3(vm, srv.g.v_forward_g) ?? fw_v
+    let forward = [fw_q.x, fw_q.y, fw_q.z]
+    let zero = [0.0f32, 0.0, 0.0]
+    let end = bq_vmad(start, 2048.0, forward)
+    let tr = bq_sv_move(srv, start, zero, zero, end, q1fs.MOVE_NORMAL, .Some(ed))
+    if (tr.fraction < 1.0 || tr.startsolid) && tr.ent != 0 {
+        let td = bq_ei(vm, tr.ent, srv.fields.takedamage)
+        let tteam = bq_ef(vm, tr.ent, srv.fields.team)
+        let myteam = bq_ef(vm, ed, srv.fields.team)
+        if td == DAMAGE_AIM && (srv.cvars.teamplay == 0.0 || myteam <= 0.0 || myteam != tteam) {
+            return .None
+        }
+    }
+    let bestdist = SV_AIM_DEFAULT
+    let bestent = 0u64
+    let n = vm.num_edicts
+    let e = 1u64
+    while e < n {
+        if !vm.is_free(e) && e != ed {
+            let td = bq_ei(vm, e, srv.fields.takedamage)
+            if td == DAMAGE_AIM {
+                let tteam = bq_ef(vm, e, srv.fields.team)
+                let myteam = bq_ef(vm, ed, srv.fields.team)
+                let skip = srv.cvars.teamplay != 0.0 && myteam > 0.0 && myteam == tteam
+                if !skip {
+                    let eorg = bq_ev(vm, e, srv.fields.origin)
+                    let emins = bq_ev(vm, e, srv.fields.mins)
+                    let emaxs = bq_ev(vm, e, srv.fields.maxs)
+                    let center = [
+                        eorg[0] + 0.5 * (emins[0] + emaxs[0]),
+                        eorg[1] + 0.5 * (emins[1] + emaxs[1]),
+                        eorg[2] + 0.5 * (emins[2] + emaxs[2]),
+                    ]
+                    let dir = bq_vnorm(bq_vsub(center, start)).1
+                    let dist = bq_vdot(dir, forward)
+                    if dist >= bestdist {
+                        let t2 = bq_sv_move(srv, start, zero, zero, center, q1fs.MOVE_NORMAL, .Some(ed))
+                        if t2.fraction == 1.0 {
+                            bestdist = dist
+                            bestent = e
+                        }
+                    }
+                }
+            }
+        }
+        e += 1
+    }
+    if bestent != 0 {
+        let borg = bq_ev(vm, bestent, srv.fields.origin)
+        let dir = bq_vsub(borg, origin)
+        let dist = bq_vdot(dir, forward)
+        let endv = bq_vscale(forward, dist)
+        endv[2] = dir[2]
+        let nrm = bq_vnorm(endv).1
+        return .Some(bq_vec(nrm))
+    }
+    .None
+}
+
+/// PF_checkclient: cycle client slots every 0.1s (with maxclients=1 the only
+/// candidate is edict 1); return it if alive, else world. The PVS visibility
+/// test is omitted (no PVS in pilot); callers still traceline for sight.
+pub fn bq_checkclient(vm: q1qc.Vm, mut srv: Server) -> u64 {
+    srv.stats.checkclients += 1
+    if srv.time - srv.check_lasttime >= 0.1 {
+        srv.check_lasttime = srv.time
+        // PF_newcheckclient cycles 1..maxclients; with 1 client it returns 1.
+        srv.check_edict = 1
+    }
+    let ent = srv.check_edict
+    if ent == 0 || vm.is_free(ent) {
+        return 0
+    }
+    if bq_ef(vm, ent, srv.fields.health) <= 0.0 {
+        return 0
+    }
+    ent
+}
+
+//=============================================================================
+// SV_Physics loop (SV_Physics)
+//=============================================================================
+
+pub fn bq_sv_physics(mut vm: q1qc.Vm, mut srv: Server, dt: f32) {
+    bq_sgf32(mut vm, srv.g.time_g, srv.time)
+    bq_sgent(mut vm, srv.g.self_g, 0)
+    bq_sgent(mut vm, srv.g.other_g, 0)
+    let sf = srv.funcs.start_frame
+    let _ = bq_exec(mut vm, mut srv, sf, 0, 0, "StartFrame")
+
+    let i = 0u64
+    while i < vm.num_edicts {
+        if !vm.is_free(i) {
+            let fr = bq_gf32(vm, srv.g.force_retouch_g)
+            if fr != 0.0 {
+                bq_link_edict(mut vm, mut srv, i, true)
+            }
+            if !vm.is_free(i) {
+                if i > 0 && i <= vm.maxclients {
+                    bq_physics_client(mut vm, mut srv, i, dt)
+                } else {
+                    let mt = bq_ei(vm, i, srv.fields.movetype)
+                    if mt == q1fs.MOVETYPE_PUSH {
+                        bq_physics_pusher(mut vm, mut srv, i, dt)
+                    } else if mt == q1fs.MOVETYPE_NONE {
+                        let _ = bq_run_think(mut vm, mut srv, i, dt)
+                    } else if mt == q1fs.MOVETYPE_NOCLIP {
+                        bq_physics_noclip(mut vm, mut srv, i, dt)
+                    } else if mt == q1fs.MOVETYPE_STEP {
+                        bq_physics_step(mut vm, mut srv, i, dt)
+                    } else if mt == q1fs.MOVETYPE_TOSS || mt == q1fs.MOVETYPE_BOUNCE
+                        || mt == q1fs.MOVETYPE_FLY || mt == q1fs.MOVETYPE_FLYMISSILE
+                    {
+                        bq_physics_toss(mut vm, mut srv, i, dt)
+                    } else {
+                        let line = "SV_Physics: bad movetype"
+                        srv.log.push(line)
+                        srv.faulted = true
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    let fr2 = bq_gf32(vm, srv.g.force_retouch_g)
+    if fr2 != 0.0 {
+        bq_sgf32(mut vm, srv.g.force_retouch_g, fr2 - 1.0)
+    }
+    srv.time += dt
+    vm.set_time(srv.time)
+    srv.stats.frames += 1
+}

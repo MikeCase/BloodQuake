@@ -21,12 +21,16 @@
 // the capabilities. Checked `ModelStore.info`/`sv_move`/`point_contents` are
 // pure and run inline.
 //
-// Unimplemented builtins (log to `missing_ops`, counted in stats.unimplemented):
-//   droptofloor, checkbottom, walkmove, movetogoal (need the edict's
-//   origin/mins/maxs, which the HostOps signature does not pass),
-//   aim, checkclient while active. trace and pointcontents are real, world
-//   only (PhysWorld.brushes is empty until the physics lane links brush
-//   entities).
+// Wave 2: every HostOps callback runs real code. trace/pointcontents/walkmove/
+// droptofloor/checkbottom/aim/checkclient/movetogoal and the link/unlink
+// notifications delegate to entity.blood + phys.blood (brush-entity aware
+// SV_Move over world + PhysWorld.brushes, flat-list SV_TouchLinks/Impact,
+// SV_Physics/SV_ClientThink ports). setmodel applies mins/maxs/size and links
+// immediately (zero bounds + queued re-fix only when the model is still in
+// pending_models during a same-execute precache); trace is a point hull;
+// pointcontents is WinQuake's world-hull-only SV_PointContents.
+// Known gaps: no SOLID_BBOX/SOLID_SLIDEBOX clipping (see entity.blood), no PVS
+// (checkclient returns the live player), makestatic only logs.
 
 namespace bqgame
 
@@ -147,6 +151,32 @@ pub struct Stats {
     pub link_notifications: u64 = 0
     pub unlink_notifications: u64 = 0
     pub unimplemented: u64 = 0
+    pub frames: u64 = 0
+    pub qc_calls: u64 = 0
+    pub qc_errors: u64 = 0
+    pub thinks: u64 = 0
+    pub touch_scans: u64 = 0
+    pub touches: u64 = 0
+    pub impacts: u64 = 0
+    pub pushes: u64 = 0
+    pub pushes_moved: u64 = 0
+    pub pushes_blocked: u64 = 0
+    pub flymoves: u64 = 0
+    pub walkmoves: u64 = 0
+    pub walkmove_calls: u64 = 0
+    pub unstuck: u64 = 0
+    pub clients: u64 = 0
+    pub client_thinks: u64 = 0
+    pub pushers: u64 = 0
+    pub tosses: u64 = 0
+    pub steps: u64 = 0
+    pub drops: u64 = 0
+    pub movesteps: u64 = 0
+    pub movetogoals: u64 = 0
+    pub aims: u64 = 0
+    pub checkclients: u64 = 0
+    pub makestatics: u64 = 0
+    pub water_hits: u64 = 0
 }
 
 /// Model queued by HostOps.precache (loaded in flush_pending).
@@ -199,8 +229,15 @@ pub struct Server {
     pub spawn_parms: Vec<f32> = Vec.new<f32>()
     pub pending_models: Vec<PendingModel> = Vec.new<PendingModel>()
     pub pending_setmodels: Vec<PendingSetModel> = Vec.new<PendingSetModel>()
-    /// SV_LinkEdict solid list placeholder (physics lane fills it).
+    /// SV_LinkEdict solid list placeholder (flat scans don't need it).
     pub solid_list: Vec<u64> = Vec.new<u64>()
+    /// Deterministic rng for SV_MoveToGoal / SV_NewChaseDir rand() bits.
+    pub nav_rand: u64 = 0x9e3779b97f4a7c15
+    /// PF_checkclient state (sv.lastcheck / sv.lastchecktime).
+    pub check_edict: u64 = 0
+    pub check_lasttime: f32 = -1.0
+    /// Set by bq_apply_cmd when this frame consumed a fixangle snap.
+    pub cmd_fixangle: bool = false
 }
 
 priv fn zero_model_id() -> q1fs.ModelId {
@@ -230,14 +267,6 @@ pub fn Server.has_model(s: Server, name: str) -> bool {
         .Some(_) => true,
         .None => false,
     }
-}
-
-priv fn Server.note_missing(mut s: Server, op: str) {
-    let line = "unimplemented: "
-    line.push(op)
-    s.stats.unimplemented += 1
-    s.missing_ops.push(op.clone())
-    s.fx.push(line)
 }
 
 /// Drain queued precache loads. Needs std.sys.Fs/Stdio because
@@ -273,6 +302,7 @@ pub fn flush_pending(mut v: q1qc.Vm, mut s: Server) needs { std.sys.Fs, std.sys.
         let _ = v.set_edict_vec(ed, s.fields.maxs, bq_vec(maxs)) ?? ()
         let _ = v.set_edict_vec(ed, s.fields.size, bq_vec(size)) ?? ()
         s.stats.bounds_applied += 1
+        bq_link_edict(mut v, mut s, ed, false)
     }
     s.pending_setmodels.clear()
 }
@@ -282,9 +312,8 @@ pub fn flush_pending(mut v: q1qc.Vm, mut s: Server) needs { std.sys.Fs, std.sys.
 //=============================================================================
 
 /// SV_Move for a point hull: the body of HostOps.trace. Kept as an inherent
-/// method with the pre-Vm-handle signature so callers without a VM (boot
-/// tests) can trace directly; HostOps.trace forwards here. World only until
-/// PhysWorld.brushes is linked.
+/// method with no Vm parameter so callers without a VM (boot tests) can trace
+/// directly; HostOps.trace forwards here. Clips world + PhysWorld.brushes.
 pub fn Server.trace(mut h: Server, v1: q1qc.Vec3, v2: q1qc.Vec3, nomonsters: bool, ent: u64) -> q1qc.TraceResult {
     let start = [v1.x, v1.y, v1.z]
     let end = [v2.x, v2.y, v2.z]
@@ -307,8 +336,8 @@ pub fn Server.trace(mut h: Server, v1: q1qc.Vec3, v2: q1qc.Vec3, nomonsters: boo
     }
 }
 
-/// SV_PointContents: the body of HostOps.pointcontents; the trait method
-/// forwards here after receiving the VM handle.
+/// SV_PointContents: the body of HostOps.pointcontents (world hull 0 only,
+/// like WinQuake); the trait method forwards here.
 pub fn Server.pointcontents(mut h: Server, point: q1qc.Vec3) -> f32 {
     h.stats.pointcontents_requests += 1
     let c = q1fs.point_contents(h.phys, [point.x, point.y, point.z])
@@ -411,7 +440,21 @@ impl q1qc.HostOps for Server {
         h.stats.setmodels += 1
         match h.find_model_slot(model) {
             .Some(slot) => {
-                h.pending_setmodels.push(PendingSetModel { edict, slot })
+                let id = h.model_for_modelindex(slot)
+                let info = h.models.info(id)
+                let mins = [info.mins[0], info.mins[1], info.mins[2]]
+                let maxs = [info.maxs[0], info.maxs[1], info.maxs[2]]
+                let size = [maxs[0] - mins[0], maxs[1] - mins[1], maxs[2] - mins[2]]
+                bq_esv(mut v, edict, h.fields.mins, mins)
+                bq_esv(mut v, edict, h.fields.maxs, maxs)
+                bq_esv(mut v, edict, h.fields.size, size)
+                h.stats.bounds_applied += 1
+                bq_link_edict(mut v, mut h, edict, false)
+                if id == zero_model_id() {
+                    // model still queued for load (precache happened in this
+                    // same execute): flush_pending re-applies real bounds.
+                    h.pending_setmodels.push(PendingSetModel { edict, slot })
+                }
             }
             .None => {
                 // C: PR_RunError("no precache: %s"); q1qc already rejected
@@ -425,13 +468,13 @@ impl q1qc.HostOps for Server {
     }
 
     fn link_edict(mut h: Server, mut v: q1qc.Vm, edict: u64) {
-        let _ = edict
         h.stats.link_notifications += 1
+        bq_link_edict(mut v, mut h, edict, false)
     }
 
     fn unlink_edict(mut h: Server, mut v: q1qc.Vm, edict: u64) {
-        let _ = edict
         h.stats.unlink_notifications += 1
+        bq_unlink_edict(v, mut h, edict)
     }
 
     fn trace(mut h: Server, mut v: q1qc.Vm, v1: q1qc.Vec3, v2: q1qc.Vec3, nomonsters: bool, ent: u64) -> q1qc.TraceResult {
@@ -440,23 +483,30 @@ impl q1qc.HostOps for Server {
     }
 
     fn walkmove(mut h: Server, mut v: q1qc.Vm, self_ed: u64, yaw: f32, dist: f32) -> f32 {
-        let _ = self_ed
-        let _ = yaw
-        let _ = dist
-        h.note_missing("walkmove")
-        0.0
+        h.stats.walkmove_calls += 1
+        let flags = bq_ei(v, self_ed, h.fields.flags)
+        if (flags & (q1fs.FL_ONGROUND | q1fs.FL_FLY | q1fs.FL_SWIM)) == 0 {
+            return 0.0
+        }
+        let rad = yaw * (3.14159265358979323846 * 2.0 / 360.0)
+        let mv = [std.f32.cos(rad) * dist, std.f32.sin(rad) * dist, 0.0]
+        if bq_movestep(mut v, mut h, self_ed, mv, true) {
+            1.0
+        } else {
+            0.0
+        }
     }
 
     fn droptofloor(mut h: Server, mut v: q1qc.Vm, edict: u64) -> q1qc.DropResult {
-        let _ = edict
-        h.note_missing("droptofloor")
-        q1qc.DropResult { hit: false, origin: q1qc.vec3_zero(), ground: 0 }
+        bq_drop_to_floor(mut v, mut h, edict)
     }
 
     fn checkbottom(mut h: Server, mut v: q1qc.Vm, edict: u64) -> f32 {
-        let _ = edict
-        h.note_missing("checkbottom")
-        0.0
+        if bq_check_bottom(v, h, edict) {
+            1.0
+        } else {
+            0.0
+        }
     }
 
     fn pointcontents(mut h: Server, mut v: q1qc.Vm, point: q1qc.Vec3) -> f32 {
@@ -465,18 +515,11 @@ impl q1qc.HostOps for Server {
     }
 
     fn aim(mut h: Server, mut v: q1qc.Vm, edict: u64, speed: f32) -> Option<q1qc.Vec3> {
-        let _ = edict
-        let _ = speed
-        h.note_missing("aim")
-        .None
+        bq_aim(v, mut h, edict, speed)
     }
 
     fn checkclient(mut h: Server, mut v: q1qc.Vm) -> u64 {
-        match h.state {
-            .Loading => {}
-            .Active => h.note_missing("checkclient"),
-        }
-        0
+        bq_checkclient(v, mut h)
     }
 
     fn changelevel(mut h: Server, level: str) {
@@ -489,6 +532,7 @@ impl q1qc.HostOps for Server {
 
     fn makestatic(mut h: Server, mut v: q1qc.Vm, modelindex: u64, frame: u64, colormap: u64, skin: u64, origin: q1qc.Vec3, angles: q1qc.Vec3) {
         h.stats.makestatic_requests += 1
+        h.stats.makestatics += 1
         let line = "makestatic: model=${modelindex} frame=${frame} colormap=${colormap} skin=${skin} origin=${origin.x},${origin.y},${origin.z} angles=${angles.x},${angles.y},${angles.z}"
         h.fx.push(line)
     }
@@ -500,10 +544,7 @@ impl q1qc.HostOps for Server {
     }
 
     fn movetogoal(mut h: Server, mut v: q1qc.Vm, self_ed: u64, goal: u64, dist: f32) {
-        let _ = self_ed
-        let _ = goal
-        let _ = dist
-        h.note_missing("movetogoal")
+        bq_movetogoal(mut v, mut h, self_ed, goal, dist)
     }
 
     fn on_break(mut h: Server) {

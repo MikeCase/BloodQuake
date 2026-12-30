@@ -1,0 +1,367 @@
+// phys_tests.blood — Wave 2 server physics tests (headless real e1m1).
+// Same PAK skip-if-absent pattern as boot_tests.blood.
+
+namespace bqgame
+
+priv fn t_bq_p_id1() -> Option<str> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.len() == 0 {
+        return .None
+    }
+    let dir = home.clone()
+    dir.push("/nvme1/SteamLibrary/steamapps/common/Quake/id1")
+    let upper = dir.clone()
+    upper.push("/PAK0.PAK")
+    let lower = dir.clone()
+    lower.push("/pak0.pak")
+    let up_ok = std.sys.Fs.exists(upper)?
+    let lo_ok = std.sys.Fs.exists(lower)?
+    if !up_ok && !lo_ok {
+        return .None
+    }
+    .Some(dir)
+}
+
+priv fn t_bq_play_cmd(fwd: f32, side: f32, up: f32, buttons: u8, impulse: u8, yaw: f32) -> Cmd {
+    Cmd {
+        forwardmove: fwd
+        sidemove: side
+        upmove: up
+        buttons
+        impulse
+        view_angles: [0.0, yaw, 0.0]
+    }
+}
+
+priv fn t_bq_porg(v: q1qc.Vm, s: Server) -> [f32; 3] {
+    bq_ev(v, PLAYER_EDICT, s.fields.origin)
+}
+
+priv fn t_bq_class_of(v: q1qc.Vm, s: Server, ed: u64) -> str {
+    let ofs = bq_esofs(v, ed, s.fields.classname)
+    v.string_str(ofs)
+}
+
+priv fn t_bq_find_class(v: q1qc.Vm, s: Server, cls: str) -> u64 {
+    let n = v.num_edicts
+    for e in 1..n {
+        if !v.is_free(e) {
+            if t_bq_class_of(v, s, e) == cls {
+                return e
+            }
+        }
+    }
+    0
+}
+
+/// First live edict of `cls` with FL_ONGROUND set (monster settled).
+priv fn t_bq_find_grounded(v: q1qc.Vm, s: Server, cls: str) -> u64 {
+    let n = v.num_edicts
+    for e in 1..n {
+        if !v.is_free(e) {
+            if t_bq_class_of(v, s, e) == cls {
+                if (bq_ei(v, e, s.fields.flags) & 512) != 0 {
+                    return e
+                }
+            }
+        }
+    }
+    0
+}
+
+test "bq phys walk forward e1m1" {
+    provide { std.sys.Host } {
+        let maybe = t_bq_p_id1()?
+        let .Some(dir) = maybe else {
+            return
+        }
+        let game = load_game(dir, "e1m1")?
+        let p0 = t_bq_porg(game.vm, game.srv)
+        let cmd = t_bq_play_cmd(200.0, 0.0, 0.0, 0, 0, 90.0)
+        let f = 0u64
+        while f < 120 {
+            game.step(1.0 / 30.0, cmd)
+            f += 1
+        }
+        let p1 = t_bq_porg(game.vm, game.srv)
+        let snap = Snapshot.empty()
+        game.fill_snapshot(mut snap)
+        let fl = bq_ei(game.vm, PLAYER_EDICT, game.srv.fields.flags)
+        let stuck = bq_test_entity_position(game.vm, game.srv, PLAYER_EDICT)
+        std.sys.Stdio.eprintln("walk: start=(${p0[0]},${p0[1]},${p0[2]}) end=(${p1[0]},${p1[1]},${p1[2]}) flags=${fl} stuck=${stuck} faulted=${game.srv.faulted} qcerr=${game.srv.stats.qc_errors} frames=${game.srv.stats.frames} thinks=${game.srv.stats.thinks} touches=${game.srv.stats.touches} impacts=${game.srv.stats.impacts} fly=${game.srv.stats.flymoves} walk=${game.srv.stats.walkmoves}")
+        std.sys.Stdio.eprintln("walk snapshot: view=(${snap.view.origin[0]},${snap.view.origin[1]},${snap.view.origin[2]}) angles=(${snap.view.angles[0]},${snap.view.angles[1]},${snap.view.angles[2]}) entities=${snap.entities.len()}")
+        assert !game.srv.faulted
+        assert !stuck
+        assert p1[1] > p0[1] + 100.0
+        // Touch pickups ran: some of the 78 boot snapshot entities (items)
+        // were removed by their touch handlers as the player walked over them.
+        assert snap.entities.len() < 78 && snap.entities.len() > 50
+    }
+}
+
+test "bq phys jump e1m1" {
+    provide { std.sys.Host } {
+        let maybe = t_bq_p_id1()?
+        let .Some(dir) = maybe else {
+            return
+        }
+        let game = load_game(dir, "e1m1")?
+        let idle = t_bq_play_cmd(0.0, 0.0, 0.0, 0, 0, 90.0)
+        let f = 0u64
+        while f < 10 {
+            game.step(1.0 / 30.0, idle)
+            f += 1
+        }
+        let ground = t_bq_porg(game.vm, game.srv)
+        let jump = t_bq_play_cmd(0.0, 0.0, 0.0, 2, 0, 90.0)
+        let maxz = ground[2]
+        let airborne = 0u64
+        let f2 = 0u64
+        while f2 < 5 {
+            game.step(1.0 / 30.0, jump)
+            let p = t_bq_porg(game.vm, game.srv)
+            if p[2] > maxz { maxz = p[2] }
+            if p[2] > ground[2] + 1.0 { airborne += 1 }
+            f2 += 1
+        }
+        let f3 = 0u64
+        while f3 < 60 {
+            game.step(1.0 / 30.0, idle)
+            let p = t_bq_porg(game.vm, game.srv)
+            if p[2] > maxz { maxz = p[2] }
+            if p[2] > ground[2] + 1.0 { airborne += 1 }
+            f3 += 1
+        }
+        let end = t_bq_porg(game.vm, game.srv)
+        let fl = bq_ei(game.vm, PLAYER_EDICT, game.srv.fields.flags)
+        std.sys.Stdio.eprintln("jump: ground=(${ground[0]},${ground[1]},${ground[2]}) maxz=${maxz} endz=${end[2]} airborne=${airborne} flags=${fl} onground=${(fl & 512) != 0} faulted=${game.srv.faulted} qcerr=${game.srv.stats.qc_errors}")
+        assert !game.srv.faulted
+        assert maxz > ground[2] + 10.0
+        assert airborne > 3
+        assert end[2] < ground[2] + 2.0
+    }
+}
+
+test "bq phys fire attack e1m1" {
+    provide { std.sys.Host } {
+        let maybe = t_bq_p_id1()?
+        let .Some(dir) = maybe else {
+            return
+        }
+        let game = load_game(dir, "e1m1")?
+        let idle = t_bq_play_cmd(0.0, 0.0, 0.0, 0, 0, 90.0)
+        let f = 0u64
+        while f < 5 {
+            game.step(1.0 / 30.0, idle)
+            f += 1
+        }
+        let w0 = bq_ef(game.vm, PLAYER_EDICT, game.srv.fields.weapon)
+        let a0 = bq_ef(game.vm, PLAYER_EDICT, game.srv.fields.currentammo)
+        let wm_ofs = bq_esofs(game.vm, PLAYER_EDICT, game.srv.fields.weaponmodel)
+        let wm0 = game.vm.string_str(wm_ofs)
+        let frame0 = bq_ef(game.vm, PLAYER_EDICT, game.srv.fields.weaponframe)
+        let sounds0 = game.srv.stats.sound_requests
+        let attack = t_bq_play_cmd(0.0, 0.0, 0.0, 1, 0, 90.0)
+        let f2 = 0u64
+        while f2 < 30 {
+            game.step(1.0 / 30.0, attack)
+            f2 += 1
+        }
+        let w1 = bq_ef(game.vm, PLAYER_EDICT, game.srv.fields.weapon)
+        let a1 = bq_ef(game.vm, PLAYER_EDICT, game.srv.fields.currentammo)
+        let frame1 = bq_ef(game.vm, PLAYER_EDICT, game.srv.fields.weaponframe)
+        std.sys.Stdio.eprintln("fire: weapon ${w0}->${w1} ammo ${a0}->${a1} wm=${wm0} frame ${frame0}->${frame1} sounds=${game.srv.stats.sound_requests - sounds0} qcerr=${game.srv.stats.qc_errors} faulted=${game.srv.faulted}")
+        let n = game.srv.log.len()
+        let shown = 0u64
+        let k = 0u64
+        while k < n {
+            if shown < 6 && game.srv.log[k].len() > 0 {
+                std.sys.Stdio.eprintln("log: ${game.srv.log[k]}")
+                shown += 1
+            }
+            k += 1
+        }
+        let fx_n = game.srv.fx.len()
+        let shown2 = 0u64
+        let k2 = 0u64
+        while k2 < fx_n {
+            if shown2 < 4 && game.srv.fx[k2].starts_with("sound:") {
+                std.sys.Stdio.eprintln("fx: ${game.srv.fx[k2]}")
+                shown2 += 1
+            }
+            k2 += 1
+        }
+        assert !game.srv.faulted
+        assert a1 < a0
+        assert frame1 != frame0
+        assert game.srv.stats.sound_requests > sounds0
+    }
+}
+
+test "bq phys walk trigger e1m1" {
+    provide { std.sys.Host } {
+        let maybe = t_bq_p_id1()?
+        let .Some(dir) = maybe else {
+            return
+        }
+        let game = load_game(dir, "e1m1")?
+        // snapshot brush entity origins to detect doors/plats moving
+        let ids: Vec<u64> = []
+        let orgs: Vec<[f32; 3]> = []
+        let n0 = game.vm.num_edicts
+        let e = 1u64
+        while e < n0 {
+            if !game.vm.is_free(e) && bq_ei(game.vm, e, game.srv.fields.solid) == 4 {
+                ids.push(e)
+                orgs.push(bq_ev(game.vm, e, game.srv.fields.origin))
+            }
+            e += 1
+        }
+        let log0 = game.srv.log.len()
+        let cmd = t_bq_play_cmd(200.0, 0.0, 0.0, 0, 0, 90.0)
+        let f = 0u64
+        let stopf = 0u64
+        let maxmove: Vec<f32> = []
+        let mi = 0u64
+        while mi < ids.len() {
+            maxmove.push(0.0)
+            mi += 1
+        }
+        while f < 300 {
+            game.step(1.0 / 30.0, cmd)
+            if game.srv.faulted && stopf == 0 { stopf = f + 1 }
+            let kk = 0u64
+            while kk < ids.len() {
+                let ed = ids[kk]
+                if !game.vm.is_free(ed) {
+                    let o = bq_ev(game.vm, ed, game.srv.fields.origin)
+                    let dx = o[0] - orgs[kk][0]
+                    let dy = o[1] - orgs[kk][1]
+                    let dz = o[2] - orgs[kk][2]
+                    let dd = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+                    if dd > maxmove[kk] {
+                        maxmove[kk] = dd
+                    }
+                }
+                kk += 1
+            }
+            f += 1
+        }
+        let moved_ever = 0u64
+        let max_disp = 0.0f32
+        let mk = 0u64
+        while mk < ids.len() {
+            if maxmove[mk] > 1.0 {
+                moved_ever += 1
+            }
+            if maxmove[mk] > max_disp {
+                max_disp = maxmove[mk]
+            }
+            mk += 1
+        }
+        let p = t_bq_porg(game.vm, game.srv)
+        let moved = 0u64
+        let k = 0u64
+        while k < ids.len() {
+            let ed = ids[k]
+            if !game.vm.is_free(ed) {
+                let o = bq_ev(game.vm, ed, game.srv.fields.origin)
+                if std.f32.abs(o[0]-orgs[k][0]) > 1.0 || std.f32.abs(o[1]-orgs[k][1]) > 1.0 || std.f32.abs(o[2]-orgs[k][2]) > 1.0 {
+                    moved += 1
+                    if moved <= 4 {
+                        std.sys.Stdio.eprintln("mover: ed=${ed} cls=${t_bq_class_of(game.vm, game.srv, ed)} from=(${orgs[k][0]},${orgs[k][1]},${orgs[k][2]}) to=(${o[0]},${o[1]},${o[2]})")
+                    }
+                }
+            }
+            k += 1
+        }
+        std.sys.Stdio.eprintln("trigger walk: end=(${p[0]},${p[1]},${p[2]}) moved_brushes=${moved}/${ids.len()} moved_ever=${moved_ever} max_disp=${max_disp} logs+=${game.srv.log.len()-log0} faulted=${game.srv.faulted} qcerr=${game.srv.stats.qc_errors} touches=${game.srv.stats.touches} impacts=${game.srv.stats.impacts} thinks=${game.srv.stats.thinks} pushers=${game.srv.stats.pushers} pushmoved=${game.srv.stats.pushes_moved} pushblocked=${game.srv.stats.pushes_blocked} walkcall=${game.srv.stats.walkmove_calls} movesteps=${game.srv.stats.movesteps} goals=${game.srv.stats.movetogoals} aims=${game.srv.stats.aims} checkclients=${game.srv.stats.checkclients} health=${bq_ef(game.vm, PLAYER_EDICT, game.srv.fields.health)}")
+        let k2 = log0
+        let shown = 0u64
+        while k2 < game.srv.log.len() {
+            if shown < 12 {
+                std.sys.Stdio.eprintln("log+: ${game.srv.log[k2]}")
+                shown += 1
+            }
+            k2 += 1
+        }
+        assert !game.srv.faulted
+        assert moved_ever > 0
+        assert max_disp > 50.0
+    }
+}
+
+test "bq phys brush trace and drop" {
+    provide { std.sys.Host } {
+        let maybe = t_bq_p_id1()?
+        let .Some(dir) = maybe else {
+            return
+        }
+        let game = load_game(dir, "e1m1")?
+        // Let the monsters settle on the floor first.
+        let idle = t_bq_play_cmd(0.0, 0.0, 0.0, 0, 0, 90.0)
+        let f = 0u64
+        while f < 10 {
+            game.step(1.0 / 30.0, idle)
+            f += 1
+        }
+        // A closed door brush blocks a point trace, passent skips it.
+        let door = t_bq_find_class(game.vm, game.srv, "door")
+        let a = bq_ev(game.vm, door, game.srv.fields.absmin)
+        let b = bq_ev(game.vm, door, game.srv.fields.absmax)
+        // 4 units inside the door's min-y edge: e1m1 has paired doors whose
+        // abs boxes overlap in the middle, so the center line can hit the
+        // neighbour brush first.
+        let cy = a[1] + 4.0
+        let cz = (a[2] + b[2]) * 0.5
+        let start = [a[0] - 16.0, cy, cz]
+        let end = [b[0] + 16.0, cy, cz]
+        let zero = [0.0f32, 0.0, 0.0]
+        let tr = bq_sv_move(game.srv, start, zero, zero, end, q1fs.MOVE_NORMAL, .None)
+        let tr2 = bq_sv_move(game.srv, start, zero, zero, end, q1fs.MOVE_NORMAL, .Some(door))
+        std.sys.Stdio.eprintln("brush trace: door=${door} abs=(${a[0]},${a[1]},${a[2]})-(${b[0]},${b[1]},${b[2]}) hit_ent=${tr.ent} frac=${tr.fraction} passent_ent=${tr2.ent} frac2=${tr2.fraction} brushes=${game.srv.phys.brushes.len()}")
+        assert tr.ent == door && tr.fraction < 1.0
+        assert tr2.ent != door
+
+        // Monster settled: FL_ONGROUND set and CheckBottom true. (One e1m1
+        // army is placed inside geometry; the QC walkmonster_start printer
+        // reports it -- pick any grounded one.)
+        let mon = t_bq_find_grounded(game.vm, game.srv, "monster_army")
+        let grounded = 0u64
+        let total_m = 0u64
+        let nm = game.vm.num_edicts
+        let me = 1u64
+        while me < nm {
+            if !game.vm.is_free(me) && t_bq_class_of(game.vm, game.srv, me) == "monster_army" {
+                total_m += 1
+                if (bq_ei(game.vm, me, game.srv.fields.flags) & 512) != 0 { grounded += 1 }
+            }
+            me += 1
+        }
+        let mfl = bq_ei(game.vm, mon, game.srv.fields.flags)
+        let mp = bq_ev(game.vm, mon, game.srv.fields.origin)
+        let cb = bq_check_bottom(game.vm, game.srv, mon)
+        std.sys.Stdio.eprintln("monster: ed=${mon} origin=(${mp[0]},${mp[1]},${mp[2]}) flags=${mfl} onground=${(mfl & 512) != 0} checkbottom=${cb} grounded_armies=${grounded}/${total_m}")
+        assert mon != 0
+        assert (mfl & 512) != 0
+        assert cb
+
+        // Spawn a box 40 above the player, drop it with the builtin body and
+        // check bottom: should land at the player's floor height.
+        let e = game.vm.spawn_edict()?
+        let pp = t_bq_porg(game.vm, game.srv)
+        bq_esv(mut game.vm, e, game.srv.fields.origin, [pp[0], pp[1], pp[2] + 40.0])
+        bq_esv(mut game.vm, e, game.srv.fields.mins, [-16.0, -16.0, -24.0])
+        bq_esv(mut game.vm, e, game.srv.fields.maxs, [16.0, 16.0, 32.0])
+        bq_esi(mut game.vm, e, game.srv.fields.flags, 0)
+        let air_bottom = bq_check_bottom(game.vm, game.srv, e)
+        let drop = bq_drop_to_floor(mut game.vm, mut game.srv, e)
+        let landed = bq_ev(game.vm, e, game.srv.fields.origin)
+        let ground_bottom = bq_check_bottom(game.vm, game.srv, e)
+        std.sys.Stdio.eprintln("drop: hit=${drop.hit} from_z=${pp[2] + 40.0} to_z=${landed[2]} player_z=${pp[2]} air_bottom=${air_bottom} ground_bottom=${ground_bottom} ground=${drop.ground}")
+        assert drop.hit
+        assert landed[2] < pp[2] + 40.0
+        assert std.f32.abs(landed[2] - pp[2]) < 6.0
+        assert ground_bottom
+    }
+}

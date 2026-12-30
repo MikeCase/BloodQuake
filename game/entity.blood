@@ -1,0 +1,437 @@
+// entity.blood — server edict accessors, SV_LinkEdict/SV_UnlinkEdict,
+// brush-entity list sync, SV_TouchLinks, SV_Impact and the QC-call helper.
+//
+// Flat-list model (no area nodes): the brush clip list is PhysWorld.brushes
+// (SOLID_BSP edicts with a "*N" model), trigger touches scan every edict.
+// SOLID_BBOX / SOLID_SLIDEBOX edicts (monsters, player, items) are NOT in the
+// clip list: q1fs.sv_move only clips world + PhysWorld.brushes, so bbox
+// entities neither block movement/hitscan nor are hit by traceline. Flat abs
+// boxes for those entities are still kept up to date (SV_LinkEdict) and used
+// by trigger overlap and pushmove.
+
+namespace bqgame
+
+//=============================================================================
+// Tolerant edict/global accessors (default on bad offsets; never panic)
+//=============================================================================
+
+pub fn bq_gf32(v: q1qc.Vm, ofs: u64) -> f32 {
+    v.gf32(ofs.to_i64()) ?? 0.0
+}
+
+pub fn bq_sgf32(mut v: q1qc.Vm, ofs: u64, x: f32) {
+    let _ = v.set_gf32(ofs.to_i64(), x) ?? ()
+}
+
+pub fn bq_ef(v: q1qc.Vm, ed: u64, ofs: u64) -> f32 {
+    v.get_edict_float(ed, ofs) ?? 0.0
+}
+
+pub fn bq_esf(mut v: q1qc.Vm, ed: u64, ofs: u64, x: f32) {
+    let _ = v.set_edict_float(ed, ofs, x) ?? ()
+}
+
+pub fn bq_ei(v: q1qc.Vm, ed: u64, ofs: u64) -> i32 {
+    (v.get_edict_float(ed, ofs) ?? 0.0).to_i32_sat()
+}
+
+pub fn bq_esi(mut v: q1qc.Vm, ed: u64, ofs: u64, x: i32) {
+    let _ = v.set_edict_float(ed, ofs, x.to_f32()) ?? ()
+}
+
+pub fn bq_ev(v: q1qc.Vm, ed: u64, ofs: u64) -> [f32; 3] {
+    let p = v.get_edict_vec(ed, ofs) ?? q1qc.vec3_zero()
+    [p.x, p.y, p.z]
+}
+
+pub fn bq_esv(mut v: q1qc.Vm, ed: u64, ofs: u64, a: [f32; 3]) {
+    let _ = v.set_edict_vec(ed, ofs, bq_vec(a)) ?? ()
+}
+
+pub fn bq_ee(v: q1qc.Vm, ed: u64, ofs: u64) -> u64 {
+    v.get_edict_edict(ed, ofs) ?? 0
+}
+
+pub fn bq_ese(mut v: q1qc.Vm, ed: u64, ofs: u64, target: u64) {
+    let _ = v.set_edict_edict(ed, ofs, target) ?? ()
+}
+
+pub fn bq_efn(v: q1qc.Vm, ed: u64, ofs: u64) -> u64 {
+    v.get_edict_func(ed, ofs) ?? 0
+}
+
+pub fn bq_esfn(mut v: q1qc.Vm, ed: u64, ofs: u64, fi: u64) {
+    let _ = v.set_edict_func(ed, ofs, fi) ?? ()
+}
+
+pub fn bq_esofs(v: q1qc.Vm, ed: u64, ofs: u64) -> u64 {
+    v.get_edict_string_ofs(ed, ofs) ?? 0
+}
+
+//=============================================================================
+// Small vector math (mathlib.c)
+//=============================================================================
+
+pub fn bq_vadd(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+pub fn bq_vsub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+pub fn bq_vscale(a: [f32; 3], s: f32) -> [f32; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+pub fn bq_vmad(a: [f32; 3], s: f32, b: [f32; 3]) -> [f32; 3] {
+    [a[0] + s * b[0], a[1] + s * b[1], a[2] + s * b[2]]
+}
+
+pub fn bq_vdot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+pub fn bq_vlen(a: [f32; 3]) -> f32 {
+    std.f32.sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2])
+}
+
+/// VectorNormalize: returns (original length, unit vector or zero).
+pub fn bq_vnorm(a: [f32; 3]) -> (f32, [f32; 3]) {
+    let l = bq_vlen(a)
+    if l != 0.0 {
+        let il = 1.0 / l
+        (l, [a[0] * il, a[1] * il, a[2] * il])
+    } else {
+        (0.0, a)
+    }
+}
+
+pub fn bq_vcross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+//=============================================================================
+// Brush clip list: PhysWorld.brushes mirrors live SOLID_BSP "*N" edicts
+//=============================================================================
+
+/// Submodel number for a modelindex whose precache name is "*N", else None.
+pub fn Server.submodel_for_modelindex(s: Server, idx: u64) -> Option<u64> {
+    if idx >= s.model_precache.len() {
+        return .None
+    }
+    let name = s.model_precache[idx]
+    if name.len() < 2 || name.byte(0) != '*' {
+        return .None
+    }
+    let rest = name[1..]
+    let n = std.num.parse_u64(rest) ?? std.u64.MAX
+    if n >= s.num_submodels {
+        return .None
+    }
+    .Some(n)
+}
+
+priv fn bq_remove_brush(mut srv: Server, ed: u64) {
+    let n = srv.phys.brushes.len()
+    let at = n
+    for i in 0..n {
+        if srv.phys.brushes[i].id == ed {
+            at = i
+            break
+        }
+    }
+    if at < n {
+        let last = n - 1
+        if at != last {
+            let b = srv.phys.brushes[last]
+            srv.phys.brushes[at] = b
+        }
+        srv.phys.brushes.truncate(last)
+    }
+}
+
+/// Recompute the brush entry for `ed` from its current solid/modelindex/
+/// origin/angles fields: insert or update when SOLID_BSP with a "*N" model,
+/// remove otherwise.
+pub fn bq_sync_brush(vm: q1qc.Vm, mut srv: Server, ed: u64) {
+    if ed == 0 || vm.is_free(ed) {
+        bq_remove_brush(mut srv, ed)
+        return
+    }
+    let solid = bq_ei(vm, ed, srv.fields.solid)
+    if solid != q1fs.SOLID_BSP {
+        bq_remove_brush(mut srv, ed)
+        return
+    }
+    let mi = bq_ei(vm, ed, srv.fields.modelindex)
+    if mi < 0 {
+        bq_remove_brush(mut srv, ed)
+        return
+    }
+    let maybe_sub = srv.submodel_for_modelindex(mi.to_u64())
+    let .Some(sub) = maybe_sub else {
+        bq_remove_brush(mut srv, ed)
+        return
+    }
+    let origin = bq_ev(vm, ed, srv.fields.origin)
+    let angles = bq_ev(vm, ed, srv.fields.angles)
+    let n = srv.phys.brushes.len()
+    let found = for i in 0..n {
+        if srv.phys.brushes[i].id == ed {
+            srv.phys.brushes[i] = q1fs.BrushEntity { id: ed, submodel: sub, origin, angles }
+            break true
+        }
+    } else {
+        false
+    }
+    if !found {
+        srv.phys.brushes.push(q1fs.BrushEntity { id: ed, submodel: sub, origin, angles })
+    }
+}
+
+/// Rebuild `srv.phys.brushes` from every live SOLID_BSP edict (cheap: ~30
+/// entries; called at frame start and once after load).
+pub fn refresh_brush_entities(vm: q1qc.Vm, mut srv: Server) {
+    let fresh: Vec<q1fs.BrushEntity> = Vec.with_capacity(64)
+    let n = vm.num_edicts
+    for e in 1..n {
+        if !vm.is_free(e) {
+            let solid = bq_ei(vm, e, srv.fields.solid)
+            if solid == q1fs.SOLID_BSP {
+                let mi = bq_ei(vm, e, srv.fields.modelindex)
+                if mi > 0 {
+                    match srv.submodel_for_modelindex(mi.to_u64()) {
+                        .Some(sub) => {
+                            let origin = bq_ev(vm, e, srv.fields.origin)
+                            let angles = bq_ev(vm, e, srv.fields.angles)
+                            fresh.push(q1fs.BrushEntity { id: e, submodel: sub, origin, angles })
+                        }
+                        .None => {}
+                    }
+                }
+            }
+        }
+    }
+    srv.phys.brushes = fresh
+}
+
+//=============================================================================
+// SV_Move / SV_PointContents wrappers
+//=============================================================================
+
+pub fn bq_sv_move(
+    srv: Server,
+    start: [f32; 3],
+    mins: [f32; 3],
+    maxs: [f32; 3],
+    end: [f32; 3],
+    mtype: i32,
+    passent: Option<u64>,
+) -> q1fs.Trace {
+    q1fs.sv_move(srv.phys, start, mins, maxs, end, mtype, passent)
+}
+
+pub fn bq_trace_result(t: q1fs.Trace) -> q1qc.TraceResult {
+    q1qc.TraceResult {
+        allsolid: t.allsolid
+        startsolid: t.startsolid
+        fraction: t.fraction
+        endpos: bq_vec(t.endpos)
+        plane_normal: bq_vec(t.plane_normal)
+        plane_dist: t.plane_dist
+        inwater: t.inwater
+        inopen: t.inopen
+        ent: t.ent
+    }
+}
+
+/// SV_TruePointContents/SV_PointContents: WinQuake checks the world hull 0
+/// only (brush edicts are not sampled).
+pub fn bq_point_contents(srv: Server, p: [f32; 3]) -> i32 {
+    q1fs.point_contents(srv.phys, p)
+}
+
+/// SV_TestEntityPosition: origin-sized box move to itself starts in solid.
+pub fn bq_test_entity_position(vm: q1qc.Vm, srv: Server, ed: u64) -> bool {
+    let origin = bq_ev(vm, ed, srv.fields.origin)
+    let mins = bq_ev(vm, ed, srv.fields.mins)
+    let maxs = bq_ev(vm, ed, srv.fields.maxs)
+    let t = bq_sv_move(srv, origin, mins, maxs, origin, q1fs.MOVE_NORMAL, .Some(ed))
+    t.startsolid
+}
+
+//=============================================================================
+// QC execution helper (catches VmError: log + faulted + stats.qc_errors)
+//=============================================================================
+
+pub fn bq_exec(mut vm: q1qc.Vm, mut srv: Server, func: u64, self_ed: u64, other_ed: u64, tag: str) -> bool {
+    if func == 0 {
+        return true
+    }
+    srv.stats.qc_calls += 1
+    let ok: bool = try {
+        let _ = vm.execute(mut srv, func, self_ed, other_ed, [])?
+        true
+    } catch {
+        e => {
+            let line = "qc error in "
+            line.push(tag)
+            line.push(": ")
+            line.push("${e}")
+            srv.log.push(line)
+            srv.faulted = true
+            srv.stats.qc_errors += 1
+            false
+        }
+    }
+    ok
+}
+
+//=============================================================================
+// SV_LinkEdict / SV_UnlinkEdict
+//=============================================================================
+
+/// SV_LinkEdict(ent, touch_triggers). Flat-list equivalent: recompute
+/// absmin/absmax (with the FL_ITEM pickup expansion and 1-unit pad), sync the
+/// brush clip entry, and optionally run SV_TouchLinks. The world (0) and
+/// SOLID_NOT edicts return before the touch pass, as in C.
+pub fn bq_link_edict(mut vm: q1qc.Vm, mut srv: Server, ed: u64, touch_triggers: bool) {
+    if ed == 0 {
+        return
+    }
+    if vm.is_free(ed) {
+        bq_remove_brush(mut srv, ed)
+        return
+    }
+    let origin = bq_ev(vm, ed, srv.fields.origin)
+    let mins = bq_ev(vm, ed, srv.fields.mins)
+    let maxs = bq_ev(vm, ed, srv.fields.maxs)
+    let absmin = bq_vadd(origin, mins)
+    let absmax = bq_vadd(origin, maxs)
+    let a = [absmin[0], absmin[1], absmin[2]]
+    let b = [absmax[0], absmax[1], absmax[2]]
+    let flags = bq_ei(vm, ed, srv.fields.flags)
+    if (flags & q1fs.FL_ITEM) != 0 {
+        a[0] -= 15.0
+        a[1] -= 15.0
+        b[0] += 15.0
+        b[1] += 15.0
+    } else {
+        a[0] -= 1.0
+        a[1] -= 1.0
+        a[2] -= 1.0
+        b[0] += 1.0
+        b[1] += 1.0
+        b[2] += 1.0
+    }
+    bq_esv(mut vm, ed, srv.fields.absmin, a)
+    bq_esv(mut vm, ed, srv.fields.absmax, b)
+
+    let solid = bq_ei(vm, ed, srv.fields.solid)
+    bq_sync_brush(vm, mut srv, ed)
+    if solid == q1fs.SOLID_NOT {
+        return
+    }
+    if touch_triggers {
+        bq_touch_links(mut vm, mut srv, ed)
+    }
+}
+
+/// SV_UnlinkEdict: drop the brush clip entry (flat list equivalent).
+pub fn bq_unlink_edict(vm: q1qc.Vm, mut srv: Server, ed: u64) {
+    let _ = vm
+    bq_remove_brush(mut srv, ed)
+}
+
+//=============================================================================
+// SV_TouchLinks / SV_Impact
+//=============================================================================
+
+/// SV_TouchLinks(ent): every live SOLID_TRIGGER edict with a touch function
+/// whose abs box overlaps ent's abs box gets touch(self=touch, other=ent).
+/// Candidate state is re-read before each call and the loop stops if ent is
+/// freed by a touch handler; new edicts spawned mid-scan are not visited.
+pub fn bq_touch_links(mut vm: q1qc.Vm, mut srv: Server, ent: u64) {
+    if vm.is_free(ent) {
+        return
+    }
+    srv.stats.touch_scans += 1
+    let n = vm.num_edicts
+    let e = 1u64
+    while e < n {
+        if e != ent && !vm.is_free(e) && !vm.is_free(ent) {
+            let touch_fn = bq_efn(vm, e, srv.fields.touch)
+            if touch_fn != 0 {
+                let solid = bq_ei(vm, e, srv.fields.solid)
+                if solid == q1fs.SOLID_TRIGGER {
+                    let emin = bq_ev(vm, ent, srv.fields.absmin)
+                    let emax = bq_ev(vm, ent, srv.fields.absmax)
+                    let tmin = bq_ev(vm, e, srv.fields.absmin)
+                    let tmax = bq_ev(vm, e, srv.fields.absmax)
+                    if !(emin[0] > tmax[0] || emin[1] > tmax[1] || emin[2] > tmax[2]
+                        || emax[0] < tmin[0] || emax[1] < tmin[1] || emax[2] < tmin[2])
+                    {
+                        bq_sgf32(mut vm, srv.g.time_g, srv.time)
+                        srv.stats.touches += 1
+                        let ok = bq_exec(mut vm, mut srv, touch_fn, e, ent, "touch")
+                        let _ = ok
+                    }
+                }
+            }
+        }
+        e += 1
+    }
+}
+
+/// SV_Impact(e1, e2): run e1.touch(self=e1, other=e2), then e2.touch.
+/// e2 may be 0 (world); solid/text fields are re-read before each call.
+pub fn bq_impact(mut vm: q1qc.Vm, mut srv: Server, e1: u64, e2: u64) {
+    srv.stats.impacts += 1
+    if !vm.is_free(e1) {
+        let t1 = bq_efn(vm, e1, srv.fields.touch)
+        let s1 = bq_ei(vm, e1, srv.fields.solid)
+        if t1 != 0 && s1 != q1fs.SOLID_NOT {
+            bq_sgf32(mut vm, srv.g.time_g, srv.time)
+            let _ = bq_exec(mut vm, mut srv, t1, e1, e2, "impact")
+        }
+    }
+    if e2 != e1 && e2 < vm.max_edicts && !vm.is_free(e2) {
+        let t2 = bq_efn(vm, e2, srv.fields.touch)
+        let s2 = bq_ei(vm, e2, srv.fields.solid)
+        if t2 != 0 && s2 != q1fs.SOLID_NOT {
+            bq_sgf32(mut vm, srv.g.time_g, srv.time)
+            let _ = bq_exec(mut vm, mut srv, t2, e2, e1, "impact")
+        }
+    }
+}
+
+/// SV_StartSound for the server-side physics sounds (h2ohit1, dland2).
+pub fn bq_emit_sound(mut srv: Server, ed: u64, channel: u64, sample: str, volume: u64, attn: f32) {
+    srv.stats.sound_requests += 1
+    let line = "sound: edict=${ed} chan=${channel} sample=${sample} vol=${volume} attn=${attn}"
+    srv.fx.push(line)
+}
+
+//=============================================================================
+// Entity-valued globals (self/other) and anglemod
+//=============================================================================
+
+pub fn bq_sgent(mut v: q1qc.Vm, ofs: u64, ed: u64) {
+    let raw = v.edict_offset(ed) ?? 0
+    let _ = v.set_gword(ofs.to_i64(), raw.to_u32()) ?? ()
+}
+
+pub fn bq_gent(v: q1qc.Vm, ofs: u64) -> u64 {
+    let raw = v.gword(ofs.to_i64()) ?? 0
+    v.edict_from_offset(raw.to_u64()) ?? 0
+}
+
+/// mathlib anglemod: (360/65536) * (int)(a * 65536/360).
+pub fn bq_anglemod(a: f32) -> f32 {
+    (360.0 / 65536.0) * (a * (65536.0 / 360.0)).to_i32_sat().to_f32()
+}

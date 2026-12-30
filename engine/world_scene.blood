@@ -577,11 +577,12 @@ pub fn draw_sprites(camera: Camera, sprites: [SpriteBillboard]) needs { Gl } {
     end_alpha_test()
 }
 
-/// Load the map from `target` (id1 dir or .pak): register the BSP brush
-/// submodels and named models in a q1fs ModelStore, upload every texture
-/// once, convert the static world (submodel 0), brush submodel meshes and
-/// entity models to interleaved meshes.
-pub fn load_world_scene(target: str, map_file: str) -> (Scene, WorldStats) needs { std.sys.Fs, Gl, std.sys.Stdio } fails { q1fs.FsError, q1fs.HunkError, q1fs.BspError, q1fs.PaletteError, std.sys.IoError, SceneError } {
+/// Shared map-geometry loader: packs, BSP, palette, uploaded world textures,
+/// the static world (submodel 0 face range) and per-submodel brush meshes.
+/// `with_entities` also places the static BSP entity lists (alias MDL batches,
+/// sprite billboards, `*N` brush instances) through an engine-side ModelStore;
+/// play mode passes false and lets the game snapshot place dynamic entities.
+priv fn load_map_geometry(target: str, map_file: str, with_entities: bool) -> (Scene, WorldStats, q1fs.Palette) needs { std.sys.Fs, Gl, std.sys.Stdio } fails { q1fs.FsError, q1fs.HunkError, q1fs.BspError, q1fs.PaletteError, std.sys.IoError, SceneError } {
     let fs = q1fs.Fs.new(4 * 1024 * 1024)
     let packs = load_packs(mut fs, target)?
     if packs == 0 {
@@ -632,7 +633,7 @@ pub fn load_world_scene(target: str, map_file: str) -> (Scene, WorldStats) needs
         }
     }
 
-    let entities = parse_entities(bsp.entities)
+    let entities = if with_entities { parse_entities(bsp.entities) } else { Vec.new<Entity>() }
     let entity_count = entities.len()
     let loader = EntityLoader {
         batches
@@ -688,7 +689,21 @@ pub fn load_world_scene(target: str, map_file: str) -> (Scene, WorldStats) needs
         texture_ids: loader.texture_ids
         spawn
     }
-    (scene, stats)
+    (scene, stats, palette)
+}
+
+/// Load the map for free-fly world mode: geometry + static BSP entity models.
+pub fn load_world_scene(target: str, map_file: str) -> (Scene, WorldStats) needs { std.sys.Fs, Gl, std.sys.Stdio } fails { q1fs.FsError, q1fs.HunkError, q1fs.BspError, q1fs.PaletteError, std.sys.IoError, SceneError } {
+    let loaded = load_map_geometry(target, map_file, true)?
+    (loaded.0, loaded.1)
+}
+
+/// Load map geometry for play mode: world textures, submodel-0 world batches,
+/// per-submodel brush meshes and the palette (for skin/sprite expansion). No
+/// static BSP entities: the game snapshot places every dynamic entity.
+pub fn load_play_geometry(target: str, map_file: str) -> (Scene, WorldStats, q1fs.Palette) needs { std.sys.Fs, Gl, std.sys.Stdio } fails { q1fs.FsError, q1fs.HunkError, q1fs.BspError, q1fs.PaletteError, std.sys.IoError, SceneError } {
+    let loaded = load_map_geometry(target, map_file, false)?
+    (loaded.0, loaded.1, loaded.2)
 }
 
 /// Append the loading summary to `out` (pure formatting; no services).

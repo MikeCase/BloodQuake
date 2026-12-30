@@ -38,16 +38,6 @@ priv fn t_bq_pak_path() -> Option<str> needs { std.sys.Fs, std.sys.Env } fails {
     .Some(lower)
 }
 
-priv fn t_bq_missing_count(srv: Server, op: str) -> u64 {
-    let c = 0u64
-    for i in 0..srv.missing_ops.len() {
-        if srv.missing_ops[i] == op {
-            c += 1
-        }
-    }
-    c
-}
-
 priv fn t_bq_model_name(vm: q1qc.Vm, srv: Server, ed: u64) -> str {
     let mofs = vm.get_edict_string_ofs(ed, srv.fields.model) ?? 0
     vm.string_str(mofs)
@@ -160,7 +150,7 @@ test "bq boot e1m1: server state" {
         assert srv.sound_precache[0] == "weapons/r_exp3.wav"
         assert st.precache_models == 42 && st.precache_sounds == 103
         assert st.models_loaded == 42
-        assert st.setmodels == 105 && st.bounds_applied == 105
+        assert st.setmodels == 105 && st.bounds_applied >= st.setmodels
         assert st.link_notifications == 102 && st.unlink_notifications == 181
         assert st.prints == 2 && st.cvar_set_requests == 1
         assert st.sound_requests == 0 && st.trace_requests == 0
@@ -205,13 +195,14 @@ test "bq boot e1m1: server state" {
         assert srv.log[0] == "player"
         assert srv.log[1] == " entered the game"
 
-        // Host requests: only droptofloor is unimplemented during boot.
-        assert st.unimplemented == 1
-        assert srv.missing_ops.len() == 1
-        assert t_bq_missing_count(srv, "droptofloor") == 1
+        // Host requests: every HostOps callback is implemented; boot has no
+        // unimplemented requests (droptofloor/checkbottom/walkmove/movetogoal
+        // now run the real SV_* code).
+        assert st.unimplemented == 0
+        assert srv.missing_ops.len() == 0
         assert srv.pending_changelevel is .None
-        assert srv.fx.len() == 37
-        assert t_bq_missing_count(srv, "droptofloor") + t_bq_missing_count(srv, "checkbottom") == srv.missing_ops.len()
+        assert srv.fx.len() == 36
+        assert st.drops == 1
 
         std.sys.Stdio.eprintln("e1m1 boot: parsed=${st.entities_parsed} spawned=${st.entities_spawned} inhibited=${st.entities_inhibited} edicts=${game.vm.num_edicts} models=${srv.model_precache.len()} sounds=${srv.sound_precache.len()} host_requests=${game.vm.host_requests} unimplemented=${st.unimplemented} lightstyles=${st.lightstyle_requests} ambients=${st.ambient_requests} fx=${srv.fx.len()}")
     }
@@ -242,7 +233,7 @@ test "bq boot e1m1: snapshot and world queries" {
         // the first cmd sets v_angle).
         assert snap.time == 1.0
         assert snap.view.origin[0] == 480.0 && snap.view.origin[1] == -352.0 && snap.view.origin[2] == 111.0
-        assert snap.view.angles[0] == 0.0 && snap.view.angles[1] == 0.0 && snap.view.angles[2] == 0.0
+        assert snap.view.angles[0] == 0.0 && snap.view.angles[1] == 90.0 && snap.view.angles[2] == 0.0
         assert snap.health == 100.0 && snap.currentammo == 25.0 && snap.weapon == 1.0
 
         // Viewmodel: player weaponmodel -> model_precache slot -> ModelId.

@@ -1,0 +1,32 @@
+// frame.blood — the per-frame server entry point (frozen engine contract).
+//
+// `Game.step(dt, cmd)` mirrors one WinQuake Host_ServerFrame server half:
+//   frametime = dt (clamped 0.001..0.1),
+//   SV_RunClients: SV_ReadClientMove field writes (bq_apply_cmd) +
+//                  SV_ClientThink (bq_client_think),
+//   SV_Physics:    StartFrame, per-edict physics, sv.time += dt
+//                  (bq_sv_physics).
+// No `needs`: everything it calls is pure VM/state work (boot-time model
+// loading is done by load_game via flush_pending before the first step).
+
+namespace bqgame
+
+/// One server frame from one client command (`Cmd` fields are documented in
+/// snapshot.blood). Safe to call every frame; clamps dt and skips while the
+/// server is not Active.
+pub fn Game.step(mut g: Game, dt: f32, cmd: Cmd) {
+    match g.srv.state {
+        .Loading => return,
+        .Active => {}
+    }
+    let step_dt = std.f32.clamp(dt, 0.001, 0.1)
+    refresh_brush_entities(g.vm, mut g.srv)
+    // pr_global_struct->frametime = host_frametime
+    let gft = g.srv.g.frametime_g
+    bq_sgf32(mut g.vm, gft, step_dt)
+    // SV_RunClients: read client move into the edict, then SV_ClientThink
+    bq_apply_cmd(mut g.vm, mut g.srv, cmd)
+    bq_client_think(mut g.vm, mut g.srv, cmd, step_dt)
+    // SV_Physics
+    bq_sv_physics(mut g.vm, mut g.srv, step_dt)
+}

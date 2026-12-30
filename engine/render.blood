@@ -43,6 +43,7 @@ pub extern service Gl {
     fn pop_matrix() = "glPopMatrix"
     fn translatef(x: f32, y: f32, z: f32) = "glTranslatef"
     fn rotatef(angle: f32, x: f32, y: f32, z: f32) = "glRotatef"
+    fn depth_range(near: f64, far: f64) = "glDepthRange"
     // textures
     fn gen_textures(n: i32, @ptr mut ids: [u32]) = "glGenTextures"
     fn delete_textures(n: i32, @ptr ids: [u32]) = "glDeleteTextures"

@@ -58,7 +58,7 @@ pub const HEIGHT: i32 = 768
 pub const DEFAULT_FRAMES: u64 = 0
 
 /// Usage text printed for `--help` or a missing id1 target.
-pub const USAGE: str = "usage: bqengine <id1-dir|pak> [--map e1m1] [--frames N] [--novsync] [--spawn x,y,z,yaw]\n       bqengine [--demo-3d | --demo-triangle] [--frames N] [--novsync] [--demo-grid N]\n  --frames N   quit after N frames (default: run until Esc or window close)\n  controls: WASD move, mouse look, Space/Ctrl up/down, Shift fast, Esc quit (or close window)\n"
+pub const USAGE: str = "usage: bqengine <id1-dir|pak> --play [--map e1m1] [--frames N] [--novsync] [--play-input \"walk=N,jump=N,fire=N\"]\n       bqengine <id1-dir|pak> [--map e1m1] [--frames N] [--novsync] [--spawn x,y,z,yaw]\n       bqengine [--demo-3d | --demo-triangle] [--frames N] [--novsync] [--demo-grid N]\n  --play       playable loop against the QuakeC game (needs an id1 dir or pak)\n  --play-input scripted input for automated checks, fixed order: walk frames (forwardmove=200),\n               jump frames (jump button), fire frames (attack button); e.g. \"walk=120,jump=8,fire=20\"\n  --frames N   quit after N frames (default: run until Esc or window close)\n  play controls: WASD move, mouse look, Space jump, LMB fire/use, 1..8 impulse, Shift run, Esc quit\n  free-fly controls: WASD move, mouse look, Space/Ctrl up/down, Shift fast, Esc quit\n"
 
 // SDL2 constants (SDL_init.h / SDL_video.h / SDL_events.h / SDL_keycode.h / SDL_scancode.h).
 priv const SDL_INIT_VIDEO: u32 = 0x20
@@ -71,6 +71,8 @@ priv const SDL_QUIT: u32 = 0x100
 priv const SDL_KEYDOWN: u32 = 0x300
 priv const SDL_KEYUP: u32 = 0x301
 priv const SDL_MOUSEMOTION: u32 = 0x400
+priv const SDL_MOUSEBUTTONDOWN: u32 = 0x401
+priv const SDL_MOUSEBUTTONUP: u32 = 0x402
 priv const SDLK_ESCAPE: u32 = 27
 priv const SDL_SCANCODE_A: u32 = 4
 priv const SDL_SCANCODE_D: u32 = 7
@@ -87,7 +89,7 @@ priv const FLY_SPEED: f32 = 320.0
 priv const FLY_FAST_SPEED: f32 = 960.0
 
 /// Which scene to show.
-@derive(Copy, Eq) pub enum DemoMode { Demo3d, Triangle, World }
+@derive(Copy, Eq) pub enum DemoMode { Demo3d, Triangle, World, Play }
 
 /// Parsed command-line options. `target` is an id1 directory or a `.pak` file
 /// (non-empty selects World mode unless a `--demo-*` flag overrides it).
@@ -100,11 +102,14 @@ pub struct Options {
     pub target: str = ""
     pub map: str = "e1m1"
     pub spawn: str = ""
+    pub play: bool = false
+    pub play_input: str = ""
     pub help: bool = false
 }
 
 /// Parse `[<id1-dir|pak>] [--map NAME] [--spawn x,y,z,yaw] [--frames N]
-/// [--demo-3d | --demo-triangle] [--novsync] [--demo-grid N] [--help]`.
+/// [--play] [--play-input "walk=N,jump=N,fire=N"] [--demo-3d | --demo-triangle]
+/// [--novsync] [--demo-grid N] [--help]`.
 pub fn parse_options(args: [str]) -> Options {
     let opts = Options {}
     let explicit_mode = false
@@ -122,6 +127,12 @@ pub fn parse_options(args: [str]) -> Options {
             i += 2
         } else if a == "--spawn" && i + 1 < args.len() {
             opts.spawn = args[i + 1].clone()
+            i += 2
+        } else if a == "--play" {
+            opts.play = true
+            i += 1
+        } else if a == "--play-input" && i + 1 < args.len() {
+            opts.play_input = args[i + 1].clone()
             i += 2
         } else if a == "--demo-triangle" {
             opts.mode = .Triangle
@@ -146,7 +157,9 @@ pub fn parse_options(args: [str]) -> Options {
             i += 1
         }
     }
-    if opts.target.len() > 0 && !explicit_mode {
+    if opts.play {
+        opts.mode = .Play
+    } else if opts.target.len() > 0 && !explicit_mode {
         opts.mode = .World
     }
     opts
@@ -175,6 +188,7 @@ priv fn mode_name(mode: DemoMode) -> str {
         .Demo3d => "--demo-3d"
         .Triangle => "--demo-triangle"
         .World => "world"
+        .Play => "play"
     }
 }
 
@@ -447,13 +461,13 @@ priv fn run_3d_loop(window: SdlWindow, opts: Options, move scene: Scene) -> Loop
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, q1fs.FsError, q1fs.HunkError, q1fs.BspError, q1fs.PaletteError, SceneError } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, q1fs.FsError, q1fs.HunkError, q1fs.BspError, q1fs.PaletteError, q1qc.ProgsError, q1qc.VmError, bqgame.FieldsError, bqgame.LoadError, SceneError } {
     provide { Sdl, Gl } {
         run()?
     }
 }
 
-priv fn run() -> u8 needs { Sdl, Gl, std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, q1fs.FsError, q1fs.HunkError, q1fs.BspError, q1fs.PaletteError, SceneError } {
+priv fn run() -> u8 needs { Sdl, Gl, std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, q1fs.FsError, q1fs.HunkError, q1fs.BspError, q1fs.PaletteError, q1qc.ProgsError, q1qc.VmError, bqgame.FieldsError, bqgame.LoadError, SceneError } {
     let out = std.bytes.Bytes.new()
     let opts = parse_options(std.os.args().view_of())
 
@@ -535,6 +549,18 @@ priv fn run() -> u8 needs { Sdl, Gl, std.sys.Fs, std.sys.Stdio, std.sys.Env } fa
         append_world_stats(mut out, wstats, map_file)
         append_spawn(mut out, scene.spawn)
         run_3d_loop(window, opts, move scene)
+    } else if opts.mode is .Play {
+        if opts.target.len() == 0 {
+            out_fail(mut out, "--play needs an <id1-dir|pak> target", "")
+            std.sys.Stdio.write_out(out.view_of())?
+            return 1
+        }
+        if !std.sys.Fs.exists(opts.target)? {
+            out_fail(mut out, "target not found", opts.target)
+            std.sys.Stdio.write_out(out.view_of())?
+            return 1
+        }
+        run_play(window, opts, mut out)?
     } else if opts.mode is .Triangle {
         run_triangle_loop(window, opts)
     } else {
@@ -595,4 +621,10 @@ test "options_args" {
     assert parse_options(h.view_of()).help
     let k: Vec<str> = ["id1", "--demo-triangle"]
     assert parse_options(k.view_of()).mode is .Triangle
+    let p: Vec<str> = ["id1", "--play", "--play-input", "walk=120,jump=8,fire=20", "--frames", "400"]
+    let op = parse_options(p.view_of())
+    assert op.play && op.mode is .Play && op.target == "id1" && op.frames == 400
+    assert op.play_input == "walk=120,jump=8,fire=20"
+    let p2: Vec<str> = ["--play"]
+    assert parse_options(p2.view_of()).mode is .Play && parse_options(p2.view_of()).target.len() == 0
 }

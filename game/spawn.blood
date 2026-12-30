@@ -15,8 +15,10 @@
 //   SetNewParms -> spawn_parms (VM + Server), Host_Spawn_f's colormap/team/
 //     netname/parm copy on edict 1, ClientConnect(1), PutClientInServer(1).
 //
-// WinQuake then runs two SV_Physics frames to settle entities; physics is the
-// next lane (run_frame), so boot stops after the player spawn.
+// WinQuake then runs two SV_Physics frames to settle entities; our boot stops
+// after the player spawn (the view starts at the spawn angles, fixangle
+// consumed) and Game.step (frame.blood) drives SV_ClientThink + SV_Physics
+// from then on.
 
 namespace bqgame
 
@@ -408,6 +410,13 @@ pub fn spawn_player(mut vm: q1qc.Vm, mut srv: Server) needs { std.sys.Fs, std.sy
     let f_pcis = srv.funcs.put_client_in_server
     let _ = vm.execute(mut srv, f_pcis, pe, 0, [])?
     flush_pending(mut vm, mut srv)
+
+    // Start the view at the spawn angles and consume PutClientInServer's
+    // fixangle: the snapshot contract reads v_angle + punchangle, so without
+    // this the first frame would face yaw 0 instead of the spawn yaw.
+    let ang = bq_ev(vm, pe, srv.fields.angles)
+    bq_esv(mut vm, pe, srv.fields.v_angle, ang)
+    bq_esf(mut vm, pe, srv.fields.fixangle, 0.0)
 }
 
 //=============================================================================
@@ -528,6 +537,7 @@ pub fn load_game(target: str, map_name: str) -> Game needs { std.sys.Fs, std.sys
 
     // Host_ConnectClient/SV_ConnectClient + Host_Spawn_f.
     spawn_player(mut vm, mut srv)?
+    refresh_brush_entities(vm, mut srv)
 
     Game { vm, srv }
 }
