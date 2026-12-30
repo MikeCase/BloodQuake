@@ -1,0 +1,87 @@
+namespace q1fs
+
+// Expected values were produced by compiling id Software's crc.c standalone
+// (with a typedef for byte) and cross-checked against an independent Python
+// implementation of the same table/update rule.
+
+@budget(max_heap_allocs: 0)
+priv fn crc_of(s: str) -> u16 {
+    let c = Crc.new()
+    for i in 0..s.len() {
+        c.process_byte(s.byte(i))
+    }
+    c.value()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn crc_one(b: u8) -> u16 {
+    let c = Crc.new()
+    c.process_byte(b)
+    c.value()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn crc_bytes(bs: [u8]) -> u16 {
+    let c = Crc.new()
+    for b in bs {
+        c.process_byte(b)
+    }
+    c.value()
+}
+
+test "init value is 0xffff" {
+    assert INIT_VALUE == 0xffff
+    assert Crc.new().value() == 0xffff
+}
+
+test "empty input keeps the init value" {
+    assert crc_of("") == 0xffff
+}
+
+test "check string 123456789 uses Quake's 0xffff init" {
+    // XMODEM's usual 0x0000 init gives 0x31c3; staging WinQuake's
+    // CRC_Init sets 0xffff, so the same bytes give 0x29b1.
+    assert crc_of("123456789") == 0x29b1
+}
+
+test "Quake asset filenames" {
+    assert crc_of("gfx.wad") == 0x4a77
+    assert crc_of("PAK0_COUNT") == 0xbb6e
+    assert crc_of("progs.dat") == 0x054a
+    assert crc_of("id1/PAK0.PAK") == 0x6a67
+    assert crc_of("A") == 0xb915
+}
+
+test "single bytes" {
+    assert crc_one(0x00) == 0xe1f0
+    assert crc_one(0xff) == 0xff00
+}
+
+test "high-bit and zero bytes in sequence" {
+    let bs: [u8; 5] = [0x00, 0xff, 0x80, 0x7f, 0x01]
+    assert crc_bytes(bs) == 0x69b3
+}
+
+test "table spot values" {
+    assert CRC_TABLE[0] == 0x0000
+    assert CRC_TABLE[1] == 0x1021
+    assert CRC_TABLE[16] == 0x1231
+    assert CRC_TABLE[128] == 0x9188
+    assert CRC_TABLE[255] == 0x1ef0
+}
+
+test "every table entry matches polynomial 0x1021" {
+    for i in 0..256u64 {
+        let v: u16 = i.to_u16() << 8
+        let n: u64 = 0
+        while n < 8 {
+            if v & 0x8000 != 0 {
+                v = (v << 1) ^ 0x1021
+            } else {
+                v = v << 1
+            }
+            n += 1
+        }
+        assert CRC_TABLE[i] == v
+    }
+}
