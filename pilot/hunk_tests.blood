@@ -1,0 +1,158 @@
+namespace q1fs
+
+priv fn h_sentinel(h: Hunk, at: u64) -> u32 {
+    let b = h.bytes()
+    b[at].to_u32()
+        | (b[at + 1].to_u32() << 8)
+        | (b[at + 2].to_u32() << 16)
+        | (b[at + 3].to_u32() << 24)
+}
+
+test "low hunk alloc stamps header and returns zeroed payload offset" {
+    let h = Hunk.new(256)
+    assert h.size() == 256
+    assert h.low_mark() == 0
+    assert h.high_used() == 0
+
+    let off = h.alloc_name(10, "abcd")?
+    // 16-byte header + align16(10)=16 -> block 0..32, payload at 16.
+    assert off == 16
+    assert h.low_mark() == 32
+    assert h_sentinel(h, 0) == HUNK_SENTINAL
+    let b = h.bytes()
+    assert b[4] == 32 && b[5] == 0 && b[6] == 0 && b[7] == 0
+    assert b[8] == 'a' && b[9] == 'b' && b[10] == 'c' && b[11] == 'd'
+    assert b[12] == 0 && b[13] == 0 && b[14] == 0 && b[15] == 0
+    for i in 16..32 {
+        assert b[i] == 0
+    }
+
+    // Hunk_Alloc uses the name "unknown"; align16(20)=32 -> total 48.
+    let off2 = h.alloc(20)?
+    assert off2 == 48
+    assert h.low_mark() == 80
+    assert h_sentinel(h, 32) == HUNK_SENTINAL
+    let b2 = h.bytes()
+    assert b2[36] == 48 && b2[37] == 0
+    assert b2[40] == 'u' && b2[41] == 'n' && b2[42] == 'k' && b2[43] == 'n'
+    assert b2[44] == 'o' && b2[45] == 'w' && b2[46] == 'n' && b2[47] == 0
+
+    h.write(16, [9, 8, 7])
+    assert h.bytes()[16] == 9 && h.bytes()[18] == 7
+}
+
+test "Hunk_AllocName name copy truncates at 8 bytes without NUL" {
+    let h = Hunk.new(128)
+    let off = h.alloc_name(1, "abcdefghijk")?
+    assert off == 16
+    let b = h.bytes()
+    assert b[8] == 'a' && b[15] == 'h'
+    // block size: 16 + align16(1)=16 => 32
+    assert b[4] == 32
+}
+
+test "hunk out of memory and alignment edge" {
+    let h = Hunk.new(64)
+    // 16 header + align16(48)=48 = 64 fills the arena exactly.
+    let off = h.alloc(48)?
+    assert off == 16
+    assert h.low_mark() == 64
+    let full = try {
+        h.alloc(1)?
+        false
+    } catch {
+        HunkError.OutOfMemory => true,
+        _ => ?,
+    }
+    assert full
+}
+
+test "free_to_low_mark zeroes freed space and rejects bad marks" {
+    let h = Hunk.new(256)
+    let first = h.alloc_name(16, "first")?
+    assert first == 16
+    let second = h.alloc_name(16, "second")?
+    // first block total 32; second block 32..64, payload at 48.
+    assert second == 48
+    h.write(16, [1, 2, 3])
+    h.write(48, [4, 5, 6])
+    assert h.low_mark() == 64
+
+    h.free_to_low_mark(32)?
+    assert h.low_mark() == 32
+    let b = h.bytes()
+    assert b[16] == 1 && b[18] == 3 // first survives
+    for i in 32..64 {
+        assert b[i] == 0 // second block zeroed
+    }
+
+    h.free_to_low_mark(0)?
+    assert h.low_mark() == 0
+    for i in 0..64 {
+        assert h.bytes()[i] == 0
+    }
+
+    let bad = try {
+        h.free_to_low_mark(1)?
+        false
+    } catch {
+        HunkError.BadMark => true,
+        _ => ?,
+    }
+    assert bad
+}
+
+test "high allocations and Hunk_TempAlloc reuse the top of the hunk" {
+    let h = Hunk.new(256)
+    let hi = h.high_alloc_name(10, "hi")?
+    let .Some(hi_off) = hi else {
+        assert false
+        return
+    }
+    // total 16+16=32 at the top; block 224, payload 240.
+    assert hi_off == 240
+    assert h.high_used() == 32
+    assert h_sentinel(h, 224) == HUNK_SENTINAL
+    assert h.high_mark()? == 32
+
+    let t1 = h.temp_alloc(10)?
+    let .Some(t1_off) = t1 else {
+        assert false
+        return
+    }
+    // tempmark 32, new high mark 64, block 192, payload 208.
+    assert t1_off == 208
+    assert h.high_used() == 64
+    assert h.high_mark()? == 32
+
+    // Second temp frees the first temp block and lands in the same place.
+    let t2 = h.temp_alloc(10)?
+    let .Some(t2_off) = t2 else {
+        assert false
+        return
+    }
+    assert t2_off == 208
+    assert h.high_used() == 64
+
+    // Freeing low does not touch high. Free high to mark 32 keeps hi.
+    h.free_to_low_mark(0)?
+    h.free_to_high_mark(32)?
+    assert h.high_used() == 32
+    assert h.high_mark()? == 32
+    assert h.bytes()[240] == 0
+
+    // High allocation beyond remaining space returns None (C returns NULL).
+    let big = h.high_alloc_name(1000, "big")?
+    assert big.is_none()
+
+    h.free_to_high_mark(0)?
+    assert h.high_used() == 0
+    let bad = try {
+        h.free_to_high_mark(1)?
+        false
+    } catch {
+        HunkError.BadMark => true,
+        _ => ?,
+    }
+    assert bad
+}

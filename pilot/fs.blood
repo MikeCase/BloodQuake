@@ -1,0 +1,663 @@
+// Copyright (C) 1996-1997 Id Software, Inc.
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License
+// as published by the Free Software Foundation; either version 2
+// of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+//
+// See the GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program; if not, write to the Free Software
+// Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+//
+// Transliterated from the filesystem/PAK subset of id Software's WinQuake
+// common.c: byte-order helpers, Q_* string/path helpers, argv/CheckParm,
+// COM_LoadPackFile, COM_AddGameDirectory, COM_FindFile, COM_OpenFile,
+// COM_CloseFile, COM_LoadFile and COM_LoadHunkFile. MSG_*, SZ_*, COM_Parse,
+// COM_WriteFile/COM_CreatePath/COM_CopyFile/cachedir, COM_Path_f,
+// COM_CheckRegistered and Q_atoi/Q_atof are out of this slice; the cachedir
+// branch of COM_FindFile is dropped with COM_CopyFile.
+
+namespace q1fs
+
+//=============================================================================
+// Small byte-order and C-string helpers (common.c LittleLong etc.)
+//=============================================================================
+
+pub const MAX_QPATH: u64 = 64
+pub const MAX_OSPATH: u64 = 128
+pub const MAX_FILES_IN_PACK: u64 = 2048
+pub const PAK_ENTRY_SIZE: u64 = 64
+pub const PAK_NAME_SIZE: u64 = 56
+pub const PAK0_COUNT: u64 = 339
+pub const PAK0_CRC: u16 = 32981
+
+priv fn fs_read_u32_le(s: [u8], at: u64) -> u32 {
+    s[at].to_u32()
+        | (s[at + 1].to_u32() << 8)
+        | (s[at + 2].to_u32() << 16)
+        | (s[at + 3].to_u32() << 24)
+}
+
+priv fn fs_read_i32_le(s: [u8], at: u64) -> i32 {
+    fs_read_u32_le(s, at).to_i32()
+}
+
+/// C `strcpy`/`strcmp` field read: bytes from `start` up to the first NUL or
+/// `max` bytes (C reads past the field if no NUL is present; clamped here).
+priv fn cstr_at(s: [u8], start: u64, max: u64) -> str {
+    let end = start
+    let limit = std.num.min(start + max, s.len())
+    while end < limit && s[end] != 0 {
+        end += 1
+    }
+    std.text.from_utf8_lossy(s[start..end])
+}
+
+pub fn crc_slice(bytes: [u8]) -> u16 {
+    let c = Crc.new()
+    for b in bytes {
+        c.process_byte(b)
+    }
+    c.value()
+}
+
+priv fn copy_range(s: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for b in s {
+        out.push(b)
+    }
+    out
+}
+
+//=============================================================================
+// COM_InitArgv / COM_CheckParm (simplified: no -safe expansion, no cmdline
+// reconstruction or -rogue/-hipnotic globals)
+//=============================================================================
+
+pub struct ComArgs {
+    priv argv: Vec<str>
+}
+
+pub fn ComArgs.init(args: [str]) -> ComArgs {
+    let argv: Vec<str> = []
+    for a in args {
+        argv.push(a.clone())
+    }
+    ComArgs { argv }
+}
+
+pub fn ComArgs.len(a: ComArgs) -> u64 {
+    a.argv.len()
+}
+
+/// `COM_CheckParm`: returns index 1..argc-1 of the first exact match, else 0.
+pub fn ComArgs.check_parm(a: ComArgs, parm: str) -> u64 {
+    let i: u64 = 1
+    while i < a.argv.len() {
+        if a.argv[i] == parm {
+            return i
+        }
+        i += 1
+    }
+    0
+}
+
+/// Free-form `COM_CheckParm` over a borrowed argv slice.
+pub fn com_check_parm(args: [str], parm: str) -> u64 {
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == parm {
+            return i
+        }
+        i += 1
+    }
+    0
+}
+
+//=============================================================================
+// Path helpers (common.c COM_SkipPath/COM_*Extension/COM_FileBase)
+//=============================================================================
+
+pub fn com_skip_path(pathname: str) -> str {
+    let last: u64 = 0
+    for i in 0..pathname.len() {
+        if pathname.byte(i) == '/' {
+            last = i + 1
+        }
+    }
+    pathname[last..]
+}
+
+/// `COM_StripExtension`: copies until the first '.' anywhere in the path.
+pub fn com_strip_extension(in: str) -> str {
+    let end: u64 = 0
+    while end < in.len() && in.byte(end) != '.' {
+        end += 1
+    }
+    in[0..end]
+}
+
+/// `COM_FileExtension`: text after the first '.' (at most 7 bytes), or "".
+pub fn com_file_extension(in: str) -> str {
+    let dot: u64 = 0
+    while dot < in.len() && in.byte(dot) != '.' {
+        dot += 1
+    }
+    if dot >= in.len() {
+        return ""
+    }
+    let start = dot + 1
+    let end = std.num.min(start + 7, in.len())
+    in[start..end]
+}
+
+/// `COM_FileBase`: final path component without extension, or "?model?"
+/// when the extension sits directly after the slash/start. C's backward scan
+/// walks off the front of extensionless paths; this returns the component
+/// unchanged in that case instead of reading before the string.
+pub fn com_file_base(in: str) -> str {
+    if in.len() == 0 {
+        return "?model?"
+    }
+    let slash: u64 = 0
+    let has_slash = false
+    for i in 0..in.len() {
+        if in.byte(i) == '/' {
+            slash = i
+            has_slash = true
+        }
+    }
+    let start = if has_slash { slash + 1 } else { 0 }
+    if start >= in.len() {
+        return "?model?"
+    }
+    let j = in.len()
+    let dot: u64 = start
+    let has_dot = false
+    while j > start {
+        j -= 1
+        if in.byte(j) == '.' {
+            dot = j
+            has_dot = true
+            break
+        }
+    }
+    if !has_dot {
+        return in[start..]
+    }
+    if dot == start {
+        return "?model?"
+    }
+    in[start..dot]
+}
+
+/// `COM_DefaultExtension`: appends `extension` unless the basename already
+/// has a '.', matching the C loop that ignores a dot at position 0.
+pub fn com_default_extension(path: str, extension: str) -> str {
+    if path.len() == 0 {
+        let out = ""
+        out.push(path)
+        out.push(extension)
+        return out
+    }
+    let cur: u64 = path.len() - 1
+    while cur > 0 {
+        let c = path.byte(cur)
+        if c == '/' {
+            break
+        }
+        if c == '.' {
+            return path.clone()
+        }
+        cur -= 1
+    }
+    let out = path.clone()
+    out.push(extension)
+    out
+}
+
+//=============================================================================
+// PAK files and the search path
+//=============================================================================
+
+@derive(Eq, Show)
+pub struct PackFileEntry {
+    pub name: str
+    pub filepos: i32
+    pub filelen: i32
+}
+
+@derive(Copy, Eq, Show)
+pub enum FsError {
+    BadPackId
+    TruncatedPack
+    TooManyPackFiles
+    BadPackEntry
+    BadUseHunk
+    UnsupportedLoadMode
+}
+
+@derive(Eq, Show)
+pub struct FoundFile {
+    pub size: u64
+    pub source: FileSource
+}
+
+@derive(Eq, Show)
+pub enum FileSource {
+    Pack { filename: str, filepos: u64, filelen: u64 }
+    Disk { path: str }
+}
+
+/// `pack_t`: the filename, an in-memory `SysFile` in place of the OS handle,
+/// and the decoded directory. `modified` mirrors `com_modified` for this pak
+/// (count != PAK0_COUNT or directory CRC != PAK0_CRC).
+pub struct Pack {
+    priv filename: str
+    priv file: SysFile
+    priv files: Vec<PackFileEntry>
+    priv dir_crc: u16
+    priv modified: bool
+}
+
+pub fn Pack.filename(p: Pack) -> str {
+    p.filename.clone()
+}
+
+pub fn Pack.num_files(p: Pack) -> u64 {
+    p.files.len()
+}
+
+pub fn Pack.files(p: Pack) -> [PackFileEntry] {
+    p.files.view_of()
+}
+
+pub fn Pack.dir_crc(p: Pack) -> u16 {
+    p.dir_crc
+}
+
+pub fn Pack.modified(p: Pack) -> bool {
+    p.modified
+}
+
+pub fn Pack.file_len(p: Pack) -> u64 {
+    p.file.len()
+}
+
+pub fn Pack.raw(p: Pack) -> [u8] {
+    p.file.view()
+}
+
+/// First directory entry with an exact `strcmp` name match.
+pub fn Pack.find(p: Pack, filename: str) -> Option<PackFileEntry> {
+    for e in p.files {
+        if e.name == filename {
+            return .Some(PackFileEntry {
+                name: e.name.clone(),
+                filepos: e.filepos,
+                filelen: e.filelen,
+            })
+        }
+    }
+    .None
+}
+
+pub fn Pack.read(p: Pack, filename: str) -> Option<Vec<u8>> {
+    let entry = match p.find(filename) {
+        .Some(e) => e,
+        .None => return .None,
+    }
+    let from = entry.filepos.to_u64()
+    let to = from + entry.filelen.to_u64()
+    .Some(copy_range(p.file.view_range(from, to)))
+}
+
+/// `COM_LoadPackFile`: explicit pak path in, `.None` when the path cannot be
+/// opened (C returns NULL), errors for corrupt headers/directories where C
+/// called Sys_Error. Reads the header and directory, CRCs the directory
+/// (including any trailing bytes when dirlen is not a multiple of 64), and
+/// keeps the file in memory.
+pub fn com_load_pack_file(packfile: str) -> Option<Pack> needs { std.sys.Fs } fails { FsError, std.sys.IoError } {
+    let opened = sys_file_open_read(packfile)?
+    let .Some(file) = opened else {
+        return .None
+    }
+
+    let raw = file.view()
+    if raw.len() < 12 {
+        fail FsError.TruncatedPack
+    }
+    if raw[0] != 'P' || raw[1] != 'A' || raw[2] != 'C' || raw[3] != 'K' {
+        fail FsError.BadPackId
+    }
+
+    let dirofs = fs_read_i32_le(raw, 4)
+    let dirlen = fs_read_i32_le(raw, 8)
+    if dirofs < 0 || dirlen < 0 {
+        fail FsError.TruncatedPack
+    }
+    let dirofs_u = dirofs.to_u64()
+    let dirlen_u = dirlen.to_u64()
+
+    // C checks the count right after dividing by sizeof(dpackfile_t), before
+    // reading the directory: numpackfiles = header.dirlen / sizeof(dpackfile_t);
+    // trailing bytes in a non-multiple dirlen are read and CRCed but never parsed.
+    let numpackfiles = dirlen_u / PAK_ENTRY_SIZE
+    if numpackfiles > MAX_FILES_IN_PACK {
+        fail FsError.TooManyPackFiles
+    }
+    if dirofs_u > raw.len() || dirlen_u > raw.len() - dirofs_u {
+        fail FsError.TruncatedPack
+    }
+
+    let dir = raw[dirofs_u..dirofs_u + dirlen_u]
+    let dir_crc = crc_slice(dir)
+    let modified = numpackfiles != PAK0_COUNT || dir_crc != PAK0_CRC
+
+    let files: Vec<PackFileEntry> = Vec.with_capacity(numpackfiles)
+    for i in 0..numpackfiles {
+        let at = i * PAK_ENTRY_SIZE
+        let name = cstr_at(dir, at, PAK_NAME_SIZE)
+        let filepos = fs_read_i32_le(dir, at + 56)
+        let filelen = fs_read_i32_le(dir, at + 60)
+        if filepos < 0 || filelen < 0 {
+            fail FsError.BadPackEntry
+        }
+        let pos = filepos.to_u64()
+        let len = filelen.to_u64()
+        if pos > raw.len() || len > raw.len() - pos {
+            fail FsError.BadPackEntry
+        }
+        files.push(PackFileEntry { name, filepos, filelen })
+    }
+
+    .Some(Pack {
+        filename: packfile.clone(),
+        file,
+        files,
+        dir_crc,
+        modified,
+    })
+}
+
+priv struct PathEntry {
+    kind: u8 // 0 = directory, 1 = pack into Fs.packs
+    name: str
+    pack_index: u64
+}
+
+priv struct Hit {
+    size: u64
+    pack_index: Option<u64>
+    filepos: u64
+    path: str
+}
+
+/// The filesystem search path plus its hunk arena. C keeps these as globals
+/// (`com_searchpaths`, `hunk_*`); here they live in one value. Search paths
+/// are stored in insertion order and walked backwards: C inserts each new
+/// entry at the head, so the newest pak (highest number) wins, then lower
+/// paks, then the game directory, then earlier game directories.
+pub struct Fs {
+    priv paths: Vec<PathEntry>
+    priv packs: Vec<Pack>
+    priv gamedir: str
+    priv hunk: Hunk
+    priv registered: bool
+    priv modified: bool
+}
+
+pub fn Fs.new(hunk_size: u64) -> Fs {
+    Fs {
+        paths: [],
+        packs: [],
+        gamedir: "",
+        hunk: Hunk.new(hunk_size),
+        registered: false,
+        modified: false,
+    }
+}
+
+pub fn Fs.gamedir(f: Fs) -> str {
+    f.gamedir.clone()
+}
+
+pub fn Fs.modified(f: Fs) -> bool {
+    f.modified
+}
+
+/// `static_registered`: when false (the C initial state), COM_FindFile skips
+/// directory files whose names contain '/' or '\\'.
+pub fn Fs.registered(f: Fs) -> bool {
+    f.registered
+}
+
+pub fn Fs.set_registered(mut f: Fs, registered: bool) {
+    f.registered = registered
+}
+
+pub fn Fs.num_search_paths(f: Fs) -> u64 {
+    f.paths.len()
+}
+
+/// Name of the i-th search path in C order (0 = head, first searched).
+pub fn Fs.search_path(f: Fs, i: u64) -> Option<str> {
+    if i >= f.paths.len() {
+        return .None
+    }
+    let idx = f.paths.len() - 1 - i
+    .Some(f.paths[idx].name.clone())
+}
+
+pub fn Fs.search_path_is_pack(f: Fs, i: u64) -> bool {
+    if i >= f.paths.len() {
+        return false
+    }
+    let idx = f.paths.len() - 1 - i
+    f.paths[idx].kind == 1
+}
+
+pub fn Fs.num_packs(f: Fs) -> u64 {
+    f.packs.len()
+}
+
+pub fn Fs.hunk_low_mark(f: Fs) -> u64 {
+    f.hunk.low_mark()
+}
+
+pub fn Fs.hunk_free_to_low_mark(mut f: Fs, mark: u64) -> () fails { HunkError } {
+    f.hunk.free_to_low_mark(mark)?
+}
+
+pub fn Fs.hunk_high_mark(mut f: Fs) -> u64 fails { HunkError } {
+    f.hunk.high_mark()?
+}
+
+pub fn Fs.hunk_high_used(f: Fs) -> u64 {
+    f.hunk.high_used()
+}
+
+pub fn Fs.hunk_bytes(f: Fs) -> [u8] {
+    f.hunk.bytes()
+}
+
+/// `COM_AddGameDirectory`: sets `com_gamedir`, adds the directory itself at
+/// the head of the search path, then probes `dir/pak0.pak`, `dir/pak1.pak`,
+/// ... until the first missing file, adding each found pak at the head.
+pub fn Fs.add_game_dir(mut f: Fs, dir: str) -> () needs { std.sys.Fs } fails { FsError, std.sys.IoError } {
+    f.gamedir = dir.clone()
+    f.paths.push(PathEntry { kind: 0, name: dir.clone(), pack_index: 0 })
+
+    loop (i: u64 = 0) {
+        let pakfile = dir.clone()
+        pakfile.push("/pak")
+        pakfile.push_u64(i)
+        pakfile.push(".pak")
+        let maybe = com_load_pack_file(pakfile)?
+        match maybe {
+            .Some(pack) => {
+                if pack.modified {
+                    f.modified = true
+                }
+                let pack_index = f.packs.len()
+                let pack_name = pack.filename()
+                f.packs.push(pack)
+                f.paths.push(PathEntry {
+                    kind: 1,
+                    name: pack_name,
+                    pack_index,
+                })
+                continue(i + 1)
+            }
+            .None => break,
+        }
+    }
+}
+
+/// Explicit pak insertion (the `-path <pak>` branch of COM_InitFilesystem
+/// head-inserts the pack into com_searchpaths).
+pub fn Fs.add_pack(mut f: Fs, move pack: Pack) {
+    if pack.modified {
+        f.modified = true
+    }
+    let pack_index = f.packs.len()
+    let name = pack.filename()
+    f.packs.push(pack)
+    f.paths.push(PathEntry {
+        kind: 1,
+        name,
+        pack_index,
+    })
+}
+
+priv fn Fs.lookup(f: Fs, filename: str) -> Option<Hit> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let idx = f.paths.len()
+    while idx > 0 {
+        idx -= 1
+        let kind = f.paths[idx].kind
+        let name = f.paths[idx].name.clone()
+        if kind == 1 {
+            let pi = f.paths[idx].pack_index
+            let found = f.packs[pi].find(filename)
+            match found {
+                .Some(e) => {
+                    return .Some(Hit {
+                        size: e.filelen.to_u64(),
+                        pack_index: .Some(pi),
+                        filepos: e.filepos.to_u64(),
+                        path: name,
+                    })
+                }
+                .None => {}
+            }
+        } else {
+            if !f.registered && (filename.contains("/") || filename.contains("\\")) {
+                continue
+            }
+            let netpath = name.clone()
+            netpath.push("/")
+            netpath.push(filename)
+            if !sys_file_time(netpath)? {
+                continue
+            }
+            let st = std.sys.Fs.stat(netpath)?
+            return .Some(Hit {
+                size: st.len,
+                pack_index: .None,
+                filepos: 0,
+                path: netpath,
+            })
+        }
+    }
+    .None
+}
+
+/// `COM_FindFile` in metadata form: walks the search path head first, exact
+/// case-sensitive pak entry names (`strcmp`), pak before loose directory file.
+pub fn Fs.find(f: Fs, filename: str) -> Option<FoundFile> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let hit = match f.lookup(filename)? {
+        .Some(h) => h,
+        .None => return .None,
+    }
+    match hit.pack_index {
+        .Some(_) => .Some(FoundFile {
+            size: hit.size,
+            source: FileSource.Pack {
+                filename: hit.path,
+                filepos: hit.filepos,
+                filelen: hit.size,
+            },
+        }),
+        .None => .Some(FoundFile {
+            size: hit.size,
+            source: FileSource.Disk { path: hit.path },
+        }),
+    }
+}
+
+/// `COM_OpenFile`: returns the file contents (whole file read for loose
+/// files, a copy of the pak slice for packed files) instead of a handle.
+pub fn Fs.open_file(f: Fs, filename: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let hit = match f.lookup(filename)? {
+        .Some(h) => h,
+        .None => return .None,
+    }
+    match hit.pack_index {
+        .Some(pi) => {
+            let to = hit.filepos + hit.size
+            .Some(copy_range(f.packs[pi].file.view_range(hit.filepos, to)))
+        }
+        .None => .Some(std.sys.Fs.read(hit.path)?),
+    }
+}
+
+/// `COM_LoadFile`. `usehunk`: 1 = low hunk (`COM_LoadHunkFile`), 2 = temp
+/// high hunk (`COM_LoadTempFile`); modes 0 (zone), 3 (cache) and 4 (stack)
+/// are outside this slice and fail `UnsupportedLoadMode`. Like C, the returned
+/// buffer has a 0 byte appended after the file bytes.
+pub fn Fs.load_file(mut f: Fs, path: str, usehunk: u8) -> Option<Vec<u8>> needs { std.sys.Fs } fails { FsError, HunkError, std.sys.IoError } {
+    let data = match f.open_file(path)? {
+        .Some(d) => d,
+        .None => return .None,
+    }
+    let len = data.len()
+    let base = com_file_base(path)
+
+    let off = if usehunk == 1 {
+        f.hunk.alloc_name(len + 1, base)?
+    } else if usehunk == 2 {
+        match f.hunk.temp_alloc(len + 1)? {
+            .Some(o) => o,
+            .None => fail HunkError.OutOfMemory,
+        }
+    } else if usehunk == 0 || usehunk == 3 || usehunk == 4 {
+        fail FsError.UnsupportedLoadMode
+    } else {
+        fail FsError.BadUseHunk
+    }
+
+    f.hunk.write(off, data.view_of())
+    let out = data
+    out.push(0)
+    .Some(out)
+}
+
+pub fn Fs.load_hunk_file(mut f: Fs, path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { FsError, HunkError, std.sys.IoError } {
+    match f.load_file(path, 1)? {
+        .Some(v) => .Some(v),
+        .None => .None,
+    }
+}
+
+pub fn Fs.load_temp_file(mut f: Fs, path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { FsError, HunkError, std.sys.IoError } {
+    match f.load_file(path, 2)? {
+        .Some(v) => .Some(v),
+        .None => .None,
+    }
+}

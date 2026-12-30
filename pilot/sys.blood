@@ -1,0 +1,105 @@
+// Copyright (C) 1996-1997 Id Software, Inc.
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License
+// as published by the Free Software Foundation; either version 2
+// of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+//
+// See the GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program; if not, write to the Free Software
+// Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+//
+// Transliterated from WinQuake sys_linux.c/sys_win.c file shims, adapted to
+// Blood's std.sys.Fs: whole files are read into memory and SysFile tracks the
+// seek offset instead of holding an OS file descriptor.
+
+namespace q1fs
+
+/// In-memory stand-in for a Quake file handle: whole-file bytes plus the
+/// current seek offset. `Sys_FileOpenRead`/`Sys_FileRead`/`Sys_FileSeek`/
+/// `Sys_FileClose` act on this value; the pak loader keeps its directory and
+/// positions in memory instead of issuing streaming reads.
+pub struct SysFile {
+    priv data: Vec<u8>
+    priv pos: u64
+}
+
+/// `Sys_FileOpenRead`: returns `.None` when the path is absent (C returns -1
+/// and leaves the handle at -1); an existing path is read whole.
+pub fn sys_file_open_read(path: str) -> Option<SysFile> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? {
+        return .None
+    }
+    let data = std.sys.Fs.read(path)?
+    .Some(SysFile { data, pos: 0 })
+}
+
+/// `Sys_FileTime`: C returns the mtime or -1; only presence is needed here.
+pub fn sys_file_time(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.exists(path)?
+}
+
+pub fn SysFile.len(f: SysFile) -> u64 {
+    f.data.len()
+}
+
+pub fn SysFile.tell(f: SysFile) -> u64 {
+    f.pos
+}
+
+/// `Sys_FileSeek`: moves the in-memory offset. C lseek also allows seeking
+/// past EOF; this does too, and a later read just returns nothing.
+pub fn SysFile.seek(mut f: SysFile, position: u64) {
+    f.pos = position
+}
+
+/// `Sys_FileRead`: reads up to `count` bytes from the current offset and
+/// advances it. Returns a new Vec in place of filling a C destination buffer.
+pub fn SysFile.read(mut f: SysFile, count: u64) -> Vec<u8> {
+    let remaining = if f.pos >= f.data.len() {
+        0
+    } else {
+        f.data.len() - f.pos
+    }
+    let n = std.num.min(count, remaining)
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(f.data[f.pos + i])
+    }
+    f.pos += n
+    out
+}
+
+/// Whole in-memory contents (C has no equivalent; lets the loader inspect the
+/// file and keep bounds checks in one place).
+pub fn SysFile.view(f: SysFile) -> [u8] {
+    f.data.view_of()
+}
+
+pub fn SysFile.view_range(f: SysFile, from: u64, to: u64) -> [u8] {
+    f.data.view_of()[from..to]
+}
+
+/// `Sys_FileClose`: dropping the Vec closes it; kept for call-site symmetry.
+pub fn SysFile.close(move f: SysFile) {
+}
+
+/// `Sys_Printf` / `Con_Printf`: no-op shim for the library slice.
+pub fn sys_printf(_message: str) {
+}
+
+pub fn con_printf(_message: str) {
+}
+
+/// `Draw_BeginDisc` / `Draw_EndDisc`: no-op shims.
+pub fn draw_begin_disc() {
+}
+
+pub fn draw_end_disc() {
+}

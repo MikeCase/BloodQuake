@@ -1,0 +1,695 @@
+namespace q1fs
+
+// Synthetic PAK builders: PACK header, 64-byte directory entries, data after
+// the directory. No retail bytes are used here.
+
+priv struct TFile {
+    name: str
+    data: Vec<u8>
+}
+
+priv fn t_pak_name(mut b: std.bytes.Bytes, name: str) {
+    for i in 0..PAK_NAME_SIZE {
+        if i < name.len() {
+            b.push_byte(name.byte(i))
+        } else {
+            b.push_byte(0)
+        }
+    }
+}
+
+priv fn t_pak_entry(
+    mut b: std.bytes.Bytes,
+    name: str,
+    filepos: i32,
+    filelen: i32,
+) {
+    t_pak_name(mut b, name)
+    b.push_u32_le(filepos.to_u32())
+    b.push_u32_le(filelen.to_u32())
+}
+
+priv fn t_build_pak(files: Vec<TFile>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([0x50, 0x41, 0x43, 0x4b]) // PACK
+    b.push_u32_le(12)
+    b.push_u32_le((files.len() * PAK_ENTRY_SIZE).to_u32())
+    let pos: u64 = 12 + files.len() * PAK_ENTRY_SIZE
+    for f in files {
+        t_pak_name(mut b, f.name)
+        b.push_u32_le(pos.to_u32())
+        b.push_u32_le(f.data.len().to_u32())
+        pos += f.data.len()
+    }
+    for f in files {
+        b.push_bytes(f.data.view_of())
+    }
+    b.into_vec()
+}
+
+priv fn t_pak_raw_header(id: [u8; 4], dirofs: i32, dirlen: i32) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(id)
+    b.push_u32_le(dirofs.to_u32())
+    b.push_u32_le(dirlen.to_u32())
+    b.into_vec()
+}
+
+//=============================================================================
+// COM_CheckParm / COM_InitArgv
+//=============================================================================
+
+test "COM_CheckParm matches exact arguments from index 1" {
+    let args = ComArgs.init(["quake", "-zone", "64", "-game", "rogue"])
+    assert args.len() == 5
+    assert args.check_parm("-zone") == 1
+    assert args.check_parm("-game") == 3
+    assert args.check_parm("-ZONE") == 0
+    assert args.check_parm("quake") == 0
+    assert args.check_parm("-missing") == 0
+    assert com_check_parm(["quake", "-zone", "64"], "-zone") == 1
+    assert com_check_parm(["quake", "-zone", "64"], "-missing") == 0
+    assert com_check_parm([], "-zone") == 0
+}
+
+//=============================================================================
+// Path helpers
+//=============================================================================
+
+test "COM_SkipPath keeps the final component" {
+    assert com_skip_path("maps/e1m1.bsp") == "e1m1.bsp"
+    assert com_skip_path("e1m1.bsp") == "e1m1.bsp"
+    assert com_skip_path("a/b/c") == "c"
+    assert com_skip_path("") == ""
+}
+
+test "COM_StripExtension stops at the first dot" {
+    assert com_strip_extension("maps/e1m1.bsp") == "maps/e1m1"
+    assert com_strip_extension("progs.dat") == "progs"
+    assert com_strip_extension("foo.bar.baz") == "foo"
+    assert com_strip_extension("noext") == "noext"
+}
+
+test "COM_FileExtension takes up to 7 bytes after the first dot" {
+    assert com_file_extension("maps/e1m1.bsp") == "bsp"
+    assert com_file_extension("progs.dat") == "dat"
+    assert com_file_extension("noext") == ""
+    assert com_file_extension("a.123456789") == "1234567"
+    assert com_file_extension("a.") == ""
+}
+
+test "COM_FileBase gives the basename without extension" {
+    assert com_file_base("maps/e1m1.bsp") == "e1m1"
+    assert com_file_base("progs.dat") == "progs"
+    assert com_file_base("gfx.wad") == "gfx"
+    assert com_file_base("maps/.bsp") == "?model?"
+    assert com_file_base("") == "?model?"
+    // C walks off the front of an extensionless path; this slice returns the
+    // component unchanged.
+    assert com_file_base("maps/foo") == "foo"
+    assert com_file_base("foo") == "foo"
+}
+
+test "COM_DefaultExtension appends only when the basename has no dot" {
+    assert com_default_extension("maps/e1m1", ".bsp") == "maps/e1m1.bsp"
+    assert com_default_extension("maps/e1m1.bsp", ".bsp") == "maps/e1m1.bsp"
+    assert com_default_extension("/a/b", ".dem") == "/a/b.dem"
+    assert com_default_extension("a.b/c", ".x") == "a.b/c.x"
+    assert com_default_extension(".hidden", ".x") == ".hidden.x"
+}
+
+//=============================================================================
+// SysFile shim
+//=============================================================================
+
+test "SysFile reads and seeks over in-memory file data" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/f.bin", [0x10, 0x20, 0x30, 0x40, 0x50])?
+        assert !sys_file_time("/missing")?
+        assert sys_file_time("/f.bin")?
+
+        let maybe = sys_file_open_read("/f.bin")?
+        let .Some(f) = maybe else {
+            assert false
+            return
+        }
+        assert f.len() == 5
+        assert f.tell() == 0
+        let a = f.read(3)
+        assert a.len() == 3 && a[0] == 0x10 && a[2] == 0x30
+        assert f.tell() == 3
+        f.seek(1)
+        let b = f.read(10)
+        assert b.len() == 4 && b[0] == 0x20 && b[3] == 0x50
+        assert f.tell() == 5
+        f.seek(100)
+        let c = f.read(4)
+        assert c.len() == 0
+        f.close()
+
+        assert sys_file_open_read("/missing")?.is_none()
+    }
+}
+
+//=============================================================================
+// COM_LoadPackFile
+//=============================================================================
+
+test "synthetic pak lists entries and reads data" {
+    provide { std.sys.MemFs } {
+        let v1: Vec<u8> = [0x47, 0x46, 0x58]
+        let v2: Vec<u8> = [1, 2, 3, 4]
+        let files: Vec<TFile> = [
+            TFile { name: "gfx.wad", data: v1 },
+            TFile { name: "progs.dat", data: v2 },
+        ]
+        let pak = t_build_pak(files)
+        assert pak.len() == 147
+        std.sys.Fs.make_dir_all("/t")?
+        std.sys.Fs.write("/t/pak0.pak", pak)?
+
+        let maybe = com_load_pack_file("/t/pak0.pak")?
+        let .Some(pack) = maybe else {
+            assert false
+            return
+        }
+        assert pack.filename() == "/t/pak0.pak"
+        assert pack.file_len() == 147
+        assert pack.num_files() == 2
+        assert pack.modified()
+        assert pack.dir_crc() == crc_slice(pack.raw()[12..140])
+        let es = pack.files()
+        assert es[0].name == "gfx.wad"
+        assert es[0].filepos == 140 && es[0].filelen == 3
+        assert es[1].name == "progs.dat"
+        assert es[1].filepos == 143 && es[1].filelen == 4
+
+        let found = pack.find("gfx.wad")
+        assert found is .Some
+        let g = pack.read("gfx.wad")
+        let .Some(gb) = g else {
+            assert false
+            return
+        }
+        assert gb.len() == 3 && gb[0] == 0x47 && gb[1] == 0x46 && gb[2] == 0x58
+        // Names are strcmp-exact, not case-insensitive.
+        assert pack.find("GFX.WAD").is_none()
+        assert pack.read("nope").is_none()
+    }
+}
+
+test "missing pak returns none" {
+    provide { std.sys.MemFs } {
+        let got = com_load_pack_file("/t/does_not_exist.pak")?
+        assert got.is_none()
+    }
+}
+
+test "pak header errors: bad id and truncated header" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/bad.pak", t_pak_raw_header([0x50, 0x41, 0x43, 0x58], 12, 0))?
+        let bad_id = try {
+            com_load_pack_file("/bad.pak")?
+            false
+        } catch {
+            FsError.BadPackId => true,
+            _ => ?,
+        }
+        assert bad_id
+
+        std.sys.Fs.write("/short.pak", [0x50, 0x41, 0x43, 0x4b])?
+        let truncated = try {
+            com_load_pack_file("/short.pak")?
+            false
+        } catch {
+            FsError.TruncatedPack => true,
+            _ => ?,
+        }
+        assert truncated
+    }
+}
+
+test "pak directory errors: truncated dir, too many files, negative length" {
+    provide { std.sys.MemFs } {
+        // Header promises 128 bytes of directory, file has only 64.
+        let b = std.bytes.Bytes.new()
+        b.push_bytes([0x50, 0x41, 0x43, 0x4b])
+        b.push_u32_le(12)
+        b.push_u32_le(128)
+        b.push_bytes([0u8; 64])
+        std.sys.Fs.write("/trunc.pak", b.into_vec())?
+        let trunc = try {
+            com_load_pack_file("/trunc.pak")?
+            false
+        } catch {
+            FsError.TruncatedPack => true,
+            _ => ?,
+        }
+        assert trunc
+
+        // C checks numpackfiles > MAX_FILES_IN_PACK before reading the directory.
+        std.sys.Fs.write(
+            "/many.pak",
+            t_pak_raw_header([0x50, 0x41, 0x43, 0x4b], 12, 2049 * 64),
+        )?
+        let many = try {
+            com_load_pack_file("/many.pak")?
+            false
+        } catch {
+            FsError.TooManyPackFiles => true,
+            _ => ?,
+        }
+        assert many
+
+        std.sys.Fs.write(
+            "/neg.pak",
+            t_pak_raw_header([0x50, 0x41, 0x43, 0x4b], 12, -64),
+        )?
+        let neg = try {
+            com_load_pack_file("/neg.pak")?
+            false
+        } catch {
+            FsError.TruncatedPack => true,
+            _ => ?,
+        }
+        assert neg
+
+        std.sys.Fs.write(
+            "/badoff.pak",
+            t_pak_raw_header([0x50, 0x41, 0x43, 0x4b], 9999, 0),
+        )?
+        let badoff = try {
+            com_load_pack_file("/badoff.pak")?
+            false
+        } catch {
+            FsError.TruncatedPack => true,
+            _ => ?,
+        }
+        assert badoff
+    }
+}
+
+test "pak entry bounds errors" {
+    provide { std.sys.MemFs } {
+        // Entry points past EOF.
+        let b = std.bytes.Bytes.new()
+        b.push_bytes([0x50, 0x41, 0x43, 0x4b])
+        b.push_u32_le(12)
+        b.push_u32_le(64)
+        t_pak_entry(mut b, "bad", 200, 4)
+        std.sys.Fs.write("/e1.pak", b.into_vec())?
+        let e1 = try {
+            com_load_pack_file("/e1.pak")?
+            false
+        } catch {
+            FsError.BadPackEntry => true,
+            _ => ?,
+        }
+        assert e1
+
+        // Entry length runs past EOF.
+        let b2 = std.bytes.Bytes.new()
+        b2.push_bytes([0x50, 0x41, 0x43, 0x4b])
+        b2.push_u32_le(12)
+        b2.push_u32_le(64)
+        t_pak_entry(mut b2, "bad", 12, 100)
+        std.sys.Fs.write("/e2.pak", b2.into_vec())?
+        let e2 = try {
+            com_load_pack_file("/e2.pak")?
+            false
+        } catch {
+            FsError.BadPackEntry => true,
+            _ => ?,
+        }
+        assert e2
+
+        // Negative filepos.
+        let b3 = std.bytes.Bytes.new()
+        b3.push_bytes([0x50, 0x41, 0x43, 0x4b])
+        b3.push_u32_le(12)
+        b3.push_u32_le(64)
+        t_pak_entry(mut b3, "bad", -1, 4)
+        std.sys.Fs.write("/e3.pak", b3.into_vec())?
+        let e3 = try {
+            com_load_pack_file("/e3.pak")?
+            false
+        } catch {
+            FsError.BadPackEntry => true,
+            _ => ?,
+        }
+        assert e3
+    }
+}
+
+test "dirlen not a multiple of 64 floors entries and CRCs trailing bytes" {
+    provide { std.sys.MemFs } {
+        let extra: u64 = 10
+        let b = std.bytes.Bytes.new()
+        b.push_bytes([0x50, 0x41, 0x43, 0x4b])
+        b.push_u32_le(12)
+        b.push_u32_le((64 + extra).to_u32())
+        // One entry, data begins after the padded 74-byte directory.
+        t_pak_entry(mut b, "a.txt", 86, 2)
+        for _ in 0..extra {
+            b.push_byte(0)
+        }
+        b.push_bytes([0x68, 0x69])
+        std.sys.Fs.write("/pad.pak", b.into_vec())?
+
+        let maybe = com_load_pack_file("/pad.pak")?
+        let .Some(pack) = maybe else {
+            assert false
+            return
+        }
+        assert pack.num_files() == 1
+        assert pack.files()[0].name == "a.txt"
+        assert pack.dir_crc() == crc_slice(pack.raw()[12..86])
+        let d = pack.read("a.txt")
+        let .Some(db) = d else {
+            assert false
+            return
+        }
+        assert db.len() == 2 && db[0] == 0x68 && db[1] == 0x69
+    }
+}
+
+test "56-byte entry names are preserved; lookups are exact" {
+    provide { std.sys.MemFs } {
+        let long_name = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRST"
+        assert long_name.len() == 56
+        let v: Vec<u8> = [7]
+        let files: Vec<TFile> = [TFile { name: long_name.clone(), data: v }]
+        let pak = t_build_pak(files)
+        std.sys.Fs.write("/long.pak", pak)?
+        let maybe = com_load_pack_file("/long.pak")?
+        let .Some(pack) = maybe else {
+            assert false
+            return
+        }
+        assert pack.num_files() == 1
+        assert pack.files()[0].name == long_name
+        assert pack.files()[0].name.len() == 56
+        assert pack.find(long_name) is .Some
+        assert pack.find("abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTU").is_none()
+        assert pack.find("ABCDEFGHIJKLMNOPQRST").is_none()
+    }
+}
+
+//=============================================================================
+// Fs search path, COM_AddGameDirectory, COM_FindFile
+//=============================================================================
+
+priv fn t_write_file(path: str, move data: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, data)?
+}
+
+test "Fs loads pak0.. and finds packed and loose files with pak precedence" {
+    provide { std.sys.MemFs } {
+        let base = t_build_pak([
+            TFile { name: "gfx.wad", data: [0x50, 0x41, 0x4b] },
+            TFile { name: "only_pak.txt", data: [9, 8, 7] },
+        ])
+
+        // Same name in the directory: the pak must win because C inserts the
+        // directory first and then each pak at the head.
+        std.sys.Fs.make_dir_all("/id1")?
+        t_write_file("/id1/pak0.pak", base)?
+        t_write_file("/id1/gfx.wad", [0x44, 0x49, 0x52])?
+        t_write_file("/id1/config.cfg", [0x63, 0x66, 0x67])?
+
+        let f = Fs.new(4096)
+        f.add_game_dir("/id1")?
+
+        assert f.gamedir() == "/id1"
+        assert f.modified()
+        assert f.num_search_paths() == 2
+        assert f.search_path_is_pack(0)
+        assert f.search_path(0) is .Some("/id1/pak0.pak")
+        assert f.search_path(1) is .Some("/id1")
+        assert !f.search_path_is_pack(1)
+        assert f.num_packs() == 1
+
+        let gfx = f.find("gfx.wad")?
+        let .Some(gf) = gfx else {
+            assert false
+            return
+        }
+        assert gf.size == 3
+        match gf.source {
+            .Pack { filename, filepos, filelen } => {
+                assert filename == "/id1/pak0.pak"
+                assert filepos == 140
+                assert filelen == 3
+            }
+            .Disk { path } => { assert path == "wrong" },
+        }
+
+        let gfx_bytes = f.open_file("gfx.wad")?
+        let .Some(gb) = gfx_bytes else {
+            assert false
+            return
+        }
+        assert gb.len() == 3 && gb[0] == 0x50 && gb[2] == 0x4b
+
+        let cfg = f.open_file("config.cfg")?
+        let .Some(cb) = cfg else {
+            assert false
+            return
+        }
+        assert cb.len() == 3 && cb[0] == 0x63 && cb[2] == 0x67
+
+        let cfg_found = f.find("config.cfg")?
+        let .Some(cf) = cfg_found else {
+            assert false
+            return
+        }
+        assert cf.size == 3
+        assert cf.source is .Disk
+
+        assert f.find("nope")?.is_none()
+        assert f.open_file("nope")?.is_none()
+        assert f.load_hunk_file("nope")?.is_none()
+    }
+}
+
+test "higher-numbered pak overrides lower pak; later game dir overrides earlier" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/base")?
+        t_write_file("/base/pak0.pak", t_build_pak([
+            TFile { name: "same.txt", data: [1, 1] },
+            TFile { name: "base.txt", data: [9] },
+        ]))?
+        t_write_file("/base/pak1.pak", t_build_pak([
+            TFile { name: "same.txt", data: [2, 2, 2] },
+        ]))?
+        t_write_file("/base/loose.txt", [7, 7])?
+
+        let f = Fs.new(4096)
+        f.add_game_dir("/base")?
+        // C order: pak1, pak0, dir
+        assert f.num_search_paths() == 3
+        assert f.search_path_is_pack(0)
+        assert f.search_path(0) is .Some("/base/pak1.pak")
+        assert f.search_path(1) is .Some("/base/pak0.pak")
+        assert f.search_path(2) is .Some("/base")
+
+        let same = f.open_file("same.txt")?
+        let .Some(sb) = same else {
+            assert false
+            return
+        }
+        assert sb == [2, 2, 2]
+
+        let base = f.open_file("base.txt")?
+        let .Some(bb) = base else {
+            assert false
+            return
+        }
+        assert bb == [9]
+
+        // A second game directory is added at the head and its loose file
+        // shadows the earlier one; earlier paths remain as fallback.
+        std.sys.Fs.make_dir_all("/mod")?
+        t_write_file("/mod/loose.txt", [8, 8, 8])?
+        f.add_game_dir("/mod")?
+        assert f.gamedir() == "/mod"
+        assert f.num_search_paths() == 4
+        assert f.search_path(0) is .Some("/mod")
+        let loose = f.open_file("loose.txt")?
+        let .Some(lb) = loose else {
+            assert false
+            return
+        }
+        assert lb == [8, 8, 8]
+        let still = f.open_file("base.txt")?
+        let .Some(sb2) = still else {
+            assert false
+            return
+        }
+        assert sb2 == [9]
+    }
+}
+
+test "pak probing is case-sensitive on Linux: uppercase PAK0.PAK is not found" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/id1")?
+        let pak = t_build_pak([TFile { name: "gfx.wad", data: [1] }])
+        t_write_file("/id1/PAK0.PAK", pak)?
+        t_write_file("/id1/config.cfg", [5])?
+
+        let f = Fs.new(4096)
+        f.add_game_dir("/id1")?
+        // Directory added, uppercase pak not probed as pak0.pak.
+        assert f.num_search_paths() == 1
+        assert f.num_packs() == 0
+        assert f.search_path(0) is .Some("/id1")
+        assert f.find("gfx.wad")?.is_none()
+        let cfg = f.open_file("config.cfg")?
+        let .Some(cb) = cfg else {
+            assert false
+            return
+        }
+        assert cb == [5]
+    }
+}
+
+test "unregistered Fs skips directory paths with a slash; registered allows them" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/id1/maps")?
+        t_write_file("/id1/maps/e1m1.txt", [4, 2])?
+        let f = Fs.new(4096)
+        f.add_game_dir("/id1")?
+        assert !f.registered()
+        assert f.open_file("maps/e1m1.txt")?.is_none()
+        // Backslash is also skipped by the C check (strchr filename, '\\').
+        assert f.open_file("maps\\e1m1.txt")?.is_none()
+
+        f.set_registered(true)
+        assert f.registered()
+        let got = f.open_file("maps/e1m1.txt")?
+        let .Some(gb) = got else {
+            assert false
+            return
+        }
+        assert gb == [4, 2]
+    }
+}
+
+//=============================================================================
+// COM_LoadFile / COM_LoadHunkFile
+//=============================================================================
+
+test "load_hunk_file returns NUL-terminated bytes and allocates in the hunk" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/id1")?
+        t_write_file("/id1/pak0.pak", t_build_pak([
+            TFile { name: "hello.txt", data: [0x61, 0x62, 0x63] },
+            TFile { name: "empty.bin", data: [] },
+        ]))?
+        let f = Fs.new(1024)
+        f.add_game_dir("/id1")?
+        assert f.hunk_low_mark() == 0
+
+        let loaded = f.load_hunk_file("hello.txt")?
+        let .Some(buf) = loaded else {
+            assert false
+            return
+        }
+        assert buf.len() == 4
+        assert buf[0] == 0x61 && buf[1] == 0x62 && buf[2] == 0x63 && buf[3] == 0
+        // base "hello" -> 16-byte hunk header + align16(4) = 32 bytes.
+        assert f.hunk_low_mark() == 32
+        let hb = f.hunk_bytes()
+        assert hb[0] == 0xed && hb[1] == 0x01 && hb[2] == 0xf0 && hb[3] == 0x1d
+        assert hb[4] == 32 && hb[5] == 0 && hb[6] == 0 && hb[7] == 0
+        assert hb[8] == 'h' && hb[9] == 'e' && hb[10] == 'l' && hb[11] == 'l' && hb[12] == 'o'
+        assert hb[16] == 0x61 && hb[17] == 0x62 && hb[18] == 0x63 && hb[19] == 0
+
+        // Zero-length file still allocates one byte and returns just the NUL.
+        let empty = f.load_hunk_file("empty.bin")?
+        let .Some(eb) = empty else {
+            assert false
+            return
+        }
+        assert eb.len() == 1 && eb[0] == 0
+        // base "empty": 16 header + align16(1)=16, 32 more bytes.
+        assert f.hunk_low_mark() == 64
+
+        // Freeing to the first mark zeroes the second allocation.
+        f.hunk_free_to_low_mark(32)?
+        assert f.hunk_low_mark() == 32
+        let hb2 = f.hunk_bytes()
+        assert hb2[32] == 0 && hb2[63] == 0
+        // First allocation survives.
+        assert hb2[16] == 0x61 && hb2[19] == 0
+    }
+}
+
+test "load_temp_file uses the reusable high temp hunk" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/id1")?
+        t_write_file("/id1/a.txt", [1, 2])?
+        t_write_file("/id1/b.txt", [3, 4, 5])?
+        let f = Fs.new(512)
+        f.add_game_dir("/id1")?
+
+        let a = f.load_temp_file("a.txt")?
+        let .Some(ab) = a else {
+            assert false
+            return
+        }
+        assert ab.len() == 3 && ab[2] == 0
+        // 16-byte hunk header + align16(3)=16 -> 32 bytes from the top.
+        assert f.hunk_high_used() == 32
+        assert f.hunk_low_mark() == 0
+
+        // Second temp alloc frees the first temp block and reuses the top.
+        let b = f.load_temp_file("b.txt")?
+        let .Some(bb) = b else {
+            assert false
+            return
+        }
+        assert bb.len() == 4 && bb[3] == 0
+        assert f.hunk_high_used() == 32
+        assert f.hunk_low_mark() == 0
+        // Hunk_HighMark frees active temp space and returns the resulting mark.
+        assert f.hunk_high_mark()? == 0
+        assert f.hunk_high_used() == 0
+    }
+}
+
+test "load_file rejects unsupported and bad usehunk modes" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/id1")?
+        t_write_file("/id1/a.txt", [1])?
+        let f = Fs.new(512)
+        f.add_game_dir("/id1")?
+
+        let zero = try {
+            f.load_file("a.txt", 0)?
+            false
+        } catch {
+            FsError.UnsupportedLoadMode => true,
+            _ => ?,
+        }
+        assert zero
+
+        let three = try {
+            f.load_file("a.txt", 3)?
+            false
+        } catch {
+            FsError.UnsupportedLoadMode => true,
+            _ => ?,
+        }
+        assert three
+
+        let bad = try {
+            f.load_file("a.txt", 9)?
+            false
+        } catch {
+            FsError.BadUseHunk => true,
+            _ => ?,
+        }
+        assert bad
+    }
+}

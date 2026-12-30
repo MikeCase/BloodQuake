@@ -20,7 +20,7 @@ Source slice from `id-Software/Quake` (WinQuake): `crc.c` (80), `wad.c` (158), F
 | M0 scaffold | done |
 | M1 crc | done |
 | M2 wad in memory | done |
-| M3 fs + pak | todo |
+| M3 fs + pak | done |
 | M4 wire + report | todo |
 
 ## License

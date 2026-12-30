@@ -1,0 +1,212 @@
+// Copyright (C) 1996-1997 Id Software, Inc.
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License
+// as published by the Free Software Foundation; either version 2
+// of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+//
+// See the GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program; if not, write to the Free Software
+// Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+//
+// Transliterated from the hunk half of id Software's WinQuake zone.c.
+// Raw pointers become byte offsets into an owned buffer; the zone allocator
+// and cache LRU are intentionally left out (no code in this slice allocates
+// from them except the skipped COM_LoadFile modes).
+
+namespace q1fs
+
+pub const HUNK_SENTINAL: u32 = 0x1df001ed
+pub const HUNK_HEADER_SIZE: u64 = 16 // 4 sentinel + 4 size + 8 name
+
+@derive(Copy, Eq, Show)
+pub enum HunkError {
+    OutOfMemory
+    BadMark
+    BadSize
+}
+
+/// `Memory_Init` minus the zone/cache setup: an explicitly sized zeroed arena
+/// with the low/high water marks from zone.c.
+pub struct Hunk {
+    priv data: std.bytes.Bytes
+    priv size: u64
+    priv low_used: u64
+    priv high_used: u64
+    priv temp_active: bool
+    priv temp_mark: u64
+}
+
+pub fn Hunk.new(size: u64) -> Hunk {
+    Hunk {
+        data: std.bytes.Bytes.zeroed(size),
+        size,
+        low_used: 0,
+        high_used: 0,
+        temp_active: false,
+        temp_mark: 0,
+    }
+}
+
+pub fn Hunk.size(h: Hunk) -> u64 {
+    h.size
+}
+
+pub fn Hunk.bytes(h: Hunk) -> [u8] {
+    h.data.view_of()
+}
+
+/// Copies file bytes into an allocated hunk payload (C's `Sys_FileRead` into
+/// the returned buffer). A zeroed allocation already has the trailing NUL.
+pub fn Hunk.write(mut h: Hunk, at: u64, bytes: [u8]) {
+    for i in 0..bytes.len() {
+        h.data.set(at + i, bytes[i])
+    }
+}
+
+/// `Hunk_LowMark`: the current low-water byte offset (C returns `hunk_low_used`).
+pub fn Hunk.low_mark(h: Hunk) -> u64 {
+    h.low_used
+}
+
+pub fn Hunk.high_used(h: Hunk) -> u64 {
+    h.high_used
+}
+
+priv fn hunk_free(h: Hunk) -> u64 {
+    h.size - h.low_used - h.high_used
+}
+
+priv fn align16(size: u64) -> u64 {
+    (size + 15) & ~15u64
+}
+
+priv fn zero_range(mut b: std.bytes.Bytes, from: u64, to: u64) {
+    for i in from..to {
+        b.set(i, 0)
+    }
+}
+
+priv fn write_header(mut b: std.bytes.Bytes, block: u64, total: u64, name: str) {
+    b.put_u32_le(block, HUNK_SENTINAL)
+    b.put_u32_le(block + 4, total.to_u32())
+    for i in 0..8 {
+        if i < name.len() {
+            b.set(block + 8 + i, name.byte(i))
+        }
+    }
+}
+
+/// `Hunk_AllocName`: carves `sizeof(hunk_t) + align16(size)` from the low end,
+/// zeroes the whole block, stamps sentinel/size/name, and returns the payload
+/// byte offset (C returns the pointer just past the hunk_t).
+pub fn Hunk.alloc_name(mut h: Hunk, size: u64, name: str) -> u64 fails { HunkError } {
+    if size > std.u64.MAX - 15 {
+        fail HunkError.BadSize
+    }
+    let aligned = align16(size)
+    if aligned > std.u64.MAX - HUNK_HEADER_SIZE {
+        fail HunkError.BadSize
+    }
+    let total = HUNK_HEADER_SIZE + aligned
+    if hunk_free(h) < total {
+        fail HunkError.OutOfMemory
+    }
+
+    let block = h.low_used
+    h.low_used += total
+    zero_range(mut h.data, block, block + total)
+    write_header(mut h.data, block, total, name)
+    block + HUNK_HEADER_SIZE
+}
+
+/// `Hunk_Alloc`: `Hunk_AllocName(size, "unknown")`.
+pub fn Hunk.alloc(mut h: Hunk, size: u64) -> u64 fails { HunkError } {
+    h.alloc_name(size, "unknown")?
+}
+
+/// `Hunk_FreeToLowMark`: zeroes the tail from `mark` to the low mark.
+pub fn Hunk.free_to_low_mark(mut h: Hunk, mark: u64) -> () fails { HunkError } {
+    if mark > h.low_used {
+        fail HunkError.BadMark
+    }
+    zero_range(mut h.data, mark, h.low_used)
+    h.low_used = mark
+}
+
+/// `Hunk_HighMark`: frees active temp space first, then returns the high mark.
+pub fn Hunk.high_mark(mut h: Hunk) -> u64 fails { HunkError } {
+    if h.temp_active {
+        let mark = h.temp_mark
+        h.temp_active = false
+        h.free_to_high_mark(mark)?
+    }
+    h.high_used
+}
+
+/// `Hunk_FreeToHighMark`: zeroes from the current high frontier up to `mark`.
+pub fn Hunk.free_to_high_mark(mut h: Hunk, mark: u64) -> () fails { HunkError } {
+    if h.temp_active {
+        let old = h.temp_mark
+        h.temp_active = false
+        h.free_to_high_mark(old)?
+    }
+    if mark > h.high_used {
+        fail HunkError.BadMark
+    }
+    let from = h.size - h.high_used
+    let to = h.size - mark
+    zero_range(mut h.data, from, to)
+    h.high_used = mark
+}
+
+/// `Hunk_HighAllocName`: allocates from the top down; returns `.None` where
+/// C prints "failed" and returns NULL.
+pub fn Hunk.high_alloc_name(mut h: Hunk, size: u64, name: str) -> Option<u64> fails { HunkError } {
+    if h.temp_active {
+        let mark = h.temp_mark
+        h.temp_active = false
+        h.free_to_high_mark(mark)?
+    }
+    if size > std.u64.MAX - 15 {
+        return .None
+    }
+    let aligned = align16(size)
+    if aligned > std.u64.MAX - HUNK_HEADER_SIZE {
+        return .None
+    }
+    let total = HUNK_HEADER_SIZE + aligned
+    if hunk_free(h) < total {
+        return .None
+    }
+
+    h.high_used += total
+    let block = h.size - h.high_used
+    zero_range(mut h.data, block, block + total)
+    write_header(mut h.data, block, total, name)
+    .Some(block + HUNK_HEADER_SIZE)
+}
+
+/// `Hunk_TempAlloc`: one reusable block at the top of the hunk. Aligns the
+/// request before handing it to `Hunk_HighAllocName`, as zone.c does.
+pub fn Hunk.temp_alloc(mut h: Hunk, size: u64) -> Option<u64> fails { HunkError } {
+    if size > std.u64.MAX - 15 {
+        return .None
+    }
+    let aligned = align16(size)
+    if h.temp_active {
+        let mark = h.temp_mark
+        h.temp_active = false
+        h.free_to_high_mark(mark)?
+    }
+    h.temp_mark = h.high_mark()?
+    let buf = h.high_alloc_name(aligned, "temp")?
+    h.temp_active = true
+    buf
+}
