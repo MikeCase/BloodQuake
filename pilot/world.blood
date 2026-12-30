@@ -41,52 +41,45 @@ pub struct WorldTexture {
     pub rgb: Vec<u8>
 }
 
-pub struct World {
-    pub textures: Vec<WorldTexture>
+/// Batches for one BSP submodel (`*N` entity model). Texture indices share the
+/// parent World.textures list (same index base as World.batches).
+pub struct SubmodelBatches {
     pub batches: Vec<WorldBatch>
 }
 
-pub fn build_world(bsp: Bsp, palette: Palette) -> World {
-    // Expand every bsp texture with level-0 pixels into RGB, preserving BSP
-    // order; map[b] = Some(world index) or None when the slot was missing.
-    let textures: Vec<WorldTexture> = Vec.with_capacity(bsp.textures.len())
-    let map: Vec<Option<u64>> = Vec.with_capacity(bsp.textures.len())
-    for i in 0..bsp.textures.len() {
-        let mapped: Option<u64> = .None
-        if bsp.textures[i] is .Some(tex) {
-            let w = tex.width.to_u64()
-            let h = tex.height.to_u64()
-            if w > 0 && h > 0 {
-                let wh = w * h
-                if tex.pixels.len() >= wh && wh <= std.u64.MAX / 3 {
-                    let rgb: Vec<u8> = Vec.with_capacity(wh * 3)
-                    for k in 0..wh {
-                        let c = palette.rgb(tex.pixels[k])
-                        rgb.push(c.0)
-                        rgb.push(c.1)
-                        rgb.push(c.2)
-                    }
-                    let wi = textures.len()
-                    textures.push(WorldTexture {
-                        name: tex.name_str(),
-                        width: w,
-                        height: h,
-                        rgb,
-                    })
-                    mapped = .Some(wi)
-                }
-            }
-        }
-        map.push(mapped)
-    }
+pub struct World {
+    pub textures: Vec<WorldTexture>
+    pub batches: Vec<WorldBatch>
+    pub submodels: Vec<SubmodelBatches>
+}
 
+/// Builds batches for faces [face_start, face_start + face_count). Used for
+/// both the world faces and each submodel face range.
+priv fn world_build_face_batches(
+    bsp: Bsp,
+    palette: Palette,
+    face_start: u64,
+    face_count: u64,
+    textures: [WorldTexture],
+    map: [Option<u64>],
+) -> Vec<WorldBatch> {
     let batches: Vec<WorldBatch> = Vec.with_capacity(textures.len())
     let batch_slots: Vec<Option<u64>> = Vec.with_capacity(textures.len())
     for _ in 0..textures.len() {
         batch_slots.push(.None)
     }
 
-    for fi in 0..bsp.faces.len() {
+    let total_faces = bsp.faces.len()
+    if face_start > total_faces {
+        return batches
+    }
+    let end = if face_count > total_faces - face_start {
+        total_faces
+    } else {
+        face_start + face_count
+    }
+
+    for fi in face_start..end {
         let f = bsp.faces[fi]
         if f.numedges < 3 {
             continue
@@ -218,6 +211,71 @@ pub fn build_world(bsp: Bsp, palette: Palette) -> World {
             i += 1
         }
     }
+    batches
+}
 
-    World { textures, batches }
+pub fn build_world(bsp: Bsp, palette: Palette) -> World {
+    // Expand every bsp texture with level-0 pixels into RGB, preserving BSP
+    // order; map[b] = Some(world index) or None when the slot was missing.
+    let textures: Vec<WorldTexture> = Vec.with_capacity(bsp.textures.len())
+    let map: Vec<Option<u64>> = Vec.with_capacity(bsp.textures.len())
+    for i in 0..bsp.textures.len() {
+        let mapped: Option<u64> = .None
+        if bsp.textures[i] is .Some(tex) {
+            let w = tex.width.to_u64()
+            let h = tex.height.to_u64()
+            if w > 0 && h > 0 {
+                let wh = w * h
+                if tex.pixels.len() >= wh && wh <= std.u64.MAX / 3 {
+                    let rgb: Vec<u8> = Vec.with_capacity(wh * 3)
+                    for k in 0..wh {
+                        let c = palette.rgb(tex.pixels[k])
+                        rgb.push(c.0)
+                        rgb.push(c.1)
+                        rgb.push(c.2)
+                    }
+                    let wi = textures.len()
+                    textures.push(WorldTexture {
+                        name: tex.name_str(),
+                        width: w,
+                        height: h,
+                        rgb,
+                    })
+                    mapped = .Some(wi)
+                }
+            }
+        }
+        map.push(mapped)
+    }
+
+    let batches = world_build_face_batches(
+        bsp,
+        palette,
+        0,
+        bsp.faces.len(),
+        textures.view_of(),
+        map.view_of(),
+    )
+
+    // Submodels index = BSP submodel number; each entry builds faces
+    // [firstface, firstface+numfaces). Submodel 0 is usually the world
+    // surface range and can be a subset of all faces because other submodels
+    // (doors/platforms) own their own face ranges.
+    let submodels: Vec<SubmodelBatches> = Vec.with_capacity(bsp.submodels.len())
+    for si in 0..bsp.submodels.len() {
+        let sm = bsp.submodels[si]
+        let fstart = if sm.firstface < 0 { 0 } else { sm.firstface.to_u64() }
+        let fcount = if sm.numfaces < 0 { 0 } else { sm.numfaces.to_u64() }
+        let sb = world_build_face_batches(
+            bsp,
+            palette,
+            fstart,
+            fcount,
+            textures.view_of(),
+            map.view_of(),
+        )
+        submodels.push(SubmodelBatches { batches: sb })
+    }
+
+    World { textures, batches, submodels }
 }

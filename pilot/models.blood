@@ -1,0 +1,382 @@
+// BloodQuake pilot: model registry (precache slots -> model handles) and
+// alias/sprite metadata for the game server and renderer.
+//
+// Bounds/radius notes from WinQuake:
+//   - Brush submodels: gl_model.c Mod_LoadSubmodels copies dmodel_t mins/maxs
+//     and sets radius = RadiusFromBounds(mins, maxs) (gl_model.c:1129-1138,
+//     1206-1209). Every submodel becomes a model with name "*N" and
+//     numframes = 2 (gl_model.c:1187).
+//   - Alias models: gl_model.c Mod_LoadAliasModel sets model->mins/maxs = ±16
+//     ("FIXME: do this right", lines 1626-1627) and stores the header
+//     boundingradius verbatim (1524); its frame loader also has the
+//     bboxmin/bboxmax copy bug at 1268-1270. For useful bounds we compute the
+//     intended bbox over all poses: bboxmin/bboxmax * scale + scale_origin
+//     (with min/max normalized), and use the header boundingradius as radius
+//     (on real models it equals RadiusFromBounds over those scaled bounds).
+//   - Sprites: gl_model.c Mod_LoadSpriteModel sets
+//     mins = (-w/2, -w/2, -h/2), maxs = (w/2, w/2, h/2) using header
+//     width/height (lines 1782-1785); radius uses the header boundingradius
+//     (matches (w/2,h/2) radius on retail sprites) when positive.
+//   - Unknown/missing/unparseable names become kind-0 placeholder models with
+//     bounds ±16 and ModelHandle.None; cached so retries are stable.
+
+namespace q1fs
+
+pub type ModelId = u32 where self <= std.u32.MAX
+
+@derive(Copy, Eq, Show)
+pub enum ModelHandle {
+    None
+    Brush { submodel: u16 }
+    Alias { index: u32 }
+    Sprite { index: u32 }
+}
+
+@derive(Copy)
+pub struct ModelInfo {
+    pub kind: u8 // 0 none/placeholder, 1 brush, 2 alias, 3 sprite
+    pub mins: [f32; 3]
+    pub maxs: [f32; 3]
+    pub radius: f32
+    pub flags: u32
+    pub numframes: u32
+    pub synctype: i64
+}
+
+pub struct ModelStore {
+    priv infos: Vec<ModelInfo>
+    priv handles: Vec<ModelHandle>
+    priv names: Vec<str>
+    priv aliases: Vec<Mdl>
+    priv sprites: Vec<Spr>
+    priv world_submodels: Vec<ModelId>
+    priv by_name: Map<str, ModelId>
+    priv model_version: u64
+}
+
+pub fn ModelStore.new() -> ModelStore {
+    ModelStore {
+        infos: [],
+        handles: [],
+        names: [],
+        aliases: [],
+        sprites: [],
+        world_submodels: [],
+        by_name: Map.new(),
+        model_version: 0,
+    }
+}
+
+priv fn models_abs_f32(v: f32) -> f32 {
+    if v < 0.0 {
+        -v
+    } else {
+        v
+    }
+}
+
+/// WinQuake RadiusFromBounds: length of the corner max(|mins|, |maxs|).
+priv fn models_radius_from_bounds(mins: [f32; 3], maxs: [f32; 3]) -> f32 {
+    let corner = [0.0f32; 3]
+    for i in 0..3u64 {
+        let a = models_abs_f32(mins[i])
+        let b = models_abs_f32(maxs[i])
+        corner[i] = if a > b { a } else { b }
+    }
+    std.f32.sqrt(
+        corner[0] * corner[0] + corner[1] * corner[1] + corner[2] * corner[2],
+    )
+}
+
+priv fn models_mdl_bounds(m: Mdl) -> ([f32; 3], [f32; 3]) {
+    let mins = [1.0e30f32; 3]
+    let maxs = [-1.0e30f32; 3]
+    let found = false
+    for fi in 0..m.frames.len() {
+        for pi in 0..m.frames[fi].poses.len() {
+            let bmin = m.frames[fi].poses[pi].bboxmin
+            let bmax = m.frames[fi].poses[pi].bboxmax
+            for k in 0..3u64 {
+                let raw_lo = bmin.v[k].to_f32() * m.scale[k] + m.scale_origin[k]
+                let raw_hi = bmax.v[k].to_f32() * m.scale[k] + m.scale_origin[k]
+                let lo = if raw_lo < raw_hi { raw_lo } else { raw_hi }
+                let hi = if raw_lo < raw_hi { raw_hi } else { raw_lo }
+                if lo < mins[k] {
+                    mins[k] = lo
+                }
+                if hi > maxs[k] {
+                    maxs[k] = hi
+                }
+            }
+            found = true
+        }
+    }
+    if !found {
+        return ([-16.0, -16.0, -16.0], [16.0, 16.0, 16.0])
+    }
+    (mins, maxs)
+}
+
+priv fn models_has_suffix(name: str, ext: str) -> bool {
+    if name.len() < ext.len() {
+        return false
+    }
+    let start = name.len() - ext.len()
+    for i in 0..ext.len() {
+        let c = name.byte(start + i)
+        let lc = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+        if lc != ext.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ModelStore.models_add(mut s: ModelStore, name: str, info: ModelInfo, handle: ModelHandle) -> ModelId {
+    let id = (s.infos.len() + 1).to_u32()
+    s.infos.push(info)
+    s.handles.push(handle)
+    s.names.push(name.clone())
+    s.by_name.insert(name.clone(), id)
+    s.model_version += 1
+    id
+}
+
+priv fn ModelStore.models_placeholder(mut s: ModelStore, name: str) -> ModelId {
+    let mins = [-16.0f32, -16.0, -16.0]
+    let maxs = [16.0f32, 16.0, 16.0]
+    let info = ModelInfo {
+        kind: 0,
+        mins,
+        maxs,
+        radius: models_radius_from_bounds(mins, maxs),
+        flags: 0,
+        numframes: 0,
+        synctype: 0,
+    }
+    s.models_add(name, info, ModelHandle.None)
+}
+
+/// Registers the BSP's submodels as brush handles (`*0` = world, `*N` =
+/// submodel N). Returns (world id, ids indexed by submodel number).
+pub fn ModelStore.load_brush_world(mut s: ModelStore, bsp: Bsp) -> (ModelId, Vec<ModelId>) {
+    let ids: Vec<ModelId> = Vec.with_capacity(bsp.submodels.len())
+    let world_id: ModelId = 0
+    for i in 0..bsp.submodels.len() {
+        let sm = bsp.submodels[i]
+        let mins = sm.mins
+        let maxs = sm.maxs
+        let info = ModelInfo {
+            kind: 1,
+            mins,
+            maxs,
+            radius: models_radius_from_bounds(mins, maxs),
+            flags: 0,
+            numframes: 2,
+            synctype: 0,
+        }
+        let nm = ""
+        nm.push("*")
+        nm.push_u64(i)
+        let id = s.models_add(nm, info, ModelHandle.Brush { submodel: i.to_u16() })
+        if i == 0 {
+            world_id = id
+        }
+        ids.push(id)
+    }
+    s.world_submodels.clear()
+    for k in 0..ids.len() {
+        s.world_submodels.push(ids[k])
+    }
+    (world_id, ids)
+}
+
+/// Loads `*N`, `*.mdl`, `*.spr`, or returns a cached id for the same name.
+/// Never fails: missing or unparseable data becomes a kind-0 placeholder and
+/// logs a warning via Stdio.eprintln. Uses Fs.open_file (not load_hunk_file)
+/// so the 4 MB hunk arena is not consumed by model loads.
+pub fn ModelStore.load_named(mut s: ModelStore, mut fs: Fs, name: str) -> ModelId needs { std.sys.Fs, std.sys.Stdio } {
+    match s.by_name.lookup_str(name) {
+        .Some(id) => return id,
+        .None => {}
+    }
+
+    if name.len() > 0 && name.byte(0) == '*' {
+        let rest = name[1..]
+        let n = std.num.parse_u64(rest) ?? std.u64.MAX
+        if n < s.world_submodels.len() {
+            return s.world_submodels[n]
+        }
+        std.sys.Stdio.eprintln("q1fs: no brush submodel for $name")
+        return s.models_placeholder(name)
+    }
+
+    if models_has_suffix(name, ".mdl") {
+        let opened = fs.open_file(name) catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some(data) = opened else {
+            std.sys.Stdio.eprintln("q1fs: model file missing: $name")
+            return s.models_placeholder(name)
+        }
+        if data.len() == 0 {
+            std.sys.Stdio.eprintln("q1fs: model file missing: $name")
+            return s.models_placeholder(name)
+        }
+        let parsed: Option<Mdl> = try {
+            let m = Mdl.parse(std.bytes.Bytes.from_vec(move data))?
+            .Some(m)
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("q1fs: model parse failed: $name (${e})")
+                .None
+            }
+        }
+        match parsed {
+            .Some(m) => {
+                let bounds = models_mdl_bounds(m)
+                let mins = bounds.0
+                let maxs = bounds.1
+                let radius = if m.boundingradius > 0.0 {
+                    m.boundingradius
+                } else {
+                    models_radius_from_bounds(mins, maxs)
+                }
+                let info = ModelInfo {
+                    kind: 2,
+                    mins,
+                    maxs,
+                    radius,
+                    flags: m.flags.to_u32(),
+                    numframes: m.numframes.to_u32(),
+                    synctype: m.synctype.to_i64(),
+                }
+                let idx = s.aliases.len().to_u32()
+                s.aliases.push(m)
+                return s.models_add(name, info, ModelHandle.Alias { index: idx })
+            }
+            .None => return s.models_placeholder(name),
+        }
+    }
+
+    if models_has_suffix(name, ".spr") {
+        let opened = fs.open_file(name) catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some(data) = opened else {
+            std.sys.Stdio.eprintln("q1fs: model file missing: $name")
+            return s.models_placeholder(name)
+        }
+        if data.len() == 0 {
+            std.sys.Stdio.eprintln("q1fs: sprite file missing: $name")
+            return s.models_placeholder(name)
+        }
+        let parsed: Option<Spr> = try {
+            let sp = Spr.parse(std.bytes.Bytes.from_vec(move data))?
+            .Some(sp)
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("q1fs: sprite parse failed: $name (${e})")
+                .None
+            }
+        }
+        match parsed {
+            .Some(sp) => {
+                let hw = (sp.width / 2).to_f32()
+                let hh = (sp.height / 2).to_f32()
+                let mins = [-hw, -hw, -hh]
+                let maxs = [hw, hw, hh]
+                let radius = if sp.boundingradius > 0.0 {
+                    sp.boundingradius
+                } else {
+                    models_radius_from_bounds(mins, maxs)
+                }
+                let info = ModelInfo {
+                    kind: 3,
+                    mins,
+                    maxs,
+                    radius,
+                    flags: 0,
+                    numframes: sp.numframes.to_u32(),
+                    synctype: sp.synctype.to_i64(),
+                }
+                let idx = s.sprites.len().to_u32()
+                s.sprites.push(sp)
+                return s.models_add(name, info, ModelHandle.Sprite { index: idx })
+            }
+            .None => return s.models_placeholder(name),
+        }
+    }
+
+    std.sys.Stdio.eprintln("q1fs: unknown model type: $name")
+    s.models_placeholder(name)
+}
+
+pub fn ModelStore.info(s: ModelStore, id: ModelId) -> ModelInfo {
+    if id == 0 || id.to_u64() > s.infos.len() {
+        return ModelInfo {
+            kind: 0,
+            mins: [0.0, 0.0, 0.0],
+            maxs: [0.0, 0.0, 0.0],
+            radius: 0.0,
+            flags: 0,
+            numframes: 0,
+            synctype: 0,
+        }
+    }
+    s.infos[(id - 1).to_u64()]
+}
+
+pub fn ModelStore.handle(s: ModelStore, id: ModelId) -> ModelHandle {
+    if id == 0 || id.to_u64() > s.handles.len() {
+        return .None
+    }
+    s.handles[(id - 1).to_u64()]
+}
+
+pub fn ModelStore.alias(s: ModelStore, id: ModelId) -> Option<view Mdl> {
+    if id == 0 || id.to_u64() > s.handles.len() {
+        return .None
+    }
+    match s.handles[(id - 1).to_u64()] {
+        .Alias { index } => {
+            let idx = index.to_u64()
+            if idx >= s.aliases.len() {
+                return .None
+            }
+            s.aliases.get_view(idx)
+        }
+        _ => .None,
+    }
+}
+
+pub fn ModelStore.sprite(s: ModelStore, id: ModelId) -> Option<view Spr> {
+    if id == 0 || id.to_u64() > s.handles.len() {
+        return .None
+    }
+    match s.handles[(id - 1).to_u64()] {
+        .Sprite { index } => {
+            let idx = index.to_u64()
+            if idx >= s.sprites.len() {
+                return .None
+            }
+            s.sprites.get_view(idx)
+        }
+        _ => .None,
+    }
+}
+
+pub fn ModelStore.version(s: ModelStore) -> u64 {
+    s.model_version
+}
+
+pub fn ModelStore.count(s: ModelStore) -> u64 {
+    s.infos.len()
+}
+
+pub fn ModelStore.name_of(s: ModelStore, id: ModelId) -> str {
+    if id == 0 || id.to_u64() > s.names.len() {
+        return ""
+    }
+    s.names[(id - 1).to_u64()].clone()
+}

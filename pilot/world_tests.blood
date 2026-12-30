@@ -293,3 +293,71 @@ test "lightofs -1 makes a styled face white" {
     assert v[0].r == 255 && v[0].g == 255 && v[0].b == 255
     assert v[2].r == 255 && v[2].g == 255 && v[2].b == 255
 }
+
+test "submodel batches reuse world textures and face ranges" {
+    let bsp = Bsp.parse(std.bytes.Bytes.from_vec(wt_quad_bsp()))?
+    // wt_quad_bsp has no LUMP_MODELS; attach synthetic submodels over the
+    // two existing faces (face 0 quad -> texa, face 1 triangle -> texb).
+    bsp.submodels.push(BspSubmodel {
+        mins: [0.0, 0.0, 0.0],
+        maxs: [16.0, 16.0, 16.0],
+        origin: [0.0, 0.0, 0.0],
+        headnode: [0, 0, 0, 0],
+        visleafs: 0,
+        firstface: 0,
+        numfaces: 2,
+    })
+    bsp.submodels.push(BspSubmodel {
+        mins: [0.0, 0.0, 0.0],
+        maxs: [16.0, 16.0, 0.0],
+        origin: [0.0, 0.0, 0.0],
+        headnode: [0, 0, 0, 0],
+        visleafs: 0,
+        firstface: 0,
+        numfaces: 1,
+    })
+    bsp.submodels.push(BspSubmodel {
+        mins: [16.0, 0.0, 0.0],
+        maxs: [16.0, 16.0, 0.0],
+        origin: [0.0, 0.0, 0.0],
+        headnode: [0, 0, 0, 0],
+        visleafs: 0,
+        firstface: 1,
+        numfaces: 1,
+    })
+    bsp.submodels.push(BspSubmodel {
+        mins: [0.0, 0.0, 0.0],
+        maxs: [0.0, 0.0, 0.0],
+        origin: [0.0, 0.0, 0.0],
+        headnode: [0, 0, 0, 0],
+        visleafs: 0,
+        firstface: 0,
+        numfaces: 0,
+    })
+
+    let pal = wt_palette()?
+    let world = build_world(bsp, pal)
+    assert world.textures.len() == 2
+    assert world.batches.len() == 2
+    assert world.submodels.len() == 4
+
+    // submodel 0 duplicates the whole world face range.
+    assert world.submodels[0].batches.len() == 2
+    assert world.submodels[0].batches[0].vertices.len() == 6
+    assert world.submodels[0].batches[1].vertices.len() == 3
+
+    // submodel 1: face 0 only -> texa batch, 6 vertices.
+    assert world.submodels[1].batches.len() == 1
+    assert world.submodels[1].batches[0].texture == 0
+    assert world.submodels[1].batches[0].vertices.len() == 6
+    assert world.submodels[1].batches[0].vertices[1].u == 1.0
+
+    // submodel 2: face 1 only -> texb batch, same texture index base (1).
+    assert world.submodels[2].batches.len() == 1
+    assert world.submodels[2].batches[0].texture == 1
+    assert world.submodels[2].batches[0].vertices.len() == 3
+    assert world.textures[1].name == "texb"
+
+    // submodel 3: zero faces -> empty batches.
+    assert world.submodels[3].batches.len() == 0
+}

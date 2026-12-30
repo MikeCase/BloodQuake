@@ -1,0 +1,189 @@
+namespace q1fs
+
+// ModelStore tests. Reuses mdt_single()/spt_sprite() synthetic fixtures from
+// mdl_tests.blood / spr_tests.blood and a minimal Bsp value for submodels.
+
+priv fn mst_submodel(mins: [f32; 3], maxs: [f32; 3], firstface: i32, numfaces: i32) -> BspSubmodel {
+    BspSubmodel {
+        mins,
+        maxs,
+        origin: [0.0, 0.0, 0.0],
+        headnode: [0, 0, 0, 0],
+        visleafs: 0,
+        firstface,
+        numfaces,
+    }
+}
+
+priv fn mst_bsp() -> Bsp {
+    let submodels: Vec<BspSubmodel> = []
+    submodels.push(mst_submodel([-100.0, -100.0, -50.0], [100.0, 100.0, 50.0], 0, 0))
+    submodels.push(mst_submodel([-8.0, -9.0, -10.0], [12.0, 13.0, 14.0], 0, 0))
+    submodels.push(mst_submodel([0.0, 0.0, 0.0], [4.0, 4.0, 4.0], 0, 0))
+    Bsp {
+        version: 29,
+        lumps: [BspLump { fileofs: 0, filelen: 0 }; 15],
+        planes: [],
+        vertices: [],
+        edges: [],
+        surfedges: [],
+        faces: [],
+        texinfos: [],
+        textures: [],
+        anim: [],
+        lightdata: [],
+        entities: "",
+        nodes: [],
+        leafs: [],
+        clipnodes: [],
+        submodels,
+        marksurfaces: [],
+    }
+}
+
+test "ModelStore brush world registers submodels and *N resolves" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let store = ModelStore.new()
+        assert ModelStore.count(store) == 0
+        assert ModelStore.version(store) == 0
+        assert ModelStore.handle(store, 0) is .None
+        assert ModelStore.info(store, 0).kind == 0
+
+        let res = store.load_brush_world(mst_bsp())
+        let world_id = res.0
+        let ids = res.1
+        assert world_id != 0
+        assert ids.len() == 3
+        assert ids[0] == world_id
+        assert ModelStore.count(store) == 3
+        assert ModelStore.version(store) == 3
+        assert ModelStore.name_of(store, world_id) == "*0"
+        assert ModelStore.name_of(store, ids[1]) == "*1"
+        assert ModelStore.name_of(store, ids[2]) == "*2"
+
+        let i0 = ModelStore.info(store, ids[0])
+        assert i0.kind == 1
+        assert i0.mins[0] == -100.0 && i0.maxs[2] == 50.0
+        assert i0.radius == 150.0
+        assert i0.flags == 0 && i0.numframes == 2 && i0.synctype == 0
+        assert ModelStore.handle(store, ids[0]) == ModelHandle.Brush { submodel: 0 }
+        assert ModelStore.handle(store, ids[1]) == ModelHandle.Brush { submodel: 1 }
+
+        let i1 = ModelStore.info(store, ids[1])
+        assert i1.kind == 1
+        assert i1.mins[0] == -8.0 && i1.maxs[2] == 14.0
+        assert i1.radius > 22.5 && i1.radius < 22.6
+        let i2 = ModelStore.info(store, ids[2])
+        assert i2.radius > 6.9 && i2.radius < 7.0
+
+        let fs = Fs.new(1024)
+        let s1 = store.load_named(mut fs, "*1")
+        assert s1 == ids[1]
+        assert ModelStore.version(store) == 3
+        assert ModelStore.count(store) == 3
+
+        // Missing submodel -> placeholder, version bumps.
+        let s9 = store.load_named(mut fs, "*9")
+        assert s9 != 0 && s9 != ids[0] && s9 != ids[1] && s9 != ids[2]
+        assert ModelStore.count(store) == 4
+        assert ModelStore.version(store) == 4
+        assert ModelStore.info(store, s9).kind == 0
+        assert ModelStore.handle(store, s9) is .None
+        assert ModelStore.name_of(store, s9) == "*9"
+    }
+}
+
+test "ModelStore load_named loads MDL/SPR, dedupes, placeholders and leaves hunk alone" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/m/progs")?
+        std.sys.Fs.write("/m/progs/test.mdl", mdt_single())?
+        std.sys.Fs.write("/m/progs/test.spr", spt_sprite())?
+        std.sys.Fs.write("/m/progs/bad.mdl", [1, 2, 3, 4])?
+
+        let fs = Fs.new(1024)
+        fs.add_game_dir("/m")?
+        fs.set_registered(true)
+        let low_before = fs.hunk_low_mark()
+        let high_before = fs.hunk_high_used()
+
+        let store = ModelStore.new()
+        let mdl_id = store.load_named(mut fs, "progs/test.mdl")
+        assert mdl_id != 0
+        assert ModelStore.count(store) == 1
+        assert ModelStore.version(store) == 1
+        assert ModelStore.name_of(store, mdl_id) == "progs/test.mdl"
+        let mi = ModelStore.info(store, mdl_id)
+        assert mi.kind == 2
+        // mdt_single: scale (2,3,4), origin (1,1,1), frame bbox (1,2,3)-(4,5,6)
+        assert mi.mins[0] == 3.0 && mi.mins[1] == 7.0 && mi.mins[2] == 13.0
+        assert mi.maxs[0] == 9.0 && mi.maxs[1] == 16.0 && mi.maxs[2] == 25.0
+        assert mi.radius == 10.0 // header boundingradius
+        assert mi.flags == 0 && mi.numframes == 1 && mi.synctype == 0
+        assert ModelStore.handle(store, mdl_id) == ModelHandle.Alias { index: 0 }
+        assert ModelStore.alias(store, mdl_id).is_some()
+
+        // Same name -> same id, no version bump.
+        let mdl_again = store.load_named(mut fs, "progs/test.mdl")
+        assert mdl_again == mdl_id
+        assert ModelStore.count(store) == 1
+        assert ModelStore.version(store) == 1
+
+        let spr_id = store.load_named(mut fs, "progs/test.spr")
+        assert spr_id != 0 && spr_id != mdl_id
+        assert ModelStore.count(store) == 2
+        assert ModelStore.version(store) == 2
+        let si = ModelStore.info(store, spr_id)
+        assert si.kind == 3
+        assert si.mins[0] == -2.0 && si.mins[1] == -2.0 && si.mins[2] == -2.0
+        assert si.maxs[0] == 2.0 && si.maxs[1] == 2.0 && si.maxs[2] == 2.0
+        assert si.radius == 12.5 // header boundingradius
+        assert si.flags == 0 && si.numframes == 2 && si.synctype == 0
+        assert ModelStore.handle(store, spr_id) == ModelHandle.Sprite { index: 0 }
+        assert ModelStore.sprite(store, spr_id).is_some()
+        assert ModelStore.alias(store, spr_id).is_none()
+        assert ModelStore.sprite(store, mdl_id).is_none()
+
+        // Unparseable file -> placeholder, version bumps; cached on retry.
+        let bad_id = store.load_named(mut fs, "progs/bad.mdl")
+        assert bad_id != 0 && bad_id != mdl_id && bad_id != spr_id
+        assert ModelStore.count(store) == 3
+        assert ModelStore.version(store) == 3
+        let bi = ModelStore.info(store, bad_id)
+        assert bi.kind == 0
+        assert bi.mins[0] == -16.0 && bi.maxs[2] == 16.0
+        assert ModelStore.handle(store, bad_id) is .None
+        assert ModelStore.alias(store, bad_id).is_none()
+        let bad_again = store.load_named(mut fs, "progs/bad.mdl")
+        assert bad_again == bad_id
+        assert ModelStore.count(store) == 3
+        assert ModelStore.version(store) == 3
+
+        // Missing file -> placeholder, cached.
+        let miss_id = store.load_named(mut fs, "progs/nope.mdl")
+        assert miss_id != 0
+        assert ModelStore.count(store) == 4
+        assert ModelStore.version(store) == 4
+        assert ModelStore.info(store, miss_id).kind == 0
+        assert ModelStore.handle(store, miss_id) is .None
+        let miss_again = store.load_named(mut fs, "progs/nope.mdl")
+        assert miss_again == miss_id
+        assert ModelStore.count(store) == 4
+        assert ModelStore.version(store) == 4
+
+        // Unknown extension -> placeholder.
+        let unk_id = store.load_named(mut fs, "progs/readme.txt")
+        assert unk_id != 0
+        assert ModelStore.count(store) == 5
+        assert ModelStore.version(store) == 5
+        assert ModelStore.info(store, unk_id).kind == 0
+
+        // Out-of-range id.
+        assert ModelStore.info(store, 999).kind == 0
+        assert ModelStore.handle(store, 999) is .None
+        assert ModelStore.name_of(store, 999) == ""
+
+        // Missing/parse failures and model loads must not allocate from hunk.
+        assert fs.hunk_low_mark() == low_before
+        assert fs.hunk_high_used() == high_before
+    }
+}
