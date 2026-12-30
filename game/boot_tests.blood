@@ -220,11 +220,15 @@ test "bq boot e1m1: snapshot and world queries" {
 
         // e1m1 drawables at skill 1: 29 brush submodel entities (doors,
         // buttons, plats), 29 alias models (monsters, armor, weapons) and 20
-        // maps/b_*.bsp pickups (placeholder models in ModelStore).
+        // maps/b_*.bsp pickups (kind-4 BspModel from the loaded palette).
         assert snap.entities.len() == 78
         assert t_bq_snap_count_model(game.srv, snap, "progs/soldier.mdl") == 18
         assert t_bq_snap_count_model(game.srv, snap, "progs/dog.mdl") == 5
         assert t_bq_snap_count_model(game.srv, snap, "maps/b_bh10.bsp") == 7
+        let bh_slot = game.srv.find_model_slot("maps/b_bh10.bsp") ?? 0u64
+        let bh_id = game.srv.model_for_modelindex(bh_slot)
+        assert game.srv.models.info(bh_id).kind == 4
+        assert game.srv.models.info(bh_id).maxs[2] == 15.0
         assert t_bq_snap_count_model(game.srv, snap, "*1") == 1
         assert t_bq_snap_count_model(game.srv, snap, "progs/v_shot.mdl") == 0
         assert t_bq_snap_count_model(game.srv, snap, "progs/player.mdl") == 0

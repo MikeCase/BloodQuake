@@ -364,6 +364,7 @@ pub fn bq_exec(mut vm: q1qc.Vm, mut srv: Server, func: u64, self_ed: u64, other_
             false
         }
     }
+    resolve_sound_origins(vm, mut srv)
     ok
 }
 
@@ -487,11 +488,31 @@ pub fn bq_impact(mut vm: q1qc.Vm, mut srv: Server, e1: u64, e2: u64) {
     }
 }
 
-/// SV_StartSound for the server-side physics sounds (h2ohit1, dland2).
+/// SV_StartSound for the server-side physics sounds (h2ohit1, dland2):
+/// fx log line plus a SoundEvent resolved like HostOps.sound (origin filled
+/// by resolve_sound_origins after the execute / at end of step).
 pub fn bq_emit_sound(mut srv: Server, ed: u64, channel: u64, sample: str, volume: u64, attn: f32) {
     srv.stats.sound_requests += 1
     let line = "sound: edict=${ed} chan=${channel} sample=${sample} vol=${volume} attn=${attn}"
     srv.fx.push(line)
+    match srv.find_sound_slot(sample) {
+        .Some(idx) => {
+            let ev = srv.sounds.len()
+            srv.sounds.push(SoundEvent {
+                sound: idx.to_u32()
+                origin: [0.0, 0.0, 0.0]
+                volume: volume.to_f32() / 255.0
+                attenuation: attn
+                ambient: false
+                channel: channel.to_u32()
+                ent: ed.to_u32()
+            })
+            srv.unresolved_sounds.push(ev)
+        }
+        .None => {
+            srv.stats.unknown_sounds += 1
+        }
+    }
 }
 
 //=============================================================================

@@ -30,6 +30,22 @@ pub struct Cmd {
     pub view_angles: [f32; 3]
 }
 
+/// One sound emitted during a server frame (HostOps.sound / ambientsound).
+/// `sound` indexes `Server.sound_precache` / `Server.sound_data`. `volume` is
+/// 0..1 (C volume/255 for sound(); ambient passes the QC float as-is).
+/// `attenuation` is the C value: 0..4 for sound(), as passed for ambient
+/// (usually ATTN_STATIC = 3). `ent` is the emitting edict (0 for ambient).
+@derive(Copy)
+pub struct SoundEvent {
+    pub sound: u32
+    pub origin: [f32; 3]
+    pub volume: f32
+    pub attenuation: f32
+    pub ambient: bool
+    pub channel: u32
+    pub ent: u32
+}
+
 pub struct Snapshot {
     pub entities: Vec<RenderEntity>
     pub view: ViewState
@@ -38,6 +54,10 @@ pub struct Snapshot {
     pub health: f32
     pub currentammo: f32
     pub weapon: f32
+    /// Player edict armorvalue / items bitmask / weaponframe (HUD + viewmodel).
+    pub armor: f32
+    pub items: f32
+    pub weaponframe: f32
 }
 
 pub fn ViewState.zero() -> ViewState {
@@ -64,5 +84,8 @@ pub fn Snapshot.empty() -> Snapshot {
         health: 0.0
         currentammo: 0.0
         weapon: 0.0
+        armor: 0.0
+        items: 0.0
+        weaponframe: 0.0
     }
 }

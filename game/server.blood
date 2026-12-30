@@ -178,6 +178,9 @@ pub struct Stats {
     pub checkclients: u64 = 0
     pub makestatics: u64 = 0
     pub water_hits: u64 = 0
+    pub sounds_loaded: u64 = 0
+    pub sounds_missing: u64 = 0
+    pub unknown_sounds: u64 = 0
 }
 
 /// Model queued by HostOps.precache (loaded in flush_pending).
@@ -204,6 +207,21 @@ pub struct Server {
     pub model_precache: Vec<str>
     pub model_ids: Vec<q1fs.ModelId>
     pub sound_precache: Vec<str>
+    /// Raw WAV file bytes parallel to sound_precache (empty when the file is
+    /// missing from the paks). Filled by flush_sounds at boot.
+    pub sound_data: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    /// Sound indices queued by precache() for flush_sounds.
+    pub pending_sounds: Vec<u64> = Vec.new<u64>()
+    /// SoundEvents emitted this frame; cleared at the START of Game.step and
+    /// read by the engine after step. Ambient events from boot exist until the
+    /// first step clears them.
+    pub sounds: Vec<SoundEvent> = Vec.new<SoundEvent>()
+    /// SoundEvent indices whose edict origin still has to be read from the VM
+    /// (HostOps.sound has no Vm handle); drained by resolve_sound_origins after
+    /// each execute.
+    pub unresolved_sounds: Vec<u64> = Vec.new<u64>()
+    /// Names already logged as "sound: no precache" (log once).
+    pub missing_sounds_logged: Vec<str> = Vec.new<str>()
     /// Level name (e.g. "e1m1"), the global `mapname`.
     pub map_name: str
     /// "maps/<name>.bsp", model_precache[0].
@@ -274,9 +292,73 @@ pub fn Server.has_model(s: Server, name: str) -> bool {
     }
 }
 
+/// Sound precache slot of `name` (exact byte match), or None.
+pub fn Server.find_sound_slot(s: Server, name: str) -> Option<u64> {
+    for i in 0..s.sound_precache.len() {
+        if s.sound_precache[i] == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Engine helper: take and clear the pending changelevel map name.
+pub fn Server.take_pending_changelevel(mut s: Server) -> Option<str> {
+    let cur = match s.pending_changelevel {
+        .Some(v) => .Some(v.clone()),
+        .None => .None,
+    }
+    s.pending_changelevel = .None
+    cur
+}
+
+/// Read sound/<name> for every pending sound into sound_data (empty Vec and
+/// sounds_missing when absent). Needs std.sys.Fs; call from the boot driver.
+pub fn Server.flush_sounds(mut s: Server) needs { std.sys.Fs } {
+    let n = s.pending_sounds.len()
+    for i in 0..n {
+        let idx = s.pending_sounds[i]
+        if idx < s.sound_precache.len() {
+            let name = s.sound_precache[idx].clone()
+            let path = "sound/"
+            path.push(name)
+            let got = s.fs.open_file(path) catch {
+                std.sys.IoError { .. } => .None,
+            }
+            match got {
+                .Some(bytes) => {
+                    s.sound_data[idx] = bytes
+                    s.stats.sounds_loaded += 1
+                }
+                .None => {
+                    s.stats.sounds_missing += 1
+                }
+            }
+        }
+    }
+    s.pending_sounds.clear()
+}
+
+/// Resolve edict origins for queued sound events (HostOps.sound has no Vm
+/// handle, so the driver fills origin right after the execute returns).
+pub fn resolve_sound_origins(vm: q1qc.Vm, mut s: Server) {
+    let n = s.unresolved_sounds.len()
+    for i in 0..n {
+        let ev = s.unresolved_sounds[i]
+        if ev < s.sounds.len() {
+            let ent = s.sounds[ev].ent.to_u64()
+            if ent != 0 && ent < vm.max_edicts && !vm.is_free(ent) {
+                s.sounds[ev].origin = bq_ev(vm, ent, s.fields.origin)
+            }
+        }
+    }
+    s.unresolved_sounds.clear()
+}
+
 /// Drain queued precache loads. Needs std.sys.Fs/Stdio because
 /// ModelStore.load_named does; call from the driver, never a HostOps method.
 pub fn Server.flush_models(mut s: Server) needs { std.sys.Fs, std.sys.Stdio } {
+    s.flush_sounds()
     let n = s.pending_models.len()
     for i in 0..n {
         let slot = s.pending_models[i].slot
@@ -303,13 +385,27 @@ pub fn flush_pending(mut v: q1qc.Vm, mut s: Server) needs { std.sys.Fs, std.sys.
         let mins = [info.mins[0], info.mins[1], info.mins[2]]
         let maxs = [info.maxs[0], info.maxs[1], info.maxs[2]]
         let size = [maxs[0] - mins[0], maxs[1] - mins[1], maxs[2] - mins[2]]
-        let _ = v.set_edict_vec(ed, s.fields.mins, bq_vec(mins)) ?? ()
-        let _ = v.set_edict_vec(ed, s.fields.maxs, bq_vec(maxs)) ?? ()
-        let _ = v.set_edict_vec(ed, s.fields.size, bq_vec(size)) ?? ()
-        s.stats.bounds_applied += 1
-        bq_link_edict(mut v, mut s, ed, false)
+        // Deferred setmodel bounds must not clobber a later QC setsize() in
+        // the same spawn: while the model was pending, setmodel wrote the
+        // zero ModelInfo(0) box, so if mins/maxs/size are no longer all zero
+        // the scriptor replaced them (setsize) and its box wins (C loads the
+        // model inside precache, so setmodel is immediate there).
+        let cur_min = bq_ev(v, ed, s.fields.mins)
+        let cur_max = bq_ev(v, ed, s.fields.maxs)
+        let cur_size = bq_ev(v, ed, s.fields.size)
+        let untouched = cur_min[0] == 0.0 && cur_min[1] == 0.0 && cur_min[2] == 0.0
+            && cur_max[0] == 0.0 && cur_max[1] == 0.0 && cur_max[2] == 0.0
+            && cur_size[0] == 0.0 && cur_size[1] == 0.0 && cur_size[2] == 0.0
+        if untouched {
+            let _ = v.set_edict_vec(ed, s.fields.mins, bq_vec(mins)) ?? ()
+            let _ = v.set_edict_vec(ed, s.fields.maxs, bq_vec(maxs)) ?? ()
+            let _ = v.set_edict_vec(ed, s.fields.size, bq_vec(size)) ?? ()
+            s.stats.bounds_applied += 1
+            bq_link_edict(mut v, mut s, ed, false)
+        }
     }
     s.pending_setmodels.clear()
+    resolve_sound_origins(v, mut s)
 }
 
 //=============================================================================
@@ -354,6 +450,23 @@ pub fn Server.pointcontents(mut h: Server, point: q1qc.Vec3) -> f32 {
 // HostOps for Server
 //=============================================================================
 
+/// Log "sound: no precache: <name>" once per unique name.
+priv fn bq_log_missing_sound(mut h: Server, sample: str) {
+    let found = for i in 0..h.missing_sounds_logged.len() {
+        if h.missing_sounds_logged[i] == sample {
+            break true
+        }
+    } else {
+        false
+    }
+    if !found {
+        h.missing_sounds_logged.push(sample.clone())
+        let line = "sound: no precache: "
+        line.push(sample)
+        h.fx.push(line)
+    }
+}
+
 impl q1qc.HostOps for Server {
     fn print(mut h: Server, kind: u64, client: u64, text: str) {
         let _ = kind
@@ -372,6 +485,25 @@ impl q1qc.HostOps for Server {
         h.stats.sound_requests += 1
         let line = "sound: edict=${edict} chan=${channel} sample=${sample} vol=${volume} attn=${attenuation}"
         h.fx.push(line)
+        match h.find_sound_slot(sample) {
+            .Some(idx) => {
+                let ev = h.sounds.len()
+                h.sounds.push(SoundEvent {
+                    sound: idx.to_u32()
+                    origin: [0.0, 0.0, 0.0]
+                    volume: volume.to_f32() / 255.0
+                    attenuation
+                    ambient: false
+                    channel: channel.to_u32()
+                    ent: edict.to_u32()
+                })
+                h.unresolved_sounds.push(ev)
+            }
+            .None => {
+                h.stats.unknown_sounds += 1
+                bq_log_missing_sound(mut h, sample)
+            }
+        }
     }
 
     fn particle(mut h: Server, origin: q1qc.Vec3, dir: q1qc.Vec3, color: f32, count: f32) {
@@ -384,6 +516,23 @@ impl q1qc.HostOps for Server {
         h.stats.ambient_requests += 1
         let line = "ambient: pos=${pos.x},${pos.y},${pos.z} sample=${sample} vol=${volume} attn=${attenuation}"
         h.fx.push(line)
+        match h.find_sound_slot(sample) {
+            .Some(idx) => {
+                h.sounds.push(SoundEvent {
+                    sound: idx.to_u32()
+                    origin: [pos.x, pos.y, pos.z]
+                    volume
+                    attenuation
+                    ambient: true
+                    channel: 0
+                    ent: 0
+                })
+            }
+            .None => {
+                h.stats.unknown_sounds += 1
+                bq_log_missing_sound(mut h, sample)
+            }
+        }
     }
 
     fn lightstyle(mut h: Server, style: u64, value: str) {
@@ -438,7 +587,10 @@ impl q1qc.HostOps for Server {
             h.pending_models.push(PendingModel { slot, name: name.clone() })
         } else if kind == q1qc.PRECACHE_SOUND {
             h.stats.precache_sounds += 1
+            let idx = h.sound_precache.len()
             h.sound_precache.push(name.clone())
+            h.sound_data.push(Vec.new<u8>())
+            h.pending_sounds.push(idx)
         }
     }
 
@@ -530,10 +682,14 @@ impl q1qc.HostOps for Server {
 
     fn changelevel(mut h: Server, level: str) {
         h.stats.changelevel_requests += 1
+        // Normalize to the bare map name ("maps/e1m2.bsp" / "e1m2.bsp" ->
+        // "e1m2", "start" stays "start"; maps/start.bsp exists).
+        let norm = level_name_for(level)
+        let chosen = if norm.len() > 0 { norm } else { level.clone() }
         let line = "changelevel: "
-        line.push(level)
+        line.push(chosen)
         h.fx.push(line)
-        h.pending_changelevel = .Some(level.clone())
+        h.pending_changelevel = .Some(chosen)
     }
 
     fn makestatic(mut h: Server, mut v: q1qc.Vm, modelindex: u64, frame: u64, colormap: u64, skin: u64, origin: q1qc.Vec3, angles: q1qc.Vec3) {

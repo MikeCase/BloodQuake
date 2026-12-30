@@ -423,12 +423,40 @@ pub fn spawn_player(mut vm: q1qc.Vm, mut srv: Server) needs { std.sys.Fs, std.sy
 // load_game — the whole boot
 //=============================================================================
 
+/// Boot e1m1-style at default skill 1 (menu / `map` command default).
 pub fn load_game(target: str, map_name: str) -> Game needs { std.sys.Fs, std.sys.Stdio } fails { q1fs.FsError, q1fs.HunkError, q1fs.BspError, q1qc.ProgsError, q1qc.VmError, std.sys.IoError, FieldsError, LoadError } {
+    load_game_skill(target, map_name, 1)?
+}
+
+/// Boot at an explicit skill 0..3 (clamped/rounded like SV_SpawnServer:
+/// `current_skill = clamp(int(skill + 0.5), 0, 3)`, cvar skill set to it).
+/// Affects ED_LoadFromFile's NOT_EASY/NOT_MEDIUM/NOT_HARD spawnflag filter.
+pub fn load_game_skill(target: str, map_name: str, skill: i32) -> Game needs { std.sys.Fs, std.sys.Stdio } fails { q1fs.FsError, q1fs.HunkError, q1fs.BspError, q1qc.ProgsError, q1qc.VmError, std.sys.IoError, FieldsError, LoadError } {
     let fs = open_fs(target)?
     if fs.num_packs() == 0 {
         fail LoadError.NoPacks
     }
     let models = q1fs.ModelStore.new()
+    // Palette for standalone BSP pickup models (maps/b_*.bsp): WinQuake
+    // loads gfx/palette.lmp at startup and passes it to Mod_LoadBrushModel.
+    // Must be set before models.load_named runs during entity spawn.
+    let pal_maybe: Option<q1fs.Palette> = match fs.open_file("gfx/palette.lmp")? {
+        .Some(pb) => try {
+            .Some(q1fs.Palette.parse(pb.view_of())?)
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("bqgame: palette parse failed: ${e}")
+                .None
+            }
+        }
+        .None => .None
+    }
+    match pal_maybe {
+        .Some(p) => models.set_palette(p)
+        .None => {
+            std.sys.Stdio.eprintln("bqgame: gfx/palette.lmp missing; BSP pickup models stay placeholders")
+        }
+    }
 
     let map_path = map_file_for(map_name)
     let level = level_name_for(map_name)
@@ -452,6 +480,7 @@ pub fn load_game(target: str, map_name: str) -> Game needs { std.sys.Fs, std.sys
 
     // SV_SpawnServer: coop forces deathmatch 0; skill is rounded and clamped.
     let cvars = Cvars.new()
+    cvars.skill = skill.to_f32()
     if cvars.coop != 0.0 {
         cvars.deathmatch = 0.0
     }
@@ -557,7 +586,8 @@ priv fn bq_u32_of(x: f32) -> u32 {
 ///   - view: player origin + view_ofs, angles = v_angle + punchangle;
 ///   - viewmodel: player `weaponmodel` string mapped through model_precache,
 ///     frame = weaponframe;
-///   - time/health/currentammo/weapon from the player edict.
+///   - time/health/currentammo/weapon/armor/items/weaponframe from the
+///     player edict (HUD + viewmodel).
 pub fn fill_snapshot(vm: q1qc.Vm, srv: Server, mut out: Snapshot) {
     out.entities.clear()
     out.time = srv.time
@@ -576,6 +606,9 @@ pub fn fill_snapshot(vm: q1qc.Vm, srv: Server, mut out: Snapshot) {
     out.health = vm.get_edict_float(pe, f.health) ?? 0.0
     out.currentammo = vm.get_edict_float(pe, f.currentammo) ?? 0.0
     out.weapon = vm.get_edict_float(pe, f.weapon) ?? 0.0
+    out.armor = vm.get_edict_float(pe, f.armorvalue) ?? 0.0
+    out.items = vm.get_edict_float(pe, f.items) ?? 0.0
+    out.weaponframe = vm.get_edict_float(pe, f.weaponframe) ?? 0.0
 
     let wm_ofs = vm.get_edict_string_ofs(pe, f.weaponmodel) ?? 0
     if wm_ofs != 0 {

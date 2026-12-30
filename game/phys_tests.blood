@@ -22,6 +22,12 @@ priv fn t_bq_p_id1() -> Option<str> needs { std.sys.Fs, std.sys.Env } fails { st
     .Some(dir)
 }
 
+priv fn snap_count_after(game: Game) -> u64 {
+    let snap2 = Snapshot.empty()
+    game.fill_snapshot(mut snap2)
+    snap2.entities.len()
+}
+
 priv fn t_bq_play_cmd(fwd: f32, side: f32, up: f32, buttons: u8, impulse: u8, yaw: f32) -> Cmd {
     Cmd {
         forwardmove: fwd
@@ -93,9 +99,10 @@ test "bq phys walk forward e1m1" {
         assert !game.srv.faulted
         assert !stuck
         assert p1[1] > p0[1] + 100.0
-        // Touch pickups ran: some of the 78 boot snapshot entities (items)
-        // were removed by their touch handlers as the player walked over them.
-        assert snap.entities.len() < 78 && snap.entities.len() > 50
+        // 120 frames only reach y=434 (first pickup is the nailgun at y=576);
+        // with real pickup bounds nothing falls out of the level, so the
+        // snapshot still has all 78 boot drawables.
+        assert snap.entities.len() == 78
     }
 }
 
@@ -218,6 +225,8 @@ test "bq phys walk trigger e1m1" {
             e += 1
         }
         let log0 = game.srv.log.len()
+        let nail = t_bq_find_class(game.vm, game.srv, "weapon_nailgun")
+        let items0 = bq_ef(game.vm, PLAYER_EDICT, game.srv.fields.items)
         let cmd = t_bq_play_cmd(200.0, 0.0, 0.0, 0, 0, 90.0)
         let f = 0u64
         let stopf = 0u64
@@ -285,6 +294,9 @@ test "bq phys walk trigger e1m1" {
             }
             k2 += 1
         }
+        let nail_free = game.vm.is_free(nail)
+        let items1 = bq_ef(game.vm, PLAYER_EDICT, game.srv.fields.items)
+        std.sys.Stdio.eprintln("pickup walk: nailgun ed=${nail} freed=${nail_free} items ${items0}->${items1} snap_after=${snap_count_after(game)}")
         assert !game.srv.faulted
         assert moved_ever > 0
         assert max_disp > 50.0

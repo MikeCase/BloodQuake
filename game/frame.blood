@@ -15,6 +15,9 @@ namespace bqgame
 /// snapshot.blood). Safe to call every frame; clamps dt and skips while the
 /// server is not Active.
 pub fn Game.step(mut g: Game, dt: f32, cmd: Cmd) {
+    // Per-frame sound events live only for this step (engine reads after).
+    g.srv.sounds.clear()
+    g.srv.unresolved_sounds.clear()
     match g.srv.state {
         .Loading => return,
         .Active => {}
@@ -29,4 +32,5 @@ pub fn Game.step(mut g: Game, dt: f32, cmd: Cmd) {
     bq_client_think(mut g.vm, mut g.srv, cmd, step_dt)
     // SV_Physics
     bq_sv_physics(mut g.vm, mut g.srv, step_dt)
+    resolve_sound_origins(g.vm, mut g.srv)
 }

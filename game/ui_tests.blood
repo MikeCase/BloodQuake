@@ -1,0 +1,491 @@
+// ui_tests.blood — engine-support contract tests: SoundEvent/sound_data,
+// snapshot HUD fields, BspModel pickups + palette, skill load, changelevel
+// pending/take, monster + weapon animation frames.
+
+namespace bqgame
+
+priv fn t_ui_sound_name(srv: Server, ev: SoundEvent) -> str {
+    let i = ev.sound.to_u64()
+    if i < srv.sound_precache.len() {
+        return srv.sound_precache[i].clone()
+    }
+    ""
+}
+
+priv fn t_ui_good_origin(o: [f32; 3]) -> bool {
+    std.f32.abs(o[0]) < 100000.0 && std.f32.abs(o[1]) < 100000.0 && std.f32.abs(o[2]) < 100000.0
+        && !(o[0] == 0.0 && o[1] == 0.0 && o[2] == 0.0)
+}
+
+//=============================================================================
+// Sounds: boot ambient events, sound_data bytes, shotgun fire events
+//=============================================================================
+
+test "bq ui sounds: preamble, ambient boot events, shotgun fire" {
+    provide { std.sys.Host } {
+        let maybe = t_bq_p_id1()?
+        let .Some(dir) = maybe else {
+            return
+        }
+        let game = load_game(dir, "e1m1")?
+        let srv = game.srv
+        // sound_data is parallel to sound_precache; every precached sound is
+        // either loaded (non-empty bytes) or counted missing.
+        assert srv.sound_data.len() == srv.sound_precache.len()
+        assert srv.sound_precache.len() == 103
+        let with_bytes = 0u64
+        let empty = 0u64
+        let first_missing = ""
+        let n = srv.sound_data.len()
+        let i = 0u64
+        while i < n {
+            if srv.sound_data[i].len() > 0 {
+                with_bytes += 1
+            } else {
+                empty += 1
+                if first_missing.len() == 0 {
+                    first_missing.push(srv.sound_precache[i])
+                }
+            }
+            i += 1
+        }
+        assert srv.stats.sounds_loaded == with_bytes
+        assert srv.stats.sounds_missing == empty
+        assert with_bytes + empty == 103
+
+        // Boot ambients: worldspawn emits 14 ambient sounds during load.
+        let amb = 0u64
+        let amb_bad = 0u64
+        let amb_sample = ""
+        let k = 0u64
+        while k < srv.sounds.len() {
+            let ev = srv.sounds[k]
+            if ev.ambient {
+                amb += 1
+                if !t_ui_good_origin(ev.origin) || ev.sound.to_u64() >= srv.sound_data.len() {
+                    amb_bad += 1
+                }
+                if amb_sample.len() == 0 && ev.sound.to_u64() < srv.sound_precache.len() {
+                    amb_sample = srv.sound_precache[ev.sound.to_u64()].clone()
+                }
+            }
+            k += 1
+        }
+        let amb_data_len = 0u64
+        let amb_idx = srv.find_sound_slot(amb_sample) ?? 0u64
+        if amb_idx < srv.sound_data.len() {
+            amb_data_len = srv.sound_data[amb_idx].len()
+        }
+        std.sys.Stdio.eprintln("sounds: precached=${srv.sound_precache.len()} bytes=${with_bytes} missing=${empty} first_missing='${first_missing}' boot_events=${srv.sounds.len()} ambient=${amb} amb_bad=${amb_bad} amb_sample=${amb_sample} data_len=${amb_data_len}")
+
+        // One idle step clears boot events (sounds are per-step).
+        let idle = t_bq_play_cmd(0.0, 0.0, 0.0, 0, 0, 90.0)
+        game.step(1.0 / 30.0, idle)
+        let boot_amb_left = 0u64
+        let k2 = 0u64
+        while k2 < game.srv.sounds.len() {
+            if game.srv.sounds[k2].ambient && game.srv.sounds[k2].ent == 0 && game.srv.sounds[k2].sound == 0 {
+                boot_amb_left += 1
+            }
+            k2 += 1
+        }
+        let _ = boot_amb_left
+
+        // Fire the shotgun: collect SoundEvents across frames.
+        let f = 0u64
+        while f < 5 {
+            game.step(1.0 / 30.0, idle)
+            f += 1
+        }
+        let attack = t_bq_play_cmd(0.0, 0.0, 0.0, 1, 0, 90.0)
+        let total = 0u64
+        let saw_gun = 0u64
+        let gun_len = 0u64
+        let gun_vol = 0.0f32
+        let gun_attn = 0.0f32
+        let gun_chan = 0u64
+        let gun_ent = 0u64
+        let gun_origin = [0.0f32, 0.0, 0.0]
+        let names: Vec<str> = []
+        let frames = 0u64
+        while frames < 60 {
+            game.step(1.0 / 30.0, attack)
+            frames += 1
+            let j = 0u64
+            while j < game.srv.sounds.len() {
+                let ev = game.srv.sounds[j]
+                total += 1
+                let nm = t_ui_sound_name(game.srv, ev)
+                if nm.len() > 0 {
+                    let known = for q in 0..names.len() {
+                        if names[q] == nm {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if !known {
+                        names.push(nm.clone())
+                    }
+                }
+                if nm == "weapons/guncock.wav" && saw_gun == 0 {
+                    saw_gun = 1
+                    let si = ev.sound.to_u64()
+                    if si < game.srv.sound_data.len() {
+                        gun_len = game.srv.sound_data[si].len()
+                    }
+                    gun_vol = ev.volume
+                    gun_attn = ev.attenuation
+                    gun_chan = ev.channel.to_u64()
+                    gun_ent = ev.ent.to_u64()
+                    gun_origin = ev.origin
+                }
+                j += 1
+            }
+        }
+        std.sys.Stdio.eprintln("fire sounds: events=${total} unique=${names.len()} saw_guncock=${saw_gun} gun_data_len=${gun_len} gun_vol=${gun_vol} gun_attn=${gun_attn} gun_chan=${gun_chan} gun_ent=${gun_ent} gun_origin=(${gun_origin[0]},${gun_origin[1]},${gun_origin[2]})")
+        let list = ""
+        for q in 0..names.len() {
+            if q < 12 {
+                if q > 0 {
+                    list.push(",")
+                }
+                list.push(names[q])
+            }
+        }
+        std.sys.Stdio.eprintln("fire sound names: ${list}")
+
+        assert with_bytes > 0
+        assert empty <= 20
+        assert amb == 14 && amb_bad == 0
+        assert amb_data_len > 0
+        assert saw_gun == 1
+        assert gun_len > 0
+        assert std.f32.abs(gun_vol - 1.0) < 0.001
+        assert std.f32.abs(gun_attn - 1.0) < 0.001
+        assert gun_chan == 1 && gun_ent == 1
+        assert t_ui_good_origin(gun_origin)
+    }
+}
+
+//=============================================================================
+// Snapshot HUD fields
+//=============================================================================
+
+test "bq ui snapshot: hud fields and weaponframe" {
+    provide { std.sys.Host } {
+        let maybe = t_bq_p_id1()?
+        let .Some(dir) = maybe else {
+            return
+        }
+        let game = load_game(dir, "e1m1")?
+        let snap = Snapshot.empty()
+        game.fill_snapshot(mut snap)
+        let armor0 = snap.armor
+        let items0 = snap.items
+        let wf0 = snap.weaponframe
+        std.sys.Stdio.eprintln("hud boot: health=${snap.health} ammo=${snap.currentammo} weapon=${snap.weapon} armor=${armor0} items=${items0} weaponframe=${wf0}")
+
+        // Write the player fields and confirm the snapshot copies them.
+        bq_esf(mut game.vm, PLAYER_EDICT, game.srv.fields.armorvalue, 75.0)
+        bq_esf(mut game.vm, PLAYER_EDICT, game.srv.fields.items, 9.0)
+        bq_esf(mut game.vm, PLAYER_EDICT, game.srv.fields.weaponframe, 5.0)
+        game.fill_snapshot(mut snap)
+        assert snap.armor == 75.0 && snap.items == 9.0 && snap.weaponframe == 5.0
+        let vmframe = match snap.viewmodel {
+            .Some(v) => v.frame,
+            .None => 999u32,
+        }
+        assert vmframe == 5
+
+        // Fire and watch weaponframe move through the animation.
+        let idle = t_bq_play_cmd(0.0, 0.0, 0.0, 0, 0, 90.0)
+        let f = 0u64
+        while f < 5 {
+            game.step(1.0 / 30.0, idle)
+            f += 1
+        }
+        let attack = t_bq_play_cmd(0.0, 0.0, 0.0, 1, 0, 90.0)
+        let frames_seen: Vec<u32> = []
+        let ff = 0u64
+        while ff < 30 {
+            game.step(1.0 / 30.0, attack)
+            ff += 1
+            game.fill_snapshot(mut snap)
+            let wf = snap.weaponframe.to_i32_sat().to_u32()
+            let seen = for q in 0..frames_seen.len() {
+                if frames_seen[q] == wf {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !seen {
+                frames_seen.push(wf)
+            }
+        }
+        std.sys.Stdio.eprintln("hud fire: weaponframe values=${frames_seen.len()} first=${frames_seen[0]}")
+        assert frames_seen.len() > 1
+    }
+}
+
+//=============================================================================
+// Palette / BspModel pickups
+//=============================================================================
+
+test "bq ui pickups: palette gives BspModel kind-4 with real bounds" {
+    provide { std.sys.Host } {
+        let maybe = t_bq_p_id1()?
+        let .Some(dir) = maybe else {
+            return
+        }
+        let game = load_game(dir, "e1m1")?
+        let snap = Snapshot.empty()
+        game.fill_snapshot(mut snap)
+        let kinds = [0u64, 0, 0, 0, 0]
+        let placeholder_names: Vec<str> = []
+        let bsp_unique: Vec<str> = []
+        for i in 0..snap.entities.len() {
+            let id = snap.entities[i].model
+            let info = game.srv.models.info(id)
+            let kk = info.kind.to_u64()
+            if kk < 5 {
+                kinds[kk] += 1
+            }
+            match game.srv.models.handle(id) {
+                .None => {
+                    placeholder_names.push(game.srv.models.name_of(id))
+                }
+                .BspModel { .. } => {
+                    let nm = game.srv.models.name_of(id)
+                    let seen = for q in 0..bsp_unique.len() {
+                        if bsp_unique[q] == nm {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if !seen {
+                        bsp_unique.push(nm)
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Real bounds for a pickup model: maps/b_bh10.bsp is not ±16 cube.
+        let bh10 = game.srv.find_model_slot("maps/b_bh10.bsp") ?? 0u64
+        let bh10_id = game.srv.model_for_modelindex(bh10)
+        let bh10_info = game.srv.models.info(bh10_id)
+        std.sys.Stdio.eprintln("pickups: snap_entities=${snap.entities.len()} kinds(none,brush,alias,sprite,bsp)=${kinds[0]},${kinds[1]},${kinds[2]},${kinds[3]},${kinds[4]} placeholders=${placeholder_names.len()} bsp_unique=${bsp_unique.len()} b_bh10 kind=${bh10_info.kind} mins=(${bh10_info.mins[0]},${bh10_info.mins[1]},${bh10_info.mins[2]}) maxs=(${bh10_info.maxs[0]},${bh10_info.maxs[1]},${bh10_info.maxs[2]})")
+
+        // Step 30 idle frames: PlaceItem thinks call droptofloor with the real
+        // pickup model bounds; count "Bonus item fell out of level" dprints.
+        let idle = t_bq_play_cmd(0.0, 0.0, 0.0, 0, 0, 90.0)
+        let f = 0u64
+        while f < 30 {
+            game.step(1.0 / 30.0, idle)
+            f += 1
+        }
+        let fell = 0u64
+        let walls = 0u64
+        for i in 0..game.srv.log.len() {
+            if game.srv.log[i].contains("Bonus item fell out of level") {
+                fell += 1
+            }
+            if game.srv.log[i].contains("walkmonster in wall") {
+                walls += 1
+            }
+        }
+        std.sys.Stdio.eprintln("pickups boot logs: log_lines=${game.srv.log.len()} bonus_fell=${fell} walkmonster_wall=${walls}")
+        assert kinds[0] == 0
+        assert kinds[4] == 20
+        assert placeholder_names.len() == 0
+        assert bsp_unique.len() == 7
+        assert bh10_info.kind == 4
+        assert fell == 0
+        assert walls == 0
+    }
+}
+
+//=============================================================================
+// Skill parameter
+//=============================================================================
+
+test "bq ui skill: load_game_skill spawnflag filtering" {
+    provide { std.sys.Host } {
+        let maybe = t_bq_p_id1()?
+        let .Some(dir) = maybe else {
+            return
+        }
+        let g0 = load_game_skill(dir, "e1m1", 0)?
+        let g3 = load_game_skill(dir, "e1m1", 3)?
+        let g9 = load_game_skill(dir, "e1m1", 9)?
+        let gneg = load_game_skill(dir, "e1m1", -2)?
+        std.sys.Stdio.eprintln("skill: s0 inhibited=${g0.srv.stats.entities_inhibited} spawned=${g0.srv.stats.entities_spawned} cur=${g0.srv.current_skill} cvar=${g0.srv.cvars.skill} | s3 inhibited=${g3.srv.stats.entities_inhibited} spawned=${g3.srv.stats.entities_spawned} cur=${g3.srv.current_skill} cvar=${g3.srv.cvars.skill} | s9 cur=${g9.srv.current_skill} cvar=${g9.srv.cvars.skill} | s-2 inhibited=${gneg.srv.stats.entities_inhibited} cur=${gneg.srv.current_skill}")
+        assert g0.srv.current_skill == 0 && g0.srv.cvars.skill == 0.0
+        assert g0.srv.stats.entities_inhibited == 46
+        assert g0.srv.stats.entities_spawned == 323
+        assert g0.srv.world_ok && !g0.srv.faulted
+        assert g3.srv.current_skill == 3 && g3.srv.cvars.skill == 3.0
+        assert g3.srv.stats.entities_inhibited == 18
+        assert g3.srv.stats.entities_spawned == 351
+        assert g3.srv.world_ok
+        assert g9.srv.current_skill == 3 && g9.srv.cvars.skill == 3.0
+        assert gneg.srv.current_skill == 0 && gneg.srv.cvars.skill == 0.0
+    }
+}
+
+//=============================================================================
+// changelevel pending + take
+//=============================================================================
+
+test "bq ui changelevel: normalize, pending and take" {
+    provide { std.sys.Host } {
+        let maybe = t_bq_p_id1()?
+        let .Some(dir) = maybe else {
+            return
+        }
+        let game = load_game(dir, "e1m1")?
+        assert game.srv.pending_changelevel is .None
+        assert game.srv.take_pending_changelevel() is .None
+        game.srv.changelevel("maps/e1m2.bsp")
+        match game.srv.pending_changelevel {
+            .Some(v) => assert v == "e1m2",
+            .None => assert false,
+        }
+        let got = game.srv.take_pending_changelevel()
+        match got {
+            .Some(v) => assert v == "e1m2",
+            .None => assert false,
+        }
+        assert game.srv.pending_changelevel is .None
+        assert game.srv.take_pending_changelevel() is .None
+        game.srv.changelevel("e1m3.bsp")
+        match game.srv.take_pending_changelevel() {
+            .Some(v) => assert v == "e1m3",
+            .None => assert false,
+        }
+        game.srv.changelevel("start")
+        match game.srv.take_pending_changelevel() {
+            .Some(v) => assert v == "start",
+            .None => assert false,
+        }
+        game.srv.changelevel("e1m4")
+        match game.srv.take_pending_changelevel() {
+            .Some(v) => assert v == "e1m4",
+            .None => assert false,
+        }
+        assert game.srv.stats.changelevel_requests == 4
+        std.sys.Stdio.eprintln("changelevel: normalized maps/e1m2.bsp->e1m2, e1m3.bsp->e1m3, start->start, e1m4->e1m4; take clears")
+    }
+}
+
+//=============================================================================
+// Animations: monster frame + weaponframe live
+//=============================================================================
+
+test "bq ui anim: monster frame advances over idle frames" {
+    provide { std.sys.Host } {
+        let maybe = t_bq_p_id1()?
+        let .Some(dir) = maybe else {
+            return
+        }
+        let game = load_game(dir, "e1m1")?
+        let idle = t_bq_play_cmd(0.0, 0.0, 0.0, 0, 0, 90.0)
+        let f = 0u64
+        while f < 10 {
+            game.step(1.0 / 30.0, idle)
+            f += 1
+        }
+        let mon = t_bq_find_grounded(game.vm, game.srv, "monster_army")
+        assert mon != 0
+        let frames: Vec<u32> = []
+        let seq = ""
+        let ff = 0u64
+        while ff < 45 {
+            game.step(1.0 / 30.0, idle)
+            ff += 1
+            let fr = bq_u32_of(bq_ef(game.vm, mon, game.srv.fields.frame))
+            let seen = for q in 0..frames.len() {
+                if frames[q] == fr {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !seen {
+                frames.push(fr)
+            }
+            if ff <= 24 {
+                seq.push_u64(fr.to_u64())
+                seq.push(" ")
+            }
+        }
+        // Also check the snapshot sees the same live frame.
+        let snap = Snapshot.empty()
+        game.fill_snapshot(mut snap)
+        let snap_frame = bq_u32_of(bq_ef(game.vm, mon, game.srv.fields.frame))
+        let snap_has = false
+        for i in 0..snap.entities.len() {
+            if snap.entities[i].model == game.srv.model_for_modelindex(bq_ei(game.vm, mon, game.srv.fields.modelindex).to_u64()) {
+                if snap.entities[i].frame == snap_frame && snap.entities[i].origin[0] == bq_ev(game.vm, mon, game.srv.fields.origin)[0] {
+                    snap_has = true
+                }
+            }
+        }
+        std.sys.Stdio.eprintln("anim: monster=${mon} distinct_frames=${frames.len()} seq='${seq}' snap_frame=${snap_frame} snap_has=${snap_has} thinks=${game.srv.stats.thinks} qcerr=${game.srv.stats.qc_errors}")
+        assert !game.srv.faulted
+        assert frames.len() >= 2
+        assert snap_has
+    }
+}
+
+
+//=============================================================================
+// Pickup touch: walking onto a trigger item removes it + changes player state
+//=============================================================================
+
+test "bq ui pickup touch: item trigger picked up via SV_TouchLinks" {
+    provide { std.sys.Host } {
+        let maybe = t_bq_p_id1()?
+        let .Some(dir) = maybe else {
+            return
+        }
+        let game = load_game(dir, "e1m1")?
+        let idle = t_bq_play_cmd(0.0, 0.0, 0.0, 0, 0, 90.0)
+        // PlaceItem thinks run at time + 0.2 (6 frames at 1/30).
+        let f = 0u64
+        while f < 12 {
+            game.step(1.0 / 30.0, idle)
+            f += 1
+        }
+        // Find a live SOLID_TRIGGER item_shells (ammo pickup always applies:
+        // player has 25 shells and the cap is 100).
+        let item = 0u64
+        let n = game.vm.num_edicts
+        let e = 1u64
+        while e < n {
+            if !game.vm.is_free(e)
+                && bq_ei(game.vm, e, game.srv.fields.solid) == q1fs.SOLID_TRIGGER
+                && bq_efn(game.vm, e, game.srv.fields.touch) != 0
+                && t_bq_class_of(game.vm, game.srv, e) == "item_shells"
+            {
+                item = e
+                break
+            }
+            e += 1
+        }
+        assert item != 0
+        let item_cls = t_bq_class_of(game.vm, game.srv, item)
+        let io = bq_ev(game.vm, item, game.srv.fields.origin)
+        let sh0 = bq_ef(game.vm, PLAYER_EDICT, game.srv.fields.ammo_shells)
+        // Put the player on the item and link with touch_triggers=true.
+        bq_esv(mut game.vm, PLAYER_EDICT, game.srv.fields.origin, io)
+        bq_link_edict(mut game.vm, mut game.srv, PLAYER_EDICT, true)
+        let sol_after = bq_ei(game.vm, item, game.srv.fields.solid)
+        let sh1 = bq_ef(game.vm, PLAYER_EDICT, game.srv.fields.ammo_shells)
+        std.sys.Stdio.eprintln("pickup touch: item=${item} cls=${item_cls} origin=(${io[0]},${io[1]},${io[2]}) solid_after=${sol_after} ammo_shells ${sh0}->${sh1}")
+        assert sol_after == q1fs.SOLID_NOT || game.vm.is_free(item)
+        assert sh1 > sh0
+    }
+}
