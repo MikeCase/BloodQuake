@@ -1,0 +1,255 @@
+// Copyright (C) 1996-1997 Id Software, Inc.
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License
+// as published by the Free Software Foundation; either version 2
+// of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+//
+// See the GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program; if not, write to the Free Software
+// Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+//
+// R0 smoke: SDL2 window + OpenGL 1.x compatibility context through direct
+// extern service declarations (no C shim), render N frames of a fixed-function
+// triangle and exit cleanly.
+
+namespace bqengine
+
+/// SDL window handle (`SDL_Window *`); opaque C pointer carried as a transparent word.
+@derive(Copy) @repr(transparent) struct SdlWindow { priv raw: u64 }
+
+/// SDL GL context handle (`SDL_GLContext` = `void *`).
+@derive(Copy) @repr(transparent) struct SdlGlContext { priv raw: u64 }
+
+/// `union SDL_Event` (56 bytes on 64-bit); `bytes` mirrors SDL's `padding`.
+@derive(Copy) @repr(C) @align(8) struct SdlEvent {
+    bytes: [u8; 56]
+}
+
+/// SDL2 symbols used by the R0 smoke window; linked via `-lSDL2`.
+pub extern service Sdl {
+    fn init(flags: u32) -> i32 = "SDL_Init"
+    fn quit() = "SDL_Quit"
+    fn get_error() -> Option<std.ffi.CStr> = "SDL_GetError"
+    fn gl_set_attribute(attr: i32, value: i32) -> i32 = "SDL_GL_SetAttribute"
+    fn create_window(title: std.ffi.CStr, x: i32, y: i32, w: i32, h: i32, flags: u32) -> Option<SdlWindow> = "SDL_CreateWindow"
+    fn destroy_window(window: SdlWindow) = "SDL_DestroyWindow"
+    fn gl_create_context(window: SdlWindow) -> Option<SdlGlContext> = "SDL_GL_CreateContext"
+    fn gl_delete_context(context: SdlGlContext) = "SDL_GL_DeleteContext"
+    fn gl_set_swap_interval(interval: i32) -> i32 = "SDL_GL_SetSwapInterval"
+    fn gl_swap_window(window: SdlWindow) = "SDL_GL_SwapWindow"
+    fn poll_event(mut event: SdlEvent) -> i32 = "SDL_PollEvent"
+}
+
+/// OpenGL 1.x compatibility symbols used by the R0 smoke draw; linked via `-lGL`.
+pub extern service Gl {
+    fn get_string(name: u32) -> Option<std.ffi.CStr> = "glGetString"
+    fn get_error() -> u32 = "glGetError"
+    fn viewport(x: i32, y: i32, width: i32, height: i32) = "glViewport"
+    fn clear_color(r: f32, g: f32, b: f32, a: f32) = "glClearColor"
+    fn clear(mask: u32) = "glClear"
+    fn begin(mode: u32) = "glBegin"
+    fn end() = "glEnd"
+    fn color3f(r: f32, g: f32, b: f32) = "glColor3f"
+    fn vertex2f(x: f32, y: f32) = "glVertex2f"
+}
+
+/// Window size for the smoke run.
+pub const WIDTH: i32 = 640
+pub const HEIGHT: i32 = 480
+/// Default frame count when `--frames N` is omitted.
+pub const DEFAULT_FRAMES: u64 = 120
+
+// SDL2 constants (SDL_init.h / SDL_video.h / SDL_events.h / SDL_keycode.h).
+priv const SDL_INIT_VIDEO: u32 = 0x20
+priv const SDL_WINDOW_OPENGL: u32 = 0x2
+priv const SDL_WINDOW_SHOWN: u32 = 0x4
+priv const SDL_WINDOWPOS_UNDEFINED: i32 = 0x1FFF0000
+priv const SDL_GL_DOUBLEBUFFER: i32 = 5
+priv const SDL_GL_DEPTH_SIZE: i32 = 6
+priv const SDL_QUIT: u32 = 0x100
+priv const SDL_KEYDOWN: u32 = 0x300
+priv const SDLK_ESCAPE: u32 = 27
+
+// OpenGL 1.x constants (GL/gl.h).
+priv const GL_COLOR_BUFFER_BIT: u32 = 0x4000
+priv const GL_DEPTH_BUFFER_BIT: u32 = 0x100
+priv const GL_TRIANGLES: u32 = 0x4
+priv const GL_VENDOR: u32 = 0x1F00
+priv const GL_RENDERER: u32 = 0x1F01
+priv const GL_VERSION: u32 = 0x1F02
+
+/// Parse `[--frames N]` from the argument list; missing or malformed keeps the default.
+pub fn parse_frames(args: [str]) -> u64 {
+    let frames = DEFAULT_FRAMES
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--frames" && i + 1 < args.len() {
+            frames = std.num.parse_u64(args[i + 1]) ?? DEFAULT_FRAMES
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    frames
+}
+
+priv fn sdl_error() -> str needs { Sdl } {
+    match Sdl.get_error() {
+        .Some(e) => e.to_str() ?? "<non-utf8 SDL_GetError>"
+        .None => "<no SDL error>"
+    }
+}
+
+priv fn gl_string(name: u32) -> str needs { Gl } {
+    match Gl.get_string(name) {
+        .Some(s) => s.to_str() ?? "<non-utf8 GL string>"
+        .None => "<null>"
+    }
+}
+
+priv fn out_line(mut out: std.bytes.Bytes, label: str, value: str) {
+    out.push_str(label)
+    out.push_str(value)
+    out.push_byte('\n')
+}
+
+priv fn out_fail(mut out: std.bytes.Bytes, what: str, err: str) {
+    out.push_str("FAIL: ")
+    out.push_str(what)
+    out.push_str(": ")
+    out.push_str(err)
+    out.push_byte('\n')
+}
+
+priv fn event_u32(event: SdlEvent, at: u64) -> u32 {
+    let b = event.bytes
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+}
+
+priv fn draw_scene() needs { Gl } {
+    Gl.viewport(0, 0, WIDTH, HEIGHT)
+    Gl.clear_color(0.08, 0.10, 0.16, 1.0)
+    Gl.clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
+    Gl.begin(GL_TRIANGLES)
+    Gl.color3f(0.95, 0.25, 0.20)
+    Gl.vertex2f(0.0, 0.7)
+    Gl.color3f(0.25, 0.85, 0.35)
+    Gl.vertex2f(-0.7, -0.6)
+    Gl.color3f(0.25, 0.40, 0.95)
+    Gl.vertex2f(0.7, -0.6)
+    Gl.end()
+}
+
+/// Present `frames` frames; stops early on SDL_QUIT or Escape. Returns frames presented.
+priv fn render_loop(window: SdlWindow, frames: u64) -> u64 needs { Sdl, Gl } {
+    let presented: u64 = 0
+    let running = true
+    while presented < frames && running {
+        let event = SdlEvent { bytes: [0; 56] }
+        while Sdl.poll_event(mut event) != 0 {
+            let kind = event_u32(event, 0)
+            if kind == SDL_QUIT {
+                running = false
+            } else if kind == SDL_KEYDOWN && event_u32(event, 20) == SDLK_ESCAPE {
+                running = false
+            }
+        }
+        if running {
+            draw_scene()
+            Sdl.gl_swap_window(window)
+            presented += 1
+        }
+    }
+    presented
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    provide { Sdl, Gl } {
+        run()?
+    }
+}
+
+priv fn run() -> u8 needs { Sdl, Gl, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    let frames = parse_frames(std.os.args().view_of())
+
+    if Sdl.init(SDL_INIT_VIDEO) != 0 {
+        out_fail(mut out, "SDL_Init", sdl_error())
+        std.sys.Stdio.write_out(out.view_of())?
+        return 1
+    }
+    defer Sdl.quit()
+
+    if Sdl.gl_set_attribute(SDL_GL_DOUBLEBUFFER, 1) != 0 {
+        out_fail(mut out, "SDL_GL_SetAttribute(DOUBLEBUFFER)", sdl_error())
+        std.sys.Stdio.write_out(out.view_of())?
+        return 1
+    }
+    if Sdl.gl_set_attribute(SDL_GL_DEPTH_SIZE, 24) != 0 {
+        out_fail(mut out, "SDL_GL_SetAttribute(DEPTH_SIZE)", sdl_error())
+        std.sys.Stdio.write_out(out.view_of())?
+        return 1
+    }
+
+    let flags = SDL_WINDOW_OPENGL | SDL_WINDOW_SHOWN
+    let maybe_window = Sdl.create_window(c"BloodQuake R0", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, WIDTH, HEIGHT, flags)
+    let .Some(window) = maybe_window else {
+        out_fail(mut out, "SDL_CreateWindow", sdl_error())
+        std.sys.Stdio.write_out(out.view_of())?
+        return 1
+    }
+    defer Sdl.destroy_window(window)
+    out_line(mut out, "window: ", "created (${WIDTH}x${HEIGHT}, OpenGL)")
+
+    let maybe_context = Sdl.gl_create_context(window)
+    let .Some(context) = maybe_context else {
+        out_fail(mut out, "SDL_GL_CreateContext", sdl_error())
+        std.sys.Stdio.write_out(out.view_of())?
+        return 1
+    }
+    defer Sdl.gl_delete_context(context)
+    out_line(mut out, "gl context: ", "created")
+
+    let swap_rc = Sdl.gl_set_swap_interval(1)
+    out.push_str("swap interval: 1 (rc=")
+    out.push_i64(swap_rc.to_i64())
+    out.push_str(")\n")
+
+    out_line(mut out, "GL_VENDOR: ", gl_string(GL_VENDOR))
+    out_line(mut out, "GL_RENDERER: ", gl_string(GL_RENDERER))
+    out_line(mut out, "GL_VERSION: ", gl_string(GL_VERSION))
+
+    let presented = render_loop(window, frames)
+    out.push_str("frames presented: ")
+    out.push_u64(presented)
+    out.push_str("/")
+    out.push_u64(frames)
+    out.push_str("\n")
+
+    let err = Gl.get_error()
+    out.push_str("glGetError: ")
+    out.push_u64(err.to_u64())
+    out.push_str("\n")
+
+    std.sys.Stdio.write_out(out.view_of())?
+    0
+}
+
+test "frames_args" {
+    assert parse_frames([]) == DEFAULT_FRAMES
+    let a: Vec<str> = ["--frames", "7"]
+    assert parse_frames(a.view_of()) == 7
+    let b: Vec<str> = ["--frames"]
+    assert parse_frames(b.view_of()) == DEFAULT_FRAMES
+    let c: Vec<str> = ["--frames", "nope"]
+    assert parse_frames(c.view_of()) == DEFAULT_FRAMES
+    let d: Vec<str> = ["--other", "--frames", "3"]
+    assert parse_frames(d.view_of()) == 3
+}

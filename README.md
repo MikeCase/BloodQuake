@@ -8,7 +8,24 @@ own Quake install (e.g. `$HOME/nvme1/SteamLibrary/steamapps/common/Quake`).
 
 | Path | What |
 |---|---|
-| `pilot/` | M0–M4 pilot: CRC, WAD2 loader, PAK filesystem, hunk arena, shims |
+| `pilot/` | M0–M4 pilot: CRC, WAD2 loader, PAK filesystem, hunk arena, shims; `q1fs` lib + CLI demo |
+| `engine/` | Native SDL2 + OpenGL binary (`bqengine`) — the running port |
+
+## Running-port plan (native SDL2 + OpenGL)
+
+First light = a native Blood window showing a textured, lightmapped Quake world, flew through
+with WASD + mouse from `e1m1.bsp` in the user's PAK0.
+
+| Milestone | What |
+|---|---|
+| R0 smoke | done — `bqengine` opens SDL2+GL 4.6 window, presents frames |
+| R1 BSP loader | done — `bsp.blood`: BSP29 + miptex + palette (`e1m1`: 5516 faces, 81 textures) |
+| R2 world geometry | faces → GL vertex/lightmap arrays, texture + lightmap upload |
+| R3 renderer + camera | render e1m1, free-fly camera, quit — first light |
+| R4 models | MDL alias/sprite loader + renderer |
+| R5 game | QuakeC VM (`progs.dat`), server physics/edicts |
+| R6 player | input, movement, collision, weapons, triggers |
+| R7 polish | sound, console/menus, save/load |
 
 ## Pilot scope
 

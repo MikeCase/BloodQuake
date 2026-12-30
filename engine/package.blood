@@ -1,0 +1,11 @@
+Package {
+    name: "bqengine"
+    version: "0.1.0"
+    entry: "bqengine.main"
+    ffi: .Some { value: Ffi {
+        symbols: ["SDL_*", "gl*"]
+        linux: Link {
+            libs: ["SDL2", "GL"]
+        }
+    } }
+}

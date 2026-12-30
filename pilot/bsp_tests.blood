@@ -1,0 +1,638 @@
+namespace q1fs
+
+// Synthetic BSP29 fixtures. Layout: 124-byte header, then lumps appended
+// sequentially; only the lumps needed for world faces are populated.
+
+priv fn bt_push_f32(mut b: std.bytes.Bytes, v: f32) {
+    b.push_u32_le(std.f32.to_bits(v))
+}
+
+priv fn bt_push_name16(mut b: std.bytes.Bytes, s: str) {
+    for i in 0..16u64 {
+        if i < s.len() {
+            b.push_byte(s.byte(i))
+        } else {
+            b.push_byte(0)
+        }
+    }
+}
+
+priv fn bt_push_miptex(mut b: std.bytes.Bytes, name: str) {
+    bt_push_name16(mut b, name)
+    b.push_u32_le(16)
+    b.push_u32_le(16)
+    // offsets from miptex start: 40, 40+256, +64, +16
+    b.push_u32_le(40)
+    b.push_u32_le(296)
+    b.push_u32_le(360)
+    b.push_u32_le(376)
+    for k in 0..340u64 {
+        if k == 0 {
+            b.push_byte(0x11)
+        } else if k == 339 {
+            b.push_byte(0x22)
+        } else {
+            b.push_byte(0x33)
+        }
+    }
+}
+
+priv fn bt_minimal() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for _ in 0..BSP_HEADER_SIZE {
+        b.push_byte(0)
+    }
+    let offs: [u32; 15] = [0; 15]
+    let lens: [u32; 15] = [0; 15]
+
+    // LUMP_ENTITIES
+    offs[LUMP_ENTITIES] = b.len().to_u32()
+    b.push_str("worldspawn")
+    lens[LUMP_ENTITIES] = (b.len() - offs[LUMP_ENTITIES].to_u64()).to_u32()
+
+    // LUMP_PLANES: normal (0,0,1), dist 0, type PLANE_Z
+    offs[LUMP_PLANES] = b.len().to_u32()
+    bt_push_f32(mut b, 0.0)
+    bt_push_f32(mut b, 0.0)
+    bt_push_f32(mut b, 1.0)
+    bt_push_f32(mut b, 0.0)
+    b.push_u32_le(2)
+    lens[LUMP_PLANES] = (b.len() - offs[LUMP_PLANES].to_u64()).to_u32()
+
+    // LUMP_TEXTURES: one 16x16 miptex "example" at dataofs 8
+    offs[LUMP_TEXTURES] = b.len().to_u32()
+    b.push_u32_le(1)
+    b.push_u32_le(8)
+    bt_push_miptex(mut b, "example")
+    lens[LUMP_TEXTURES] = (b.len() - offs[LUMP_TEXTURES].to_u64()).to_u32()
+
+    // LUMP_VERTEXES: (0,0,0), (16,0,0), (0,16,0)
+    offs[LUMP_VERTEXES] = b.len().to_u32()
+    bt_push_f32(mut b, 0.0)
+    bt_push_f32(mut b, 0.0)
+    bt_push_f32(mut b, 0.0)
+    bt_push_f32(mut b, 16.0)
+    bt_push_f32(mut b, 0.0)
+    bt_push_f32(mut b, 0.0)
+    bt_push_f32(mut b, 0.0)
+    bt_push_f32(mut b, 16.0)
+    bt_push_f32(mut b, 0.0)
+    lens[LUMP_VERTEXES] = (b.len() - offs[LUMP_VERTEXES].to_u64()).to_u32()
+
+    // LUMP_TEXINFO: vecs s=(1,0,0,0), t=(0,1,0,0), miptex 0, flags 0
+    offs[LUMP_TEXINFO] = b.len().to_u32()
+    bt_push_f32(mut b, 1.0)
+    bt_push_f32(mut b, 0.0)
+    bt_push_f32(mut b, 0.0)
+    bt_push_f32(mut b, 0.0)
+    bt_push_f32(mut b, 0.0)
+    bt_push_f32(mut b, 1.0)
+    bt_push_f32(mut b, 0.0)
+    bt_push_f32(mut b, 0.0)
+    b.push_u32_le(0)
+    b.push_u32_le(0)
+    lens[LUMP_TEXINFO] = (b.len() - offs[LUMP_TEXINFO].to_u64()).to_u32()
+
+    // LUMP_FACES: planenum 0, side 0, firstedge 0, numedges 3, texinfo 0,
+    // styles [0,255,255,255], lightofs 0
+    offs[LUMP_FACES] = b.len().to_u32()
+    b.push_u16_le(0)
+    b.push_u16_le(0)
+    b.push_u32_le(0)
+    b.push_u16_le(3)
+    b.push_u16_le(0)
+    b.push_byte(0)
+    b.push_byte(255)
+    b.push_byte(255)
+    b.push_byte(255)
+    b.push_u32_le(0)
+    lens[LUMP_FACES] = (b.len() - offs[LUMP_FACES].to_u64()).to_u32()
+
+    // LUMP_LIGHTING: 4 samples
+    offs[LUMP_LIGHTING] = b.len().to_u32()
+    b.push_bytes([0x10, 0x20, 0x30, 0x40])
+    lens[LUMP_LIGHTING] = (b.len() - offs[LUMP_LIGHTING].to_u64()).to_u32()
+
+    // LUMP_EDGES: e0=(0,0), e1=(0,1), e2=(1,2), e3=(0,2)
+    offs[LUMP_EDGES] = b.len().to_u32()
+    b.push_u16_le(0)
+    b.push_u16_le(0)
+    b.push_u16_le(0)
+    b.push_u16_le(1)
+    b.push_u16_le(1)
+    b.push_u16_le(2)
+    b.push_u16_le(0)
+    b.push_u16_le(2)
+    lens[LUMP_EDGES] = (b.len() - offs[LUMP_EDGES].to_u64()).to_u32()
+
+    // LUMP_SURFEDGES: [1, 2, -3] (edge 3 reversed: v[1] = vertex 2)
+    offs[LUMP_SURFEDGES] = b.len().to_u32()
+    b.push_u32_le(1)
+    b.push_u32_le(2)
+    b.push_u32_le((-3i32).to_u32())
+    lens[LUMP_SURFEDGES] = (b.len() - offs[LUMP_SURFEDGES].to_u64()).to_u32()
+
+    b.put_u32_le(0, BSPVERSION.to_u32())
+    for i in 0..HEADER_LUMPS {
+        b.put_u32_le(4 + i * 8, offs[i])
+        b.put_u32_le(8 + i * 8, lens[i])
+    }
+    b.into_vec()
+}
+
+priv fn bt_anim_pak(names: Vec<str>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for _ in 0..BSP_HEADER_SIZE {
+        b.push_byte(0)
+    }
+    let lump_ofs = b.len()
+    let n = names.len()
+    let header_len = 4 + n * 4
+    b.push_u32_le(n.to_u32())
+    for i in 0..n {
+        b.push_u32_le((header_len + i * 380).to_u32())
+    }
+    for name in names {
+        bt_push_miptex(mut b, name)
+    }
+    let lump_len = b.len() - lump_ofs
+    b.put_u32_le(0, BSPVERSION.to_u32())
+    b.put_u32_le(4 + LUMP_TEXTURES * 8, lump_ofs.to_u32())
+    b.put_u32_le(8 + LUMP_TEXTURES * 8, lump_len.to_u32())
+    b.into_vec()
+}
+
+priv fn bt_u32(raw: [u8], at: u64) -> u32 {
+    raw[at].to_u32()
+        | (raw[at + 1].to_u32() << 8)
+        | (raw[at + 2].to_u32() << 16)
+        | (raw[at + 3].to_u32() << 24)
+}
+
+priv fn bt_patch_u32(raw: Vec<u8>, at: u64, v: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(raw.len())
+    b.push_bytes(raw.view_of())
+    b.put_u32_le(at, v)
+    b.into_vec()
+}
+
+priv fn bt_patch_u16(raw: Vec<u8>, at: u64, v: u16) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(raw.len())
+    b.push_bytes(raw.view_of())
+    b.put_u16_le(at, v)
+    b.into_vec()
+}
+
+priv fn bt_lump_ofs(raw: Vec<u8>, lump: u64) -> u64 {
+    bt_u32(raw, 4 + lump * 8).to_u64()
+}
+
+test "minimal BSP decodes face, texinfo, texture, lightmap and edge signs" {
+    let raw = bt_minimal()
+    let bsp = Bsp.parse(std.bytes.Bytes.from_vec(move raw))?
+    assert bsp.version == 29
+    assert bsp.lumps[LUMP_FACES].filelen == 20
+    assert bsp.lumps[LUMP_VERTEXES].filelen == 36
+    assert bsp.entities == "worldspawn"
+
+    assert bsp.planes.len() == 1
+    let pl = bsp.planes[0]
+    assert pl.normal[2] == 1.0
+    assert pl.dist == 0.0
+    assert pl.plane_type == PLANE_Z
+    assert pl.signbits == 0
+
+    assert bsp.vertices.len() == 3
+    assert bsp.vertices[1].position[0] == 16.0
+    assert bsp.vertices[2].position[1] == 16.0
+
+    assert bsp.edges.len() == 4
+    assert bsp.edges[3].v[0] == 0 && bsp.edges[3].v[1] == 2
+
+    assert bsp.surfedges.len() == 3
+    assert bsp.surfedges[0] == 1
+    assert bsp.surfedges[1] == 2
+    assert bsp.surfedges[2] == -3
+
+    assert bsp.texinfos.len() == 1
+    let tx = bsp.texinfos[0]
+    assert tx.vecs[0][0] == 1.0 && tx.vecs[0][3] == 0.0
+    assert tx.vecs[1][1] == 1.0
+    assert tx.mipadjust == 1.0
+    assert tx.texture is .Some(0)
+    assert tx.flags == 0
+
+    assert bsp.textures.len() == 1
+    let tex_ok = false
+    if bsp.textures[0] is .Some(t) {
+        tex_ok = true
+        assert (bsp.texture_name(0) ?? "") == "example"
+        assert t.width == 16 && t.height == 16
+        assert t.offsets[0] == 40 && t.offsets[3] == 376
+        assert t.pixels.len() == 340
+        assert t.pixels[0] == 0x11
+        assert t.pixels[1] == 0x33
+        assert t.pixels[339] == 0x22
+        let m0 = t.mip_data(0)
+        let .Some(m0s) = m0 else {
+            assert false
+            return
+        }
+        assert m0s.len() == 256 && m0s[0] == 0x11
+        let m1 = t.mip_data(1)
+        let .Some(m1s) = m1 else {
+            assert false
+            return
+        }
+        assert m1s.len() == 64 && m1s[0] == 0x33
+        let m3 = t.mip_data(3)
+        let .Some(m3s) = m3 else {
+            assert false
+            return
+        }
+        assert m3s.len() == 4 && m3s[3] == 0x22
+        assert t.mip_data(4).is_none()
+    }
+    assert tex_ok
+
+    assert bsp.faces.len() == 1
+    let f = bsp.faces[0]
+    assert f.planenum == 0
+    assert f.side == 0
+    assert f.flags == 0
+    assert f.firstedge == 0
+    assert f.numedges == 3
+    assert f.texinfo == 0
+    assert f.texturemins[0] == 0 && f.texturemins[1] == 0
+    assert f.extents[0] == 16 && f.extents[1] == 16
+    assert f.styles[0] == 0 && f.styles[1] == 255
+    assert f.lightofs == 0
+    assert f.lightmap_len == 4
+
+    // Face -> surfedge -> edge -> vertex, including the negative surfedge -3.
+    assert bsp.face_vertex_index(0, 0) is .Some(0)
+    assert bsp.face_vertex_index(0, 1) is .Some(1)
+    assert bsp.face_vertex_index(0, 2) is .Some(2)
+    assert bsp.face_vertex_index(0, 3).is_none()
+
+    let lm = bsp.face_lightmap(0)
+    let .Some(lms) = lm else {
+        assert false
+        return
+    }
+    assert lms.len() == 4
+    assert lms[0] == 0x10 && lms[1] == 0x20 && lms[2] == 0x30 && lms[3] == 0x40
+
+    let link0 = bsp.anim_link(0)
+    let .Some(lk) = link0 else {
+        assert false
+        return
+    }
+    assert lk.anim_total == 0 && lk.anim_next is .None && lk.alternate_anims is .None
+}
+
+test "bsp version, truncation, lump range and lump size errors" {
+    let short = std.bytes.Bytes.zeroed(123)
+    let bad_short = try {
+        Bsp.parse(short)?
+        false
+    } catch {
+        BspError.Truncated => true,
+        _ => ?,
+    }
+    assert bad_short
+
+    let raw_bad_ver = bt_patch_u32(bt_minimal(), 0, 30)
+    let bad_ver = try {
+        Bsp.parse(std.bytes.Bytes.from_vec(move raw_bad_ver))?
+        false
+    } catch {
+        BspError.BadVersion => true,
+        _ => ?,
+    }
+    assert bad_ver
+
+    let raw_range = bt_patch_u32(bt_minimal(), 8 + LUMP_VERTEXES * 8, 999999)
+    let bad_range = try {
+        Bsp.parse(std.bytes.Bytes.from_vec(move raw_range))?
+        false
+    } catch {
+        BspError.BadLumpRange => true,
+        _ => ?,
+    }
+    assert bad_range
+
+    let raw_size = bt_patch_u32(bt_minimal(), 8 + LUMP_VERTEXES * 8, 35)
+    let bad_size = try {
+        Bsp.parse(std.bytes.Bytes.from_vec(move raw_size))?
+        false
+    } catch {
+        BspError.BadLumpSize => true,
+        _ => ?,
+    }
+    assert bad_size
+}
+
+test "face bad texinfo, plane, edge, lighting and extent errors" {
+    let raw0 = bt_minimal()
+    let face_ofs = bt_lump_ofs(raw0, LUMP_FACES)
+    let surf_ofs = bt_lump_ofs(raw0, LUMP_SURFEDGES)
+    let texinfo_ofs = bt_lump_ofs(raw0, LUMP_TEXINFO)
+
+    let raw_bad_ti = bt_patch_u16(raw0, face_ofs + 10, 9)
+    let bad_ti = try {
+        Bsp.parse(std.bytes.Bytes.from_vec(move raw_bad_ti))?
+        false
+    } catch {
+        BspError.BadTexinfo => true,
+        _ => ?,
+    }
+    assert bad_ti
+
+    let raw_bad_pl = bt_patch_u16(raw0, face_ofs, 5)
+    let bad_pl = try {
+        Bsp.parse(std.bytes.Bytes.from_vec(move raw_bad_pl))?
+        false
+    } catch {
+        BspError.BadPlane => true,
+        _ => ?,
+    }
+    assert bad_pl
+
+    let raw_bad_ed = bt_patch_u32(raw0, surf_ofs, 99)
+    let bad_ed = try {
+        Bsp.parse(std.bytes.Bytes.from_vec(move raw_bad_ed))?
+        false
+    } catch {
+        BspError.BadEdge => true,
+        _ => ?,
+    }
+    assert bad_ed
+
+    let raw_bad_neg = bt_patch_u32(raw0, surf_ofs, (-99i32).to_u32())
+    let bad_neg = try {
+        Bsp.parse(std.bytes.Bytes.from_vec(move raw_bad_neg))?
+        false
+    } catch {
+        BspError.BadEdge => true,
+        _ => ?,
+    }
+    assert bad_neg
+
+    let raw_bad_lm = bt_patch_u32(raw0, face_ofs + 16, 100)
+    let bad_lm = try {
+        Bsp.parse(std.bytes.Bytes.from_vec(move raw_bad_lm))?
+        false
+    } catch {
+        BspError.BadLighting => true,
+        _ => ?,
+    }
+    assert bad_lm
+
+    let raw_bad_mip = bt_patch_u32(raw0, texinfo_ofs + 32, 5)
+    let bad_mip = try {
+        Bsp.parse(std.bytes.Bytes.from_vec(move raw_bad_mip))?
+        false
+    } catch {
+        BspError.MiptexOutOfRange => true,
+        _ => ?,
+    }
+    assert bad_mip
+
+    // Extents > 512 on a non-TEX_SPECIAL face.
+    let raw_bad_ext = bt_patch_u32(raw0, 8 + LUMP_VERTEXES * 8, 36)
+    // Make vertex 1 far away (x = 4096 -> s extent 4096).
+    let vert_ofs = bt_lump_ofs(raw0, LUMP_VERTEXES)
+    let raw_big = bt_patch_u32(raw_bad_ext, vert_ofs + 12, std.f32.to_bits(4096.0))
+    let bad_ext = try {
+        Bsp.parse(std.bytes.Bytes.from_vec(move raw_big))?
+        false
+    } catch {
+        BspError.BadSurfaceExtents => true,
+        _ => ?,
+    }
+    assert bad_ext
+}
+
+test "texture errors and missing miptex (-1) fallback" {
+    let raw0 = bt_minimal()
+    let tex_ofs = bt_lump_ofs(raw0, LUMP_TEXTURES)
+    let miptex_ofs = tex_ofs + 8
+
+    // Width not 16 aligned.
+    let raw_unaligned = bt_patch_u32(raw0, miptex_ofs + 16, 15)
+    let bad_align = try {
+        Bsp.parse(std.bytes.Bytes.from_vec(move raw_unaligned))?
+        false
+    } catch {
+        BspError.BadTextureSize => true,
+        _ => ?,
+    }
+    assert bad_align
+
+    // Width 32 (16-aligned) but pixels run past the lump.
+    let raw_short = bt_patch_u32(raw0, miptex_ofs + 16, 32)
+    let bad_short = try {
+        Bsp.parse(std.bytes.Bytes.from_vec(move raw_short))?
+        false
+    } catch {
+        BspError.BadTextureData => true,
+        _ => ?,
+    }
+    assert bad_short
+
+    // dataofs -1: missing texture, texinfo falls back to no texture + flags 0.
+    let raw_missing = bt_patch_u32(raw0, tex_ofs + 4, 0xffffffff)
+    let bsp = Bsp.parse(std.bytes.Bytes.from_vec(move raw_missing))?
+    assert bsp.textures.len() == 1
+    assert bsp.textures[0] is .None
+    assert bsp.texture_name(0).is_none()
+    assert bsp.texinfos[0].texture is .None
+    assert bsp.texinfos[0].flags == 0
+    assert bsp.faces[0].flags == 0
+    let lm = bsp.face_lightmap(0)
+    assert lm is .Some
+
+    // lightofs == -1 disables samples.
+    let face_ofs = bt_lump_ofs(bt_minimal(), LUMP_FACES)
+    let raw_nolm = bt_patch_u32(bt_minimal(), face_ofs + 16, 0xffffffff)
+    let bsp2 = Bsp.parse(std.bytes.Bytes.from_vec(move raw_nolm))?
+    assert bsp2.faces[0].lightofs == -1
+    assert bsp2.faces[0].lightmap_len == 0
+    assert bsp2.face_lightmap(0).is_none()
+}
+
+test "texture animation sequencing: +0..+9 and +A..+J alternates" {
+    let names: Vec<str> = ["+0foo", "+1foo", "+Afoo", "+Bfoo"]
+    let bsp = Bsp.parse(std.bytes.Bytes.from_vec(bt_anim_pak(names)))?
+    assert bsp.textures.len() == 4
+    assert (bsp.texture_name(0) ?? "") == "+0foo"
+    assert (bsp.texture_name(3) ?? "") == "+Bfoo"
+
+    let a0 = bsp.anim_link(0)
+    let .Some(l0) = a0 else {
+        assert false
+        return
+    }
+    assert l0.anim_total == 4 && l0.anim_min == 0 && l0.anim_max == 2
+    assert l0.anim_next is .Some(1)
+    assert l0.alternate_anims is .Some(2)
+
+    let a1 = bsp.anim_link(1)
+    let .Some(l1) = a1 else {
+        assert false
+        return
+    }
+    assert l1.anim_total == 4 && l1.anim_min == 2 && l1.anim_max == 4
+    assert l1.anim_next is .Some(0)
+    assert l1.alternate_anims is .Some(2)
+
+    let a2 = bsp.anim_link(2)
+    let .Some(l2) = a2 else {
+        assert false
+        return
+    }
+    assert l2.anim_total == 4 && l2.anim_min == 0 && l2.anim_max == 2
+    assert l2.anim_next is .Some(3)
+    assert l2.alternate_anims is .Some(0)
+
+    let a3 = bsp.anim_link(3)
+    let .Some(l3) = a3 else {
+        assert false
+        return
+    }
+    assert l3.anim_total == 4 && l3.anim_min == 2 && l3.anim_max == 4
+    assert l3.anim_next is .Some(2)
+    assert l3.alternate_anims is .Some(0)
+
+    // Missing frame.
+    let missing: Vec<str> = ["+0foo", "+2foo"]
+    let bad_missing = try {
+        Bsp.parse(std.bytes.Bytes.from_vec(bt_anim_pak(missing)))?
+        false
+    } catch {
+        BspError.MissingAnimFrame => true,
+        _ => ?,
+    }
+    assert bad_missing
+
+    // Bad animation frame char.
+    let bad_names: Vec<str> = ["+Xfoo"]
+    let bad_char = try {
+        Bsp.parse(std.bytes.Bytes.from_vec(bt_anim_pak(bad_names)))?
+        false
+    } catch {
+        BspError.BadAnimTexture => true,
+        _ => ?,
+    }
+    assert bad_char
+}
+
+test "sky and liquid face flags from texture names" {
+    // Reuse the animation fixture for a texture-name-only check on the texinfo
+    // names is not enough; build texinfo/face flag cases via patched names.
+    let raw = bt_minimal()
+    let tex_ofs = bt_lump_ofs(raw, LUMP_TEXTURES)
+    let miptex_ofs = tex_ofs + 8
+    // Rename the texture to "sky" and verify flags on the face.
+    let b = std.bytes.Bytes.from_vec(move raw)
+    b.put_u32_le(miptex_ofs, 0x00796b73) // "sky\0" little-endian bytes: s k y \0
+    let bsp_sky = Bsp.parse(b)?
+    assert (bsp_sky.faces[0].flags & SURF_DRAWSKY) != 0
+    assert (bsp_sky.faces[0].flags & SURF_DRAWTILED) != 0
+    assert bsp_sky.faces[0].extents[0] == 16
+
+    // Liquid: "*" prefix, extents forced to 16384 and texturemins -8192.
+    let raw2 = bt_minimal()
+    let b2 = std.bytes.Bytes.from_vec(move raw2)
+    // miptex name starts at lump_ofs + 8 (dataofs target) + 0.
+    b2.put_u32_le(miptex_ofs, 0x0000002a) // "*\0\0\0"
+    let bsp_liq = Bsp.parse(b2)?
+    assert (bsp_liq.faces[0].flags & SURF_DRAWTURB) != 0
+    assert (bsp_liq.faces[0].flags & SURF_DRAWTILED) != 0
+    assert bsp_liq.faces[0].extents[0] == 16384 && bsp_liq.faces[0].extents[1] == 16384
+    assert bsp_liq.faces[0].texturemins[0] == -8192
+}
+
+test "Palette parse, size check and RGB lookup" {
+    let v: Vec<u8> = Vec.with_capacity(PALETTE_SIZE)
+    for i in 0..PALETTE_SIZE {
+        v.push((i % 256).to_u8())
+    }
+    let p = Palette.parse(v.view_of())?
+    assert p.bytes().len() == 768
+    assert p.bytes()[0] == 0 && p.bytes()[767] == 255
+    assert p.rgb(0) == (0, 1, 2)
+    assert p.rgb(255) == (253, 254, 255)
+
+    let too_short = try {
+        Palette.parse(v.view_of()[0..767])?
+        false
+    } catch {
+        PaletteError.WrongSize => true,
+        _ => ?,
+    }
+    assert too_short
+}
+
+test "load_palette and load_bsp_file through Fs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/id/gfx")?
+        std.sys.Fs.make_dir_all("/id/maps")?
+        let pal: Vec<u8> = Vec.with_capacity(PALETTE_SIZE)
+        for i in 0..PALETTE_SIZE {
+            pal.push(0)
+        }
+        pal[0] = 10
+        pal[1] = 20
+        pal[2] = 30
+        pal[765] = 250
+        pal[766] = 251
+        pal[767] = 252
+        std.sys.Fs.write("/id/gfx/palette.lmp", pal)?
+
+        let raw = bt_minimal()
+        std.sys.Fs.write("/id/maps/test.bsp", raw)?
+
+        let fs = Fs.new(8192)
+        fs.add_game_dir("/id")?
+        fs.set_registered(true)
+
+        let p = load_palette(mut fs, "gfx/palette.lmp")?
+        assert p.rgb(0) == (10, 20, 30)
+        assert p.rgb(255) == (250, 251, 252)
+
+        let bsp = load_bsp_file(mut fs, "maps/test.bsp")?
+        assert bsp.version == 29
+        assert bsp.faces.len() == 1
+
+        let missing_wad = try {
+            load_palette(mut fs, "gfx/nope.lmp")?
+            false
+        } catch {
+            PaletteError.FileNotFound => true,
+            _ => ?,
+        }
+        assert missing_wad
+
+        let missing_bsp = try {
+            load_bsp_file(mut fs, "maps/nope.bsp")?
+            false
+        } catch {
+            BspError.FileNotFound => true,
+            _ => ?,
+        }
+        assert missing_bsp
+
+        // Wrong-size palette through the loader (load_hunk_file adds a NUL).
+        std.sys.Fs.write("/id/gfx/short.lmp", [1, 2, 3])?
+        let wrong_size = try {
+            load_palette(mut fs, "gfx/short.lmp")?
+            false
+        } catch {
+            PaletteError.WrongSize => true,
+            _ => ?,
+        }
+        assert wrong_size
+    }
+}
