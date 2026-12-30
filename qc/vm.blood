@@ -1,0 +1,1573 @@
+// q1qc — Quake 1 QuakeC VM: interpreter and mutable state.
+//
+// Transliterated from WinQuake pr_exec.c (PR_ExecuteProgram / PR_Statement,
+// PR_EnterFunction / PR_LeaveFunction, PR_RunError) and the edict half of
+// pr_edict.c (ED_Alloc / ED_Free / ED_ClearEdict). Builtins live in
+// builtins.blood; the host boundary is `Host` there.
+//
+// State layout:
+//   globals  Vec<u8>      numglobals words x 4 bytes (copy of the progs image)
+//   edicts   Vec<u8>      max_edicts x entityfields x 4 bytes
+//   edict 0 is the world. An entity reference stored in a global or edict
+//   field is a byte offset from the start of the edict array
+//   (EDICT_TO_PROG: edict_number * entity_size), so world is 0. WinQuake's
+//   pr_edict_size also counts the C-only edict_t prefix; this VM stores only
+//   the QC-visible entvars_t region, so the numbers differ from C while
+//   staying opaque to QC code.
+//
+// Differences from C, all safe-side:
+//   - OP_EQ_S / OP_NE_S compare bytes and return 1.0/0.0 (C returns strcmp's
+//     arbitrary non-zero integer for NE_S).
+//   - string_t offsets are bounds-checked; a bad offset is VmError.BadString
+//     instead of a wild pointer read.
+//   - ftos/vtos append a fresh NUL-terminated string to the string table
+//     (stable offsets) instead of overwriting a static 128-byte buffer.
+//   - every statement globals/edict access is range-checked.
+//   - OP_STATE's "assignment to world entity" guard fires only when
+//     `state_active` is set (the VM starts in ss_loading, like SV_SpawnServer).
+
+namespace q1qc
+
+//=============================================================================
+// Constants (pr_comp.h / quakedef.h / server.h)
+//=============================================================================
+
+/// OFS_NULL: globals[0], always 0.
+pub const OFS_NULL: i64 = 0
+/// OFS_RETURN: globals[1..3], the return value slot.
+pub const OFS_RETURN: i64 = 1
+/// OFS_PARM0: globals[4..], each parameter gets three words.
+pub const OFS_PARM0: i64 = 4
+/// RESERVED_OFS: 28; first free global slot after the 8 parameter slots.
+pub const RESERVED_OFS: i64 = 28
+
+/// MAX_STACK_DEPTH (pr_exec.c): entering function number 32 fails.
+pub const MAX_STACK_DEPTH: u64 = 32
+/// LOCALSTACK_SIZE (pr_exec.c): saved local words across all frames.
+pub const LOCALSTACK_SIZE: u64 = 2048
+/// MAX_EDICTS (quakedef.h): sv.max_edicts / Hunk_AllocName slot count.
+pub const MAX_EDICTS: u64 = 600
+/// MAX_MODELS / MAX_SOUNDS: precache table sizes.
+pub const MAX_MODELS: u64 = 256
+pub const MAX_SOUNDS: u64 = 256
+/// MAX_LIGHTSTYLES: sv.lightstyles entries (checked here; C has no bound).
+pub const MAX_LIGHTSTYLES: u64 = 64
+/// NUM_SPAWN_PARMS (server.h): client_t.spawn_parms and the parm1..parm16 globals.
+pub const NUM_SPAWN_PARMS: u64 = 16
+/// FL_ONGROUND (server.h): bit 512 in entvars_t.flags.
+pub const FL_ONGROUND: i32 = 512
+/// Statement budget per PR_ExecuteProgram call ("runaway loop error").
+pub const RUNAWAY_LIMIT: i64 = 100000
+
+// Opcode numbers: the exact order of the enum in pr_comp.h (66 entries).
+pub const OP_DONE: u16 = 0
+pub const OP_MUL_F: u16 = 1
+pub const OP_MUL_V: u16 = 2
+pub const OP_MUL_FV: u16 = 3
+pub const OP_MUL_VF: u16 = 4
+pub const OP_DIV_F: u16 = 5
+pub const OP_ADD_F: u16 = 6
+pub const OP_ADD_V: u16 = 7
+pub const OP_SUB_F: u16 = 8
+pub const OP_SUB_V: u16 = 9
+pub const OP_EQ_F: u16 = 10
+pub const OP_EQ_V: u16 = 11
+pub const OP_EQ_S: u16 = 12
+pub const OP_EQ_E: u16 = 13
+pub const OP_EQ_FNC: u16 = 14
+pub const OP_NE_F: u16 = 15
+pub const OP_NE_V: u16 = 16
+pub const OP_NE_S: u16 = 17
+pub const OP_NE_E: u16 = 18
+pub const OP_NE_FNC: u16 = 19
+pub const OP_LE: u16 = 20
+pub const OP_GE: u16 = 21
+pub const OP_LT: u16 = 22
+pub const OP_GT: u16 = 23
+pub const OP_LOAD_F: u16 = 24
+pub const OP_LOAD_V: u16 = 25
+pub const OP_LOAD_S: u16 = 26
+pub const OP_LOAD_ENT: u16 = 27
+pub const OP_LOAD_FLD: u16 = 28
+pub const OP_LOAD_FNC: u16 = 29
+pub const OP_ADDRESS: u16 = 30
+pub const OP_STORE_F: u16 = 31
+pub const OP_STORE_V: u16 = 32
+pub const OP_STORE_S: u16 = 33
+pub const OP_STORE_ENT: u16 = 34
+pub const OP_STORE_FLD: u16 = 35
+pub const OP_STORE_FNC: u16 = 36
+pub const OP_STOREP_F: u16 = 37
+pub const OP_STOREP_V: u16 = 38
+pub const OP_STOREP_S: u16 = 39
+pub const OP_STOREP_ENT: u16 = 40
+pub const OP_STOREP_FLD: u16 = 41
+pub const OP_STOREP_FNC: u16 = 42
+pub const OP_RETURN: u16 = 43
+pub const OP_NOT_F: u16 = 44
+pub const OP_NOT_V: u16 = 45
+pub const OP_NOT_S: u16 = 46
+pub const OP_NOT_ENT: u16 = 47
+pub const OP_NOT_FNC: u16 = 48
+pub const OP_IF: u16 = 49
+pub const OP_IFNOT: u16 = 50
+pub const OP_CALL0: u16 = 51
+pub const OP_CALL1: u16 = 52
+pub const OP_CALL2: u16 = 53
+pub const OP_CALL3: u16 = 54
+pub const OP_CALL4: u16 = 55
+pub const OP_CALL5: u16 = 56
+pub const OP_CALL6: u16 = 57
+pub const OP_CALL7: u16 = 58
+pub const OP_CALL8: u16 = 59
+pub const OP_STATE: u16 = 60
+pub const OP_GOTO: u16 = 61
+pub const OP_AND: u16 = 62
+pub const OP_OR: u16 = 63
+pub const OP_BITAND: u16 = 64
+pub const OP_BITOR: u16 = 65
+
+/// pr_opnames[] from pr_exec.c; index is the opcode number.
+pub const OP_NAMES: [str; 66] = [
+    "DONE", "MUL_F", "MUL_V", "MUL_FV", "MUL_VF", "DIV_F", "ADD_F", "ADD_V", "SUB_F", "SUB_V",
+    "EQ_F", "EQ_V", "EQ_S", "EQ_E", "EQ_FNC", "NE_F", "NE_V", "NE_S", "NE_E", "NE_FNC",
+    "LE", "GE", "LT", "GT",
+    "LOAD_F", "LOAD_V", "LOAD_S", "LOAD_ENT", "LOAD_FLD", "LOAD_FNC", "ADDRESS",
+    "STORE_F", "STORE_V", "STORE_S", "STORE_ENT", "STORE_FLD", "STORE_FNC",
+    "STOREP_F", "STOREP_V", "STOREP_S", "STOREP_ENT", "STOREP_FLD", "STOREP_FNC",
+    "RETURN", "NOT_F", "NOT_V", "NOT_S", "NOT_ENT", "NOT_FNC", "IF", "IFNOT",
+    "CALL0", "CALL1", "CALL2", "CALL3", "CALL4", "CALL5", "CALL6", "CALL7", "CALL8",
+    "STATE", "GOTO", "AND", "OR", "BITAND", "BITOR",
+]
+
+/// PR_RunError and the VM's structural checks.
+@derive(Copy, Show)
+pub enum VmError {
+    /// Entry function or CALL target out of range (or a builtin passed to execute).
+    BadFunction(u64)
+    /// Builtin table index >= NUM_BUILTINS ("Bad builtin call number").
+    BadBuiltin(u64)
+    /// Opcode number not in pr_comp.h.
+    BadOpcode(u16)
+    /// Statement index outside the statement table.
+    BadStatement(i64)
+    /// Global word offset outside the globals region.
+    BadGlobal(i64)
+    /// Entity reference (byte offset) or edict number out of range.
+    BadEdict(u64)
+    /// Field word offset outside one entity record.
+    BadField(i64)
+    /// String offset outside the string table.
+    BadString(i64)
+    /// STOREP/LOAD/ADDRESS pointer outside the edict array.
+    BadAddress(i64)
+    /// CALL to function 0 ("NULL function").
+    NullFunction
+    /// PR_EnterFunction depth reached MAX_STACK_DEPTH.
+    StackOverflow
+    /// PR_EnterFunction localstack overflow or PR_LeaveFunction underflow.
+    LocalsOverflow
+    /// 100000 statements executed in one execute() call.
+    RunawayLoop
+    /// OP_ADDRESS of the world edict while state_active (ss_active).
+    AssignmentToWorld
+    /// PF_Fixme slot, or a Quake2-only builtin in WinQuake's table.
+    UnimplementedBuiltin(u64)
+    /// A PR_RunError / QC error() / objerror(): the text was sent to the
+    /// host print sink (kind PRINT_ERROR) and logged when logging is on.
+    ScriptError
+    /// A required system global (self, time, v_forward, ...) is absent.
+    MissingGlobal
+    /// A required entity field (origin, nextthink, ...) is absent.
+    MissingField
+    /// Sound/lightstyle parameter outside the range C Sys_Errors on.
+    BadParm
+    /// execute() was handed more than 8 arguments.
+    TooManyArgs
+    /// ED_Alloc ran off MAX_EDICTS ("no free edicts").
+    TooManyEdicts
+}
+
+//=============================================================================
+// Small value types
+//=============================================================================
+
+/// Three floats, as entvars_t vectors and OP_*_V operands.
+@derive(Copy, Show)
+pub struct Vec3 {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+pub fn vec3(x: f32, y: f32, z: f32) -> Vec3 {
+    Vec3 { x, y, z }
+}
+
+pub fn vec3_zero() -> Vec3 {
+    Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+pub fn vec3_add(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+pub fn vec3_sub(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+pub fn vec3_scale(a: Vec3, s: f32) -> Vec3 {
+    Vec3 { x: a.x * s, y: a.y * s, z: a.z * s }
+}
+
+pub fn vec3_dot(a: Vec3, b: Vec3) -> f32 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+pub fn vec3_len(a: Vec3) -> f32 {
+    std.f32.sqrt(a.x * a.x + a.y * a.y + a.z * a.z)
+}
+
+pub fn vec3_eq(a: Vec3, b: Vec3) -> bool {
+    a.x == b.x && a.y == b.y && a.z == b.z
+}
+
+/// Arguments to `Vm.execute`. Arguments fill OFS_PARM0..; up to 8.
+@derive(Copy, Show)
+pub enum QcValue {
+    Float(f32)
+    Vector(Vec3)
+    /// String table offset (string_t).
+    String(u64)
+    /// Edict number (0 = world); converted to the byte-offset encoding.
+    Edict(u64)
+    /// Function index as a QC function value.
+    Func(u64)
+    /// Raw 32-bit pattern (e.g. a field offset for `find`).
+    Raw(u32)
+}
+
+/// The return value slot (OFS_RETURN, 3 words) as raw bits plus the entity
+/// size needed to decode an entity return.
+@derive(Copy, Show)
+pub struct QcResult {
+    pub w0: u32
+    pub w1: u32
+    pub w2: u32
+    pub entity_size: u64
+}
+
+/// Return slot as a float (also how integer/boolean returns read).
+pub fn QcResult.as_float(r: QcResult) -> f32 {
+    std.f32.from_bits(r.w0)
+}
+
+/// Return slot as a signed 32-bit integer (string_t, entity offset, function).
+pub fn QcResult.as_int(r: QcResult) -> i32 {
+    std.u32.cast_signed(r.w0)
+}
+
+/// Return slot as an unsigned 32-bit word.
+pub fn QcResult.as_word(r: QcResult) -> u32 {
+    r.w0
+}
+
+/// Return slot is non-zero (QC truthiness uses raw int bits for jumps; this
+/// tests the float value, so 0.0 is false and anything else, NaN included, true).
+pub fn QcResult.as_bool(r: QcResult) -> bool {
+    std.f32.from_bits(r.w0) != 0.0
+}
+
+/// Return slot as a vector (3 words).
+pub fn QcResult.as_vector(r: QcResult) -> Vec3 {
+    Vec3 {
+        x: std.f32.from_bits(r.w0)
+        y: std.f32.from_bits(r.w1)
+        z: std.f32.from_bits(r.w2)
+    }
+}
+
+/// Return slot as an entity number (raw byte offset / entity size; world is 0).
+pub fn QcResult.as_edict(r: QcResult) -> u64 {
+    if r.entity_size == 0 {
+        return 0
+    }
+    r.w0.to_u64() / r.entity_size
+}
+
+/// Return slot as a string offset.
+pub fn QcResult.as_string_ofs(r: QcResult) -> u64 {
+    r.w0.to_u64()
+}
+
+/// Return slot as a function index.
+pub fn QcResult.as_func(r: QcResult) -> u64 {
+    r.w0.to_u64()
+}
+
+/// Saved call frame: caller's statement index and function (prstack_t).
+@derive(Copy)
+priv struct Frame {
+    s: i64
+    f: u64
+}
+
+/// Word offsets of the symbol names the interpreter and builtins touch,
+/// resolved once in `Vm.new`. `None` when the loaded progs does not declare
+/// that global/field (hand-built test progs omit most of them).
+priv struct Syms {
+    self_g: Option<u64>
+    other_g: Option<u64>
+    time_g: Option<u64>
+    v_forward_g: Option<u64>
+    v_right_g: Option<u64>
+    v_up_g: Option<u64>
+    msg_entity_g: Option<u64>
+    parm1_g: Option<u64>
+    trace_allsolid_g: Option<u64>
+    trace_startsolid_g: Option<u64>
+    trace_fraction_g: Option<u64>
+    trace_inwater_g: Option<u64>
+    trace_inopen_g: Option<u64>
+    trace_endpos_g: Option<u64>
+    trace_plane_normal_g: Option<u64>
+    trace_plane_dist_g: Option<u64>
+    trace_ent_g: Option<u64>
+    f_origin: Option<u64>
+    f_angles: Option<u64>
+    f_mins: Option<u64>
+    f_maxs: Option<u64>
+    f_size: Option<u64>
+    f_model: Option<u64>
+    f_modelindex: Option<u64>
+    f_frame: Option<u64>
+    f_colormap: Option<u64>
+    f_skin: Option<u64>
+    f_nextthink: Option<u64>
+    f_think: Option<u64>
+    f_solid: Option<u64>
+    f_chain: Option<u64>
+    f_ideal_yaw: Option<u64>
+    f_yaw_speed: Option<u64>
+    f_flags: Option<u64>
+    f_groundentity: Option<u64>
+    f_takedamage: Option<u64>
+    f_goalentity: Option<u64>
+}
+
+priv fn lookup_syms(p: Progs) -> Syms {
+    Syms {
+        self_g: p.global_index("self")
+        other_g: p.global_index("other")
+        time_g: p.global_index("time")
+        v_forward_g: p.global_index("v_forward")
+        v_right_g: p.global_index("v_right")
+        v_up_g: p.global_index("v_up")
+        msg_entity_g: p.global_index("msg_entity")
+        parm1_g: p.global_index("parm1")
+        trace_allsolid_g: p.global_index("trace_allsolid")
+        trace_startsolid_g: p.global_index("trace_startsolid")
+        trace_fraction_g: p.global_index("trace_fraction")
+        trace_inwater_g: p.global_index("trace_inwater")
+        trace_inopen_g: p.global_index("trace_inopen")
+        trace_endpos_g: p.global_index("trace_endpos")
+        trace_plane_normal_g: p.global_index("trace_plane_normal")
+        trace_plane_dist_g: p.global_index("trace_plane_dist")
+        trace_ent_g: p.global_index("trace_ent")
+        f_origin: p.field_offset("origin")
+        f_angles: p.field_offset("angles")
+        f_mins: p.field_offset("mins")
+        f_maxs: p.field_offset("maxs")
+        f_size: p.field_offset("size")
+        f_model: p.field_offset("model")
+        f_modelindex: p.field_offset("modelindex")
+        f_frame: p.field_offset("frame")
+        f_colormap: p.field_offset("colormap")
+        f_skin: p.field_offset("skin")
+        f_nextthink: p.field_offset("nextthink")
+        f_think: p.field_offset("think")
+        f_solid: p.field_offset("solid")
+        f_chain: p.field_offset("chain")
+        f_ideal_yaw: p.field_offset("ideal_yaw")
+        f_yaw_speed: p.field_offset("yaw_speed")
+        f_flags: p.field_offset("flags")
+        f_groundentity: p.field_offset("groundentity")
+        f_takedamage: p.field_offset("takedamage")
+        f_goalentity: p.field_offset("goalentity")
+    }
+}
+
+//=============================================================================
+// The VM
+//=============================================================================
+
+/// Running QuakeC machine: owns the progs, the globals, the edict array, the
+/// call stack and the host callback table (builtins.blood).
+pub struct Vm {
+    /// The loaded progs; the string table grows as temporary strings are
+    /// created (`fresh_string`).
+    pub progs: Progs
+    /// Globals: numglobals * 4 bytes, word-addressed like pr_globals.
+    pub globals: Vec<u8>
+    /// Edict records: MAX_EDICTS * entityfields * 4 bytes.
+    pub edicts: Vec<u8>
+    /// sv.num_edicts: one past the highest edict slot ever allocated.
+    /// Starts at maxclients + 1 (world + reserved client slots).
+    pub num_edicts: u64
+    /// sv.max_edicts = MAX_EDICTS.
+    pub max_edicts: u64
+    /// svs.maxclients; WinQuake single-player default is 1.
+    pub maxclients: u64
+    /// sv.time: used by ED_Alloc's reuse policy and ED_Free's freetime.
+    pub time: f32
+    /// ss_active vs ss_loading: OP_ADDRESS rejects writes to the world only
+    /// while active. Starts false (loading), like SV_SpawnServer.
+    pub state_active: bool
+    /// Host callbacks; `.None` means every host-dependent builtin takes its
+    /// safe default and bumps `host_missing`.
+    pub host: Option<Host>
+    /// Calls to builtins that need a host callback (host present or not).
+    pub host_requests: u64
+    /// Calls where the needed host callback was absent.
+    pub host_missing: u64
+    /// Precache tables (sv.model_precache / sv.sound_precache), in order;
+    /// setmodel and findradius-style lookups use them. modelindex is the
+    /// position in `precache_models`.
+    pub precache_models: Vec<str>
+    pub precache_sounds: Vec<str>
+    /// svs.changelevel_issued.
+    pub changelevel_issued: bool
+    /// pr_trace (PF_traceon / PF_traceoff); kept for host tools, not printed.
+    pub trace: bool
+    /// client_t.spawn_parms for PF_setspawnparms; the embedder fills it.
+    pub spawn_parms: Vec<f32>
+    /// When true, print-family builtins append their text to `log`.
+    pub log_enabled: bool
+    /// Captured print-family output (error text included), when log_enabled.
+    pub log: Vec<str>
+    /// The failing statement / function of the last execute() (C's
+    /// pr_xstatement / pr_xfunction), preserved after a VmError.
+    pub xstatement: i64
+    pub xfunction: u64
+    priv syms: Syms
+    priv frames: Vec<Frame>
+    priv localstack: Vec<i32>
+    priv free: Vec<bool>
+    priv freetime: Vec<f32>
+    priv rng: u64
+}
+
+/// Create a VM for `progs`: copies the globals image, allocates MAX_EDICTS
+/// zeroed edict records, reserves slots 0..maxclients (world + client) as
+/// SV_SpawnServer does, resolves the symbol cache, and starts at time 1.0 in
+/// ss_loading with no host.
+pub fn Vm.new(move progs: Progs) -> Vm {
+    let syms = lookup_syms(progs)
+    let esz = progs.entity_size()
+    let maxe: u64 = MAX_EDICTS
+    let maxclients: u64 = 1
+    let globals = progs.globals.clone()
+    let edicts = Vec.zeroed_u8(maxe * esz)
+    let free = Vec.with_capacity<bool>(maxe)
+    let freetime = Vec.with_capacity<f32>(maxe)
+    for _ in 0..maxe {
+        free.push(false)
+        freetime.push(0.0)
+    }
+    let spawn_parms = Vec.with_capacity<f32>(NUM_SPAWN_PARMS)
+    for _ in 0..NUM_SPAWN_PARMS {
+        spawn_parms.push(0.0)
+    }
+    Vm {
+        progs
+        globals
+        edicts
+        num_edicts: maxclients + 1
+        max_edicts: maxe
+        maxclients
+        time: 1.0
+        state_active: false
+        host: .None
+        host_requests: 0
+        host_missing: 0
+        precache_models: Vec.new<str>()
+        precache_sounds: Vec.new<str>()
+        changelevel_issued: false
+        trace: false
+        spawn_parms
+        log_enabled: false
+        log: Vec.new<str>()
+        xstatement: 0
+        xfunction: 0
+        syms
+        frames: Vec.new<Frame>()
+        localstack: Vec.new<i32>()
+        free
+        freetime
+        rng: 2685821657736338717
+    }
+}
+
+/// Bytes per edict record (entityfields * 4).
+pub fn Vm.entity_size(v: Vm) -> u64 {
+    v.progs.entityfields * 4
+}
+
+/// Number of global words.
+pub fn Vm.num_globals(v: Vm) -> u64 {
+    v.globals.len() / 4
+}
+
+/// Set sv.time and mirror it into the QC `time` global when present.
+pub fn Vm.set_time(mut v: Vm, t: f32) {
+    v.time = t
+    let g = v.syms.time_g
+    match g {
+        .Some(o) => {
+            let _ = v.set_gf32(o.to_i64(), t) ?? ()
+        }
+        .None => {}
+    }
+}
+
+/// ss_active flag: enables the "assignment to world entity" guard.
+pub fn Vm.set_active(mut v: Vm, active: bool) {
+    v.state_active = active
+}
+
+/// Install the host callback table (takes ownership of it).
+pub fn Vm.set_host(mut v: Vm, move host: Host) {
+    v.host = .Some(host)
+}
+
+/// Remove the host (host-dependent builtins fall back to safe defaults again).
+pub fn Vm.clear_host(mut v: Vm) {
+    v.host = .None
+}
+
+/// Register a precached model before spawning (SV_SpawnServer puts the world
+/// model at index 0 of sv.model_precache).
+pub fn Vm.add_precached_model(mut v: Vm, name: str) {
+    v.precache_models.push(name.clone())
+}
+
+/// Register a precached sound before spawning.
+pub fn Vm.add_precached_sound(mut v: Vm, name: str) {
+    v.precache_sounds.push(name.clone())
+}
+
+//=============================================================================
+// String table access
+//=============================================================================
+
+/// Raw bytes of the string at `ofs`, failing when the offset is outside the
+/// (grown) string table. Callers that already validated can use
+/// `progs.string_bytes`.
+pub fn Vm.checked_string(v: Vm, ofs: u64) -> [u8] fails { VmError } {
+    if !v.progs.string_valid(ofs) {
+        fail VmError.BadString(ofs.to_i64())
+    }
+    v.progs.string_bytes(ofs)
+}
+
+/// Raw bytes of the string at `ofs` (empty when out of range).
+pub fn Vm.string_slice(v: Vm, ofs: u64) -> [u8] {
+    v.progs.string_bytes(ofs)
+}
+
+/// Lossy UTF-8 copy of the string at `ofs` for host callbacks and messages.
+pub fn Vm.string_str(v: Vm, ofs: u64) -> str {
+    std.text.from_utf8_lossy(v.progs.string_bytes(ofs))
+}
+
+/// Append a NUL-terminated copy of `text` at the end of the string table and
+/// return its offset. Mirrors the effect of `pr_string_temp` without
+/// overwriting earlier results (offsets stay valid).
+pub fn Vm.fresh_string(mut v: Vm, text: str) -> u64 {
+    let at = v.progs.strings.len()
+    v.progs.strings.push_str(text)
+    v.progs.strings.push_byte(0)
+    at
+}
+
+/// strcmp(strings[a], strings[b]) == 0 with bounds checks.
+pub fn Vm.strings_equal(v: Vm, a: u64, b: u64) -> bool fails { VmError } {
+    let sa = v.checked_string(a)?
+    let sb = v.checked_string(b)?
+    qc_bytes_eq(sa, sb)
+}
+
+//=============================================================================
+// Globals: word-addressed byte buffer
+//=============================================================================
+
+/// One 32-bit global word at word offset `ofs` (checked).
+pub fn Vm.gword(v: Vm, ofs: i64) -> u32 fails { VmError } {
+    if ofs < 0 {
+        fail VmError.BadGlobal(ofs)
+    }
+    let at = ofs.to_u64() * 4
+    if at + 4 > v.globals.len() {
+        fail VmError.BadGlobal(ofs)
+    }
+    qc_rd_u32(v.globals.view_of(), at)
+}
+
+pub fn Vm.set_gword(mut v: Vm, ofs: i64, bits: u32) -> () fails { VmError } {
+    if ofs < 0 {
+        fail VmError.BadGlobal(ofs)
+    }
+    let at = ofs.to_u64() * 4
+    if at + 4 > v.globals.len() {
+        fail VmError.BadGlobal(ofs)
+    }
+    v.globals.put_u32_le(at, bits)
+}
+
+pub fn Vm.gf32(v: Vm, ofs: i64) -> f32 fails { VmError } {
+    std.f32.from_bits(v.gword(ofs)?)
+}
+
+pub fn Vm.set_gf32(mut v: Vm, ofs: i64, x: f32) -> () fails { VmError } {
+    v.set_gword(ofs, std.f32.to_bits(x))?;
+}
+
+pub fn Vm.gvec(v: Vm, ofs: i64) -> Vec3 fails { VmError } {
+    let x = v.gf32(ofs)?
+    let y = v.gf32(ofs + 1)?
+    let z = v.gf32(ofs + 2)?
+    Vec3 { x, y, z }
+}
+
+pub fn Vm.set_gvec(mut v: Vm, ofs: i64, val: Vec3) -> () fails { VmError } {
+    let _ = v.gword(ofs + 2)? // bounds-check all three words before writing
+    v.set_gword(ofs, std.f32.to_bits(val.x))?
+    v.set_gword(ofs + 1, std.f32.to_bits(val.y))?
+    v.set_gword(ofs + 2, std.f32.to_bits(val.z))?
+}
+
+/// Convert an entity reference (byte offset) to an edict number: aligned to
+/// entity_size and inside MAX_EDICTS.
+pub fn Vm.edict_from_offset(v: Vm, raw: u64) -> u64 fails { VmError } {
+    let esz = v.entity_size()
+    if raw % esz != 0 {
+        fail VmError.BadEdict(raw)
+    }
+    let n = raw / esz
+    if n >= v.max_edicts {
+        fail VmError.BadEdict(raw)
+    }
+    n
+}
+
+/// Edict number -> entity reference (byte offset), bounds-checked.
+pub fn Vm.edict_offset(v: Vm, edict: u64) -> u64 fails { VmError } {
+    if edict >= v.max_edicts {
+        fail VmError.BadEdict(edict)
+    }
+    edict * v.entity_size()
+}
+
+//=============================================================================
+// Typed edict field access (offset = field word offset from fielddefs)
+//=============================================================================
+
+pub fn Vm.get_edict_word(v: Vm, edict: u64, ofs: u64) -> u32 fails { VmError } {
+    if edict >= v.max_edicts {
+        fail VmError.BadEdict(edict)
+    }
+    if ofs + 1 > v.progs.entityfields {
+        fail VmError.BadField(ofs.to_i64())
+    }
+    let at = edict * v.entity_size() + ofs * 4
+    qc_rd_u32(v.edicts.view_of(), at)
+}
+
+pub fn Vm.set_edict_word(mut v: Vm, edict: u64, ofs: u64, bits: u32) -> () fails { VmError } {
+    if edict >= v.max_edicts {
+        fail VmError.BadEdict(edict)
+    }
+    if ofs + 1 > v.progs.entityfields {
+        fail VmError.BadField(ofs.to_i64())
+    }
+    let at = edict * v.entity_size() + ofs * 4
+    v.edicts.put_u32_le(at, bits)
+}
+
+pub fn Vm.get_edict_float(v: Vm, edict: u64, ofs: u64) -> f32 fails { VmError } {
+    std.f32.from_bits(v.get_edict_word(edict, ofs)?)
+}
+
+pub fn Vm.set_edict_float(mut v: Vm, edict: u64, ofs: u64, x: f32) -> () fails { VmError } {
+    v.set_edict_word(edict, ofs, std.f32.to_bits(x))?
+}
+
+pub fn Vm.get_edict_int(v: Vm, edict: u64, ofs: u64) -> i32 fails { VmError } {
+    std.u32.cast_signed(v.get_edict_word(edict, ofs)?)
+}
+
+pub fn Vm.set_edict_int(mut v: Vm, edict: u64, ofs: u64, x: i32) -> () fails { VmError } {
+    v.set_edict_word(edict, ofs, std.i32.cast_unsigned(x))?
+}
+
+pub fn Vm.get_edict_vec(v: Vm, edict: u64, ofs: u64) -> Vec3 fails { VmError } {
+    let x = v.get_edict_float(edict, ofs)?
+    let y = v.get_edict_float(edict, ofs + 1)?
+    let z = v.get_edict_float(edict, ofs + 2)?
+    Vec3 { x, y, z }
+}
+
+pub fn Vm.set_edict_vec(mut v: Vm, edict: u64, ofs: u64, val: Vec3) -> () fails { VmError } {
+    let _ = v.get_edict_word(edict, ofs + 2)? // bounds-check all three words
+    v.set_edict_float(edict, ofs, val.x)?
+    v.set_edict_float(edict, ofs + 1, val.y)?
+    v.set_edict_float(edict, ofs + 2, val.z)?
+}
+
+/// String field as its raw string_t offset.
+pub fn Vm.get_edict_string_ofs(v: Vm, edict: u64, ofs: u64) -> u64 fails { VmError } {
+    v.get_edict_word(edict, ofs)?.to_u64()
+}
+
+pub fn Vm.set_edict_string_ofs(mut v: Vm, edict: u64, ofs: u64, str_ofs: u64) -> () fails { VmError } {
+    v.set_edict_word(edict, ofs, str_ofs.to_u32())?
+}
+
+/// Entity field as an edict number (0 = world).
+pub fn Vm.get_edict_edict(v: Vm, edict: u64, ofs: u64) -> u64 fails { VmError } {
+    let raw = v.get_edict_word(edict, ofs)?.to_u64()
+    v.edict_from_offset(raw)?
+}
+
+pub fn Vm.set_edict_edict(mut v: Vm, edict: u64, ofs: u64, target: u64) -> () fails { VmError } {
+    let raw = v.edict_offset(target)?
+    v.set_edict_word(edict, ofs, raw.to_u32())?
+}
+
+/// Function field (function index).
+pub fn Vm.get_edict_func(v: Vm, edict: u64, ofs: u64) -> u64 fails { VmError } {
+    v.get_edict_word(edict, ofs)?.to_u64()
+}
+
+pub fn Vm.set_edict_func(mut v: Vm, edict: u64, ofs: u64, func: u64) -> () fails { VmError } {
+    v.set_edict_word(edict, ofs, func.to_u32())?
+}
+
+priv fn Vm.field_of(v: Vm, name: str) -> u64 fails { VmError } {
+    match v.progs.field_offset(name) {
+        .Some(o) => o,
+        .None => fail VmError.MissingField,
+    }
+}
+
+/// Field word offset by name, or MissingField.
+pub fn Vm.field_offset_checked(v: Vm, name: str) -> u64 fails { VmError } {
+    v.field_of(name)?
+}
+
+// Name-based edict accessors: the field's type is the caller's contract
+// (float vs string offset vs entity number); offsets come from fielddefs.
+
+pub fn Vm.edict_float(v: Vm, edict: u64, name: str) -> f32 fails { VmError } {
+    let ofs = v.field_of(name)?
+    v.get_edict_float(edict, ofs)?
+}
+
+pub fn Vm.set_edict_float_named(mut v: Vm, edict: u64, name: str, x: f32) -> () fails { VmError } {
+    let ofs = v.field_of(name)?
+    v.set_edict_float(edict, ofs, x)?
+}
+
+pub fn Vm.edict_int(v: Vm, edict: u64, name: str) -> i32 fails { VmError } {
+    let ofs = v.field_of(name)?
+    v.get_edict_int(edict, ofs)?
+}
+
+pub fn Vm.set_edict_int_named(mut v: Vm, edict: u64, name: str, x: i32) -> () fails { VmError } {
+    let ofs = v.field_of(name)?
+    v.set_edict_int(edict, ofs, x)?
+}
+
+pub fn Vm.edict_vector(v: Vm, edict: u64, name: str) -> Vec3 fails { VmError } {
+    let ofs = v.field_of(name)?
+    v.get_edict_vec(edict, ofs)?
+}
+
+pub fn Vm.set_edict_vector_named(mut v: Vm, edict: u64, name: str, val: Vec3) -> () fails { VmError } {
+    let ofs = v.field_of(name)?
+    v.set_edict_vec(edict, ofs, val)?
+}
+
+pub fn Vm.edict_string_ofs(v: Vm, edict: u64, name: str) -> u64 fails { VmError } {
+    let ofs = v.field_of(name)?
+    v.get_edict_string_ofs(edict, ofs)?
+}
+
+pub fn Vm.set_edict_string_ofs_named(mut v: Vm, edict: u64, name: str, str_ofs: u64) -> () fails { VmError } {
+    let ofs = v.field_of(name)?
+    v.set_edict_string_ofs(edict, ofs, str_ofs)?
+}
+
+/// Entity field by name, as an edict number (0 = world).
+pub fn Vm.edict_edict(v: Vm, edict: u64, name: str) -> u64 fails { VmError } {
+    let ofs = v.field_of(name)?
+    v.get_edict_edict(edict, ofs)?
+}
+
+pub fn Vm.set_edict_edict_named(mut v: Vm, edict: u64, name: str, target: u64) -> () fails { VmError } {
+    let ofs = v.field_of(name)?
+    v.set_edict_edict(edict, ofs, target)?
+}
+
+pub fn Vm.edict_func(v: Vm, edict: u64, name: str) -> u64 fails { VmError } {
+    let ofs = v.field_of(name)?
+    v.get_edict_func(edict, ofs)?
+}
+
+pub fn Vm.set_edict_func_named(mut v: Vm, edict: u64, name: str, func: u64) -> () fails { VmError } {
+    let ofs = v.field_of(name)?
+    v.set_edict_func(edict, ofs, func)?
+}
+
+//=============================================================================
+// Typed global access by name
+//=============================================================================
+
+priv fn Vm.global_of(v: Vm, name: str) -> u64 fails { VmError } {
+    match v.progs.global_index(name) {
+        .Some(o) => o,
+        .None => fail VmError.MissingGlobal,
+    }
+}
+
+pub fn Vm.global_float(v: Vm, name: str) -> f32 fails { VmError } {
+    let ofs = v.global_of(name)?
+    v.gf32(ofs.to_i64())?
+}
+
+pub fn Vm.set_global_float(mut v: Vm, name: str, x: f32) -> () fails { VmError } {
+    let ofs = v.global_of(name)?
+    v.set_gf32(ofs.to_i64(), x)?
+}
+
+pub fn Vm.global_int(v: Vm, name: str) -> i32 fails { VmError } {
+    let ofs = v.global_of(name)?
+    std.u32.cast_signed(v.gword(ofs.to_i64())?)
+}
+
+pub fn Vm.set_global_int(mut v: Vm, name: str, x: i32) -> () fails { VmError } {
+    let ofs = v.global_of(name)?
+    v.set_gword(ofs.to_i64(), std.i32.cast_unsigned(x))?
+}
+
+pub fn Vm.global_vector(v: Vm, name: str) -> Vec3 fails { VmError } {
+    let ofs = v.global_of(name)?
+    v.gvec(ofs.to_i64())?
+}
+
+pub fn Vm.set_global_vector(mut v: Vm, name: str, val: Vec3) -> () fails { VmError } {
+    let ofs = v.global_of(name)?
+    v.set_gvec(ofs.to_i64(), val)?
+}
+
+/// String global: returns the raw string_t offset.
+pub fn Vm.global_string_ofs(v: Vm, name: str) -> u64 fails { VmError } {
+    let ofs = v.global_of(name)?
+    let w = v.gword(ofs.to_i64())?
+    w.to_u64()
+}
+
+pub fn Vm.set_global_string_ofs(mut v: Vm, name: str, str_ofs: u64) -> () fails { VmError } {
+    let ofs = v.global_of(name)?
+    v.set_gword(ofs.to_i64(), str_ofs.to_u32())?
+}
+
+/// Entity global as an edict number (0 = world).
+pub fn Vm.global_edict(v: Vm, name: str) -> u64 fails { VmError } {
+    let ofs = v.global_of(name)?
+    let raw = v.gword(ofs.to_i64())?.to_u64()
+    v.edict_from_offset(raw)?
+}
+
+pub fn Vm.set_global_edict(mut v: Vm, name: str, edict: u64) -> () fails { VmError } {
+    let ofs = v.global_of(name)?
+    let raw = v.edict_offset(edict)?
+    v.set_gword(ofs.to_i64(), raw.to_u32())?
+}
+
+/// Function global (e.g. `main` function pointers in progs globals).
+pub fn Vm.global_func(v: Vm, name: str) -> u64 fails { VmError } {
+    let ofs = v.global_of(name)?
+    v.gword(ofs.to_i64())?.to_u64()
+}
+
+//=============================================================================
+// Edict allocation (ED_Alloc / ED_Free / ED_ClearEdict)
+//=============================================================================
+
+/// ED_ClearEdict: zero the entity record and clear the free flag.
+priv fn Vm.clear_edict(mut v: Vm, ed: u64) {
+    let esz = v.entity_size()
+    let base = ed * esz
+    for k in 0..esz {
+        v.edicts[base + k] = 0
+    }
+    v.free[ed] = false
+}
+
+/// Ed_Alloc: reuse the lowest free edict above the client slots whose
+/// freetime is under 2.0 or more than 0.5 behind sv.time, else bump
+/// num_edicts (up to MAX_EDICTS).
+pub fn Vm.spawn_edict(mut v: Vm) -> u64 fails { VmError } {
+    let i = v.maxclients + 1
+    while i < v.num_edicts {
+        if v.free[i] && (v.freetime[i] < 2.0 || v.time - v.freetime[i] > 0.5) {
+            v.clear_edict(i)
+            return i
+        }
+        i += 1
+    }
+    if i >= v.max_edicts {
+        fail VmError.TooManyEdicts
+    }
+    v.num_edicts += 1
+    v.clear_edict(i)
+    i
+}
+
+priv fn Vm.set_field_f32_if(mut v: Vm, field: Option<u64>, ed: u64, x: f32) {
+    match field {
+        .Some(o) => {
+            let _ = v.set_edict_float(ed, o, x) ?? ()
+        }
+        .None => {}
+    }
+}
+
+priv fn Vm.set_field_word_if(mut v: Vm, field: Option<u64>, ed: u64, bits: u32) {
+    match field {
+        .Some(o) => {
+            let _ = v.set_edict_word(ed, o, bits) ?? ()
+        }
+        .None => {}
+    }
+}
+
+priv fn Vm.set_field_vec_if(mut v: Vm, field: Option<u64>, ed: u64, val: Vec3) {
+    match field {
+        .Some(o) => {
+            let _ = v.set_edict_vec(ed, o, val) ?? ()
+        }
+        .None => {}
+    }
+}
+
+/// ED_Free: unlink (host notification), mark free, clear the same fields C
+/// zeroes, and stamp freetime = sv.time.
+pub fn Vm.free_edict(mut v: Vm, edict: u64) -> () fails { VmError } {
+    if edict >= v.max_edicts {
+        fail VmError.BadEdict(edict)
+    }
+    v.h_unlink(edict)
+    v.free[edict] = true
+    let f_model = v.syms.f_model
+    let f_takedamage = v.syms.f_takedamage
+    let f_modelindex = v.syms.f_modelindex
+    let f_colormap = v.syms.f_colormap
+    let f_skin = v.syms.f_skin
+    let f_frame = v.syms.f_frame
+    let f_origin = v.syms.f_origin
+    let f_angles = v.syms.f_angles
+    let f_nextthink = v.syms.f_nextthink
+    let f_solid = v.syms.f_solid
+    v.set_field_word_if(f_model, edict, 0)
+    v.set_field_f32_if(f_takedamage, edict, 0.0)
+    v.set_field_f32_if(f_modelindex, edict, 0.0)
+    v.set_field_f32_if(f_colormap, edict, 0.0)
+    v.set_field_f32_if(f_skin, edict, 0.0)
+    v.set_field_f32_if(f_frame, edict, 0.0)
+    v.set_field_vec_if(f_origin, edict, vec3_zero())
+    v.set_field_vec_if(f_angles, edict, vec3_zero())
+    v.set_field_f32_if(f_nextthink, edict, -1.0)
+    v.set_field_f32_if(f_solid, edict, 0.0)
+    v.freetime[edict] = v.time
+}
+
+/// EDICT_NUM validity: true when the free flag is set.
+pub fn Vm.is_free(v: Vm, edict: u64) -> bool {
+    if edict >= v.max_edicts {
+        return true
+    }
+    v.free[edict]
+}
+
+//=============================================================================
+// Call frames (PR_EnterFunction / PR_LeaveFunction)
+//=============================================================================
+
+/// Save the callee's frame words, copy the parameters from OFS_PARM0.. into
+/// the callee frame, push the caller frame. Returns first_statement - 1 (the
+/// caller adds one before executing).
+pub fn Vm.enter_function(mut v: Vm, fi: u64) -> i64 fails { VmError } {
+    if fi == 0 || fi >= v.progs.functions.len() {
+        fail VmError.BadFunction(fi)
+    }
+    let f = v.progs.functions[fi]
+    if f.first_statement < 0 {
+        // Builtins never enter a frame; the CALL site dispatches them.
+        fail VmError.BadFunction(fi)
+    }
+    v.frames.push(Frame { s: v.xstatement, f: v.xfunction })
+    if v.frames.len() >= MAX_STACK_DEPTH {
+        fail VmError.StackOverflow
+    }
+    if f.parm_start < 0 || f.locals < 0 || f.numparms < 0 {
+        fail VmError.BadFunction(fi)
+    }
+    let ps = f.parm_start.to_u64()
+    let c = f.locals.to_u64()
+    let nglob = v.num_globals()
+    if ps > nglob || c > nglob - ps {
+        fail VmError.BadGlobal(f.parm_start.to_i64())
+    }
+    if v.localstack.len() + c > LOCALSTACK_SIZE {
+        fail VmError.LocalsOverflow
+    }
+    for i in 0..c {
+        let w = v.gword((ps + i).to_i64())?
+        v.localstack.push(std.u32.cast_signed(w))
+    }
+    let np = f.numparms.to_u64()
+    if np > MAX_PARMS {
+        fail VmError.BadFunction(fi)
+    }
+    // Copy parameters: each argument slot is 3 words wide at OFS_PARM0, the
+    // callee frame packs them by parm_size (1 for scalars, 3 for vectors).
+    let dst = ps
+    for i in 0..np {
+        let sz = f.parm_size[i].to_u64()
+        if sz > 3 {
+            fail VmError.BadFunction(fi)
+        }
+        for j in 0..sz {
+            let w = v.gword(OFS_PARM0 + (i * 3 + j).to_i64())?
+            v.set_gword(dst.to_i64(), w)?
+            dst += 1
+        }
+    }
+    v.xfunction = fi
+    f.first_statement.to_i64() - 1
+}
+
+/// Restore the caller's locals, pop the frame, return the caller's statement.
+pub fn Vm.leave_function(mut v: Vm) -> i64 fails { VmError } {
+    if v.frames.len() == 0 {
+        fail VmError.LocalsOverflow
+    }
+    let f = v.progs.functions[v.xfunction]
+    let c = f.locals.to_u64()
+    if c > v.localstack.len() {
+        fail VmError.LocalsOverflow
+    }
+    let ps = f.parm_start.to_u64()
+    let base = v.localstack.len() - c
+    for i in 0..c {
+        let val = v.localstack[base + i]
+        v.set_gword((ps + i).to_i64(), std.i32.cast_unsigned(val))?
+    }
+    for _ in 0..c {
+        let _ = v.localstack.pop() ?? 0
+    }
+    let fr = v.frames.pop() ?? Frame { s: 0, f: 0 }
+    v.xfunction = fr.f
+    fr.s
+}
+
+//=============================================================================
+// Pointer (edict array) ops used by STOREP_* / LOAD_* / ADDRESS
+//=============================================================================
+
+priv fn Vm.store_ptr_word(mut v: Vm, raw: u32, bits: u32) -> () fails { VmError } {
+    let at = raw.to_u64()
+    if at % 4 != 0 || at + 4 > v.edicts.len() {
+        fail VmError.BadAddress(raw.to_i64())
+    }
+    v.edicts.put_u32_le(at, bits)
+}
+
+priv fn Vm.store_ptr_vec(mut v: Vm, raw: u32, val: Vec3) -> () fails { VmError } {
+    let at = raw.to_u64()
+    if at % 4 != 0 || at + 12 > v.edicts.len() {
+        fail VmError.BadAddress(raw.to_i64())
+    }
+    v.edicts.put_u32_le(at, std.f32.to_bits(val.x))
+    v.edicts.put_u32_le(at + 4, std.f32.to_bits(val.y))
+    v.edicts.put_u32_le(at + 8, std.f32.to_bits(val.z))
+}
+
+/// Field word offset for LOAD_*/ADDRESS/STOREP_*: the `b` operand of those
+/// opcodes is a *global word offset* whose runtime value is the field offset
+/// (QCC emits `.field` references as EV_FIELD globals, e.g. `health` = 48).
+/// Returned value is validated against the entity record size for `words`.
+priv fn Vm.checked_field_ofs(v: Vm, b_global: i64, words: u64) -> u64 fails { VmError } {
+    let f = std.u32.cast_signed(v.gword(b_global)?)
+    if f < 0 {
+        fail VmError.BadField(f.to_i64())
+    }
+    let fu = f.to_u64()
+    if fu + words > v.progs.entityfields {
+        fail VmError.BadField(f.to_i64())
+    }
+    fu
+}
+
+priv fn Vm.load_field_word(v: Vm, raw: u32, fu: u64) -> u32 fails { VmError } {
+    let _ = v.edict_from_offset(raw.to_u64())?
+    let at = raw.to_u64() + fu * 4
+    if at + 4 > v.edicts.len() {
+        fail VmError.BadField(fu.to_i64())
+    }
+    qc_rd_u32(v.edicts.view_of(), at)
+}
+
+priv fn Vm.load_field_vec(v: Vm, raw: u32, fu: u64) -> Vec3 fails { VmError } {
+    let _ = v.edict_from_offset(raw.to_u64())?
+    let at = raw.to_u64() + fu * 4
+    if at + 12 > v.edicts.len() {
+        fail VmError.BadField(fu.to_i64())
+    }
+    let e = v.edicts.view_of()
+    Vec3 {
+        x: std.f32.from_bits(qc_rd_u32(e, at))
+        y: std.f32.from_bits(qc_rd_u32(e, at + 4))
+        z: std.f32.from_bits(qc_rd_u32(e, at + 8))
+    }
+}
+
+//=============================================================================
+// The interpreter (PR_ExecuteProgram)
+//=============================================================================
+
+/// Execute `func` with `self`/`other` edicts (numbers, 0 = world) and `args`
+/// placed in OFS_PARM0... Reading/returning the value is via QcResult.
+///
+/// Mirrors PR_ExecuteProgram: runaway budget of 100000 statements per call,
+/// MAX_STACK_DEPTH 32 (error on the 32nd nested frame), LOCALSTACK_SIZE 2048
+/// saved local words, builtins dispatched when first_statement < 0.
+/// The call stack is cleared on entry, so a previous failure does not poison
+/// the next call; `xstatement`/`xfunction` keep pointing at the failure site
+/// until the next execute.
+pub fn Vm.execute(
+    mut v: Vm,
+    func: u64,
+    self_edict: u64,
+    other_edict: u64,
+    args: [QcValue],
+) -> QcResult fails { VmError } {
+    if func == 0 || func >= v.progs.functions.len() {
+        fail VmError.BadFunction(func)
+    }
+    if v.progs.functions[func].first_statement < 0 {
+        fail VmError.BadFunction(func)
+    }
+    if self_edict >= v.max_edicts {
+        fail VmError.BadEdict(self_edict)
+    }
+    if other_edict >= v.max_edicts {
+        fail VmError.BadEdict(other_edict)
+    }
+    if args.len() > MAX_PARMS {
+        fail VmError.TooManyArgs
+    }
+    v.frames.clear()
+    v.localstack.clear()
+    v.xfunction = 0
+    v.xstatement = 0
+    let esz = v.entity_size()
+
+    let self_g = v.syms.self_g
+    match self_g {
+        .Some(o) => {
+            v.set_gword(o.to_i64(), (self_edict * esz).to_u32())?
+        }
+        .None => {}
+    }
+    let other_g = v.syms.other_g
+    match other_g {
+        .Some(o) => {
+            v.set_gword(o.to_i64(), (other_edict * esz).to_u32())?
+        }
+        .None => {}
+    }
+
+    // Clear OFS_RETURN and all 8 parameter slots (words 1..27).
+    for i in 0..27 {
+        v.set_gword(OFS_RETURN + i.to_i64(), 0)?
+    }
+    for i in 0..args.len() {
+        let slot = OFS_PARM0 + (i * 3).to_i64()
+        match args[i] {
+            .Float(x) => {
+                v.set_gword(slot, std.f32.to_bits(x))?
+            }
+            .Vector(vec) => {
+                v.set_gvec(slot, vec)?
+            }
+            .String(ofs) => {
+                v.set_gword(slot, ofs.to_u32())?
+            }
+            .Edict(n) => {
+                if n >= v.max_edicts {
+                    fail VmError.BadEdict(n)
+                }
+                v.set_gword(slot, (n * esz).to_u32())?
+            }
+            .Func(fi) => {
+                v.set_gword(slot, fi.to_u32())?
+            }
+            .Raw(bits) => {
+                v.set_gword(slot, bits)?
+            }
+        }
+    }
+
+    let exitdepth = v.frames.len()
+    let enter_s = v.enter_function(func)?
+    let nstat = v.progs.statements.len().to_i64()
+    let nfunc = v.progs.functions.len()
+
+    let out = loop (s: i64 = enter_s + 1, runaway: i64 = RUNAWAY_LIMIT) {
+        if runaway <= 0 {
+            fail VmError.RunawayLoop
+        }
+        if s < 0 || s >= nstat {
+            fail VmError.BadStatement(s)
+        }
+        let st = v.progs.statements[s.to_u64()]
+        v.xstatement = s
+        let wa = st.a.to_i64()
+        let wb = st.b.to_i64()
+        let wc = st.c.to_i64()
+        match st.op {
+            OP_DONE | OP_RETURN => {
+                let w0 = v.gword(wa)?
+                let w1 = v.gword(wa + 1)?
+                let w2 = v.gword(wa + 2)?
+                v.set_gword(OFS_RETURN, w0)?
+                v.set_gword(OFS_RETURN + 1, w1)?
+                v.set_gword(OFS_RETURN + 2, w2)?
+                let caller_s = v.leave_function()?
+                if v.frames.len() == exitdepth {
+                    break QcResult { w0, w1, w2, entity_size: esz }
+                }
+                continue(caller_s + 1, runaway - 1)
+            }
+            OP_ADD_F => {
+                let r = v.gf32(wa)? + v.gf32(wb)?
+                v.set_gf32(wc, r)?
+                continue(s + 1, runaway - 1)
+            }
+            OP_ADD_V => {
+                let x = v.gvec(wa)?
+                let y = v.gvec(wb)?
+                v.set_gvec(wc, vec3_add(x, y))?
+                continue(s + 1, runaway - 1)
+            }
+            OP_SUB_F => {
+                let r = v.gf32(wa)? - v.gf32(wb)?
+                v.set_gf32(wc, r)?
+                continue(s + 1, runaway - 1)
+            }
+            OP_SUB_V => {
+                let x = v.gvec(wa)?
+                let y = v.gvec(wb)?
+                v.set_gvec(wc, vec3_sub(x, y))?
+                continue(s + 1, runaway - 1)
+            }
+            OP_MUL_F => {
+                let r = v.gf32(wa)? * v.gf32(wb)?
+                v.set_gf32(wc, r)?
+                continue(s + 1, runaway - 1)
+            }
+            OP_MUL_V => {
+                let x = v.gvec(wa)?
+                let y = v.gvec(wb)?
+                v.set_gf32(wc, vec3_dot(x, y))?
+                continue(s + 1, runaway - 1)
+            }
+            OP_MUL_FV => {
+                let f = v.gf32(wa)?
+                let y = v.gvec(wb)?
+                v.set_gvec(wc, vec3_scale(y, f))?
+                continue(s + 1, runaway - 1)
+            }
+            OP_MUL_VF => {
+                let x = v.gvec(wa)?
+                let f = v.gf32(wb)?
+                v.set_gvec(wc, vec3_scale(x, f))?
+                continue(s + 1, runaway - 1)
+            }
+            OP_DIV_F => {
+                let r = v.gf32(wa)? / v.gf32(wb)?
+                v.set_gf32(wc, r)?
+                continue(s + 1, runaway - 1)
+            }
+            OP_BITAND => {
+                let x = v.gf32(wa)?.to_i32_sat()
+                let y = v.gf32(wb)?.to_i32_sat()
+                v.set_gf32(wc, (x & y).to_f32())?
+                continue(s + 1, runaway - 1)
+            }
+            OP_BITOR => {
+                let x = v.gf32(wa)?.to_i32_sat()
+                let y = v.gf32(wb)?.to_i32_sat()
+                v.set_gf32(wc, (x | y).to_f32())?
+                continue(s + 1, runaway - 1)
+            }
+            OP_GE => {
+                let r = v.gf32(wa)? >= v.gf32(wb)?
+                v.set_gf32(wc, qc_bool(r))?
+                continue(s + 1, runaway - 1)
+            }
+            OP_LE => {
+                let r = v.gf32(wa)? <= v.gf32(wb)?
+                v.set_gf32(wc, qc_bool(r))?
+                continue(s + 1, runaway - 1)
+            }
+            OP_GT => {
+                let r = v.gf32(wa)? > v.gf32(wb)?
+                v.set_gf32(wc, qc_bool(r))?
+                continue(s + 1, runaway - 1)
+            }
+            OP_LT => {
+                let r = v.gf32(wa)? < v.gf32(wb)?
+                v.set_gf32(wc, qc_bool(r))?
+                continue(s + 1, runaway - 1)
+            }
+            OP_AND => {
+                let x = v.gf32(wa)?
+                let y = v.gf32(wb)?
+                v.set_gf32(wc, qc_bool(x != 0.0 && y != 0.0))?
+                continue(s + 1, runaway - 1)
+            }
+            OP_OR => {
+                let x = v.gf32(wa)?
+                let y = v.gf32(wb)?
+                v.set_gf32(wc, qc_bool(x != 0.0 || y != 0.0))?
+                continue(s + 1, runaway - 1)
+            }
+            OP_NOT_F => {
+                let x = v.gf32(wa)?
+                v.set_gf32(wc, qc_bool(x == 0.0))?
+                continue(s + 1, runaway - 1)
+            }
+            OP_NOT_V => {
+                let x = v.gvec(wa)?
+                v.set_gf32(wc, qc_bool(x.x == 0.0 && x.y == 0.0 && x.z == 0.0))?
+                continue(s + 1, runaway - 1)
+            }
+            OP_NOT_S => {
+                let ofs = v.gword(wa)?
+                if ofs == 0 {
+                    v.set_gf32(wc, 1.0)?
+                } else {
+                    let _ = v.checked_string(ofs.to_u64())?
+                    let empty = Progs.string_is_empty(v.progs, ofs.to_u64())
+                    v.set_gf32(wc, qc_bool(empty))?
+                }
+                continue(s + 1, runaway - 1)
+            }
+            OP_NOT_ENT => {
+                let e = v.gword(wa)?
+                v.set_gf32(wc, qc_bool(e == 0))?
+                continue(s + 1, runaway - 1)
+            }
+            OP_NOT_FNC => {
+                let f = v.gword(wa)?
+                v.set_gf32(wc, qc_bool(f == 0))?
+                continue(s + 1, runaway - 1)
+            }
+            OP_EQ_F => {
+                let r = v.gf32(wa)? == v.gf32(wb)?
+                v.set_gf32(wc, qc_bool(r))?
+                continue(s + 1, runaway - 1)
+            }
+            OP_EQ_V => {
+                let x = v.gvec(wa)?
+                let y = v.gvec(wb)?
+                v.set_gf32(wc, qc_bool(vec3_eq(x, y)))?
+                continue(s + 1, runaway - 1)
+            }
+            OP_EQ_S => {
+                let a_ofs = v.gword(wa)?.to_u64()
+                let b_ofs = v.gword(wb)?.to_u64()
+                let eq = v.strings_equal(a_ofs, b_ofs)?
+                v.set_gf32(wc, qc_bool(eq))?
+                continue(s + 1, runaway - 1)
+            }
+            OP_EQ_E | OP_EQ_FNC => {
+                let x = v.gword(wa)?
+                let y = v.gword(wb)?
+                v.set_gf32(wc, qc_bool(x == y))?
+                continue(s + 1, runaway - 1)
+            }
+            OP_NE_F => {
+                let r = v.gf32(wa)? != v.gf32(wb)?
+                v.set_gf32(wc, qc_bool(r))?
+                continue(s + 1, runaway - 1)
+            }
+            OP_NE_V => {
+                let x = v.gvec(wa)?
+                let y = v.gvec(wb)?
+                v.set_gf32(wc, qc_bool(!vec3_eq(x, y)))?
+                continue(s + 1, runaway - 1)
+            }
+            OP_NE_S => {
+                let a_ofs = v.gword(wa)?.to_u64()
+                let b_ofs = v.gword(wb)?.to_u64()
+                let eq = v.strings_equal(a_ofs, b_ofs)?
+                v.set_gf32(wc, qc_bool(!eq))?
+                continue(s + 1, runaway - 1)
+            }
+            OP_NE_E | OP_NE_FNC => {
+                let x = v.gword(wa)?
+                let y = v.gword(wb)?
+                v.set_gf32(wc, qc_bool(x != y))?
+                continue(s + 1, runaway - 1)
+            }
+            OP_STORE_F | OP_STORE_ENT | OP_STORE_FLD | OP_STORE_S | OP_STORE_FNC => {
+                let x = v.gword(wa)?
+                v.set_gword(wb, x)?
+                continue(s + 1, runaway - 1)
+            }
+            OP_STORE_V => {
+                let x = v.gvec(wa)?
+                v.set_gvec(wb, x)?
+                continue(s + 1, runaway - 1)
+            }
+            OP_STOREP_F | OP_STOREP_ENT | OP_STOREP_FLD | OP_STOREP_S | OP_STOREP_FNC => {
+                let x = v.gword(wa)?
+                let ptr = v.gword(wb)?
+                v.store_ptr_word(ptr, x)?
+                continue(s + 1, runaway - 1)
+            }
+            OP_STOREP_V => {
+                let x = v.gvec(wa)?
+                let ptr = v.gword(wb)?
+                v.store_ptr_vec(ptr, x)?
+                continue(s + 1, runaway - 1)
+            }
+            OP_ADDRESS => {
+                let edraw = v.gword(wa)?
+                let _ = v.edict_from_offset(edraw.to_u64())?
+                if edraw == 0 && v.state_active {
+                    fail VmError.AssignmentToWorld
+                }
+                let fu = v.checked_field_ofs(wb, 1)?
+                let addr = edraw + (fu * 4).to_u32()
+                v.set_gword(wc, addr)?
+                continue(s + 1, runaway - 1)
+            }
+            OP_LOAD_F | OP_LOAD_FLD | OP_LOAD_ENT | OP_LOAD_S | OP_LOAD_FNC => {
+                let edraw = v.gword(wa)?
+                let fu = v.checked_field_ofs(wb, 1)?
+                let w = v.load_field_word(edraw, fu)?
+                v.set_gword(wc, w)?
+                continue(s + 1, runaway - 1)
+            }
+            OP_LOAD_V => {
+                let edraw = v.gword(wa)?
+                let fu = v.checked_field_ofs(wb, 3)?
+                let x = v.load_field_vec(edraw, fu)?
+                v.set_gvec(wc, x)?
+                continue(s + 1, runaway - 1)
+            }
+            OP_IFNOT => {
+                if v.gword(wa)? == 0 {
+                    continue(s + wb, runaway - 1)
+                } else {
+                    continue(s + 1, runaway - 1)
+                }
+            }
+            OP_IF => {
+                if v.gword(wa)? != 0 {
+                    continue(s + wb, runaway - 1)
+                } else {
+                    continue(s + 1, runaway - 1)
+                }
+            }
+            OP_GOTO => {
+                continue(s + wa, runaway - 1)
+            }
+            OP_CALL0 | OP_CALL1 | OP_CALL2 | OP_CALL3 | OP_CALL4 | OP_CALL5 | OP_CALL6 | OP_CALL7 | OP_CALL8 => {
+                let argc = (st.op - OP_CALL0).to_u64()
+                let fnum = v.gword(wa)?
+                if fnum == 0 {
+                    fail VmError.NullFunction
+                }
+                let fi = fnum.to_u64()
+                if fi >= nfunc {
+                    fail VmError.BadFunction(fi)
+                }
+                let nf = v.progs.functions[fi]
+                if nf.first_statement < 0 {
+                    // Negative first_statement: builtin table index -n.
+                    let id = (0 - nf.first_statement.to_i64()).to_u64()
+                    if id >= NUM_BUILTINS {
+                        fail VmError.BadBuiltin(id)
+                    }
+                    v.call_builtin(id, argc)?
+                    continue(s + 1, runaway - 1)
+                } else {
+                    let enter_c = v.enter_function(fi)?
+                    continue(enter_c + 1, runaway - 1)
+                }
+            }
+            OP_STATE => {
+                let self_g = match v.syms.self_g {
+                    .Some(o) => o,
+                    .None => { fail VmError.MissingGlobal }
+                }
+                let edraw = v.gword(self_g.to_i64())?
+                let ed = v.edict_from_offset(edraw.to_u64())?
+                let nt = match v.syms.f_nextthink {
+                    .Some(o) => o,
+                    .None => { fail VmError.MissingField }
+                }
+                let t = match v.syms.time_g {
+                    .Some(o) => v.gf32(o.to_i64())?,
+                    .None => v.time
+                }
+                v.set_edict_float(ed, nt, t + 0.1)?
+                let fr = match v.syms.f_frame {
+                    .Some(o) => o,
+                    .None => { fail VmError.MissingField }
+                }
+                let newframe = v.gf32(wa)?
+                if newframe != v.get_edict_float(ed, fr)? {
+                    v.set_edict_float(ed, fr, newframe)?
+                }
+                let th = match v.syms.f_think {
+                    .Some(o) => o,
+                    .None => { fail VmError.MissingField }
+                }
+                let think_fn = v.gword(wb)?
+                v.set_edict_word(ed, th, think_fn)?
+                continue(s + 1, runaway - 1)
+            }
+            _ => {
+                fail VmError.BadOpcode(st.op)
+            }
+        }
+    }
+    out
+}
+
+/// QC comparisons yield 1.0 / 0.0 floats.
+pub fn qc_bool(b: bool) -> f32 {
+    if b {
+        1.0
+    } else {
+        0.0
+    }
+}

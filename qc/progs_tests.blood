@@ -1,0 +1,321 @@
+namespace q1qc
+
+// Tests for progs.blood. The real-data tests read `progs.dat` out of the
+// retail PAK0.PAK with a minimal PACK directory reader (no q1fs dependency);
+// they pass quietly when the game data is not installed.
+
+/// Minimal PAK directory lookup: returns a copy of the named entry.
+priv fn t_pak_extract(raw: [u8], wanted: str) -> Option<Vec<u8>> {
+    if raw.len() < 12 {
+        return .None
+    }
+    let dirofs_i = qc_rd_i32(raw, 4)
+    let dirlen_i = qc_rd_i32(raw, 8)
+    if dirofs_i < 0 || dirlen_i < 0 {
+        return .None
+    }
+    let dirofs = dirofs_i.to_u64()
+    let dirlen = dirlen_i.to_u64()
+    if dirofs > raw.len() || dirlen > raw.len() - dirofs {
+        return .None
+    }
+    let count = dirlen / 64
+    for i in 0..count {
+        let entry = dirofs + i * 64
+        let name = raw[entry..entry + 56]
+        let name_len: u64 = 0
+        while name_len < 56 && name[name_len] != 0 {
+            name_len += 1
+        }
+        if qc_bytes_eq_str(name[0..name_len], wanted) {
+            let filepos = qc_rd_i32(raw, entry + 56)
+            let filelen = qc_rd_i32(raw, entry + 60)
+            if filepos < 0 || filelen < 0 {
+                return .None
+            }
+            let from = filepos.to_u64()
+            let len = filelen.to_u64()
+            if from > raw.len() || len > raw.len() - from {
+                return .None
+            }
+            let out: Vec<u8> = Vec.with_capacity(len)
+            for k in 0..len {
+                out.push(raw[from + k])
+            }
+            return .Some(out)
+        }
+    }
+    .None
+}
+
+/// `$HOME/nvme1/SteamLibrary/steamapps/common/Quake/id1/PAK0.PAK` → progs.dat,
+/// or None when the game data is not installed on this machine.
+priv fn t_real_progs() -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.len() == 0 {
+        return .None
+    }
+    let pak = home.clone()
+    pak.push("/nvme1/SteamLibrary/steamapps/common/Quake/id1/PAK0.PAK")
+    if !(std.sys.Fs.exists(pak)?) {
+        return .None
+    }
+    let raw = std.sys.Fs.read(pak)?
+    t_pak_extract(raw.view_of(), "progs.dat")
+}
+
+/// A 60-byte dprograms_t header with explicit fields.
+priv fn t_header(version: u32, crc: u32, words: [i32; 13]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(version)
+    b.push_u32_le(crc)
+    for w in words {
+        b.push_u32_le(w.to_u32())
+    }
+    b.into_vec()
+}
+
+//=============================================================================
+// Real progs.dat
+//=============================================================================
+
+test "progs.dat header and table counts from PAK0" {
+    provide { std.sys.Host } {
+        let maybe = t_real_progs()?
+        let .Some(raw) = maybe else {
+            return
+        }
+        assert raw.len() == 413116
+        let p = Progs.parse(raw.view_of())?
+        assert p.version == 6
+        assert p.crc == 5927
+        assert p.statements.len() == 20940
+        assert p.functions.len() == 2091
+        assert p.globaldefs.len() == 4287
+        assert p.fielddefs.len() == 218
+        assert p.strings.len() == 88336
+        assert p.globals.len() == 11471 * 4
+        assert p.entityfields == 195
+        assert Progs.entity_size(p) == 780
+        assert Progs.num_globals(p) == 11471
+        assert p.statements[0].op == OP_DONE
+        assert p.statements[0].a == 0
+        assert Progs.num_builtins(p) == 65
+        // 600 edicts fit the WinQuake MAX_EDICTS slot table at 780 bytes each.
+        assert Progs.entity_size(p) * 600 == 468000
+    }
+}
+
+test "progs.dat function names and indices" {
+    provide { std.sys.Host } {
+        let .Some(raw) = t_real_progs()? else {
+            return
+        }
+        let p = Progs.parse(raw.view_of())?
+        assert Progs.function_index(p, "main") == .Some(208)
+        assert Progs.function_index(p, "worldspawn") == .Some(209)
+        assert Progs.function_index(p, "StartFrame") == .Some(210)
+        assert Progs.function_index(p, "SetChangeParms") == .Some(215)
+        assert Progs.function_index(p, "SetNewParms") == .Some(216)
+        assert Progs.function_index(p, "ClientKill") == .Some(226)
+        assert Progs.function_index(p, "PutClientInServer") == .Some(229)
+        assert Progs.function_index(p, "PlayerPreThink") == .Some(241)
+        assert Progs.function_index(p, "PlayerPostThink") == .Some(243)
+        assert Progs.function_index(p, "ClientConnect") == .Some(244)
+        assert Progs.function_index(p, "no_such_qc_function").is_none()
+        assert Progs.function_name(p, 208) == "main"
+        assert Progs.function_name(p, 209) == "worldspawn"
+        assert Progs.function_name(p, 241) == "PlayerPreThink"
+        assert Progs.function_name(p, 2091) == ""
+        // Function 0 is the empty function; function 1 is builtin makevectors.
+        assert p.functions[0].first_statement == 0
+        assert p.functions[1].first_statement == -1
+        assert Progs.function_name(p, 1) == "makevectors"
+        assert p.functions[5].first_statement == -6
+        assert Progs.function_name(p, 5) == "break"
+        assert p.functions[208].first_statement == 5074
+        assert p.functions[208].parm_start == 3677
+        assert p.functions[208].numparms == 0
+        assert p.functions[209].first_statement == 5297
+        assert p.functions[209].parm_start == 3789
+        assert p.functions[218].numparms == 0
+    }
+}
+
+test "progs.dat builtin ids" {
+    provide { std.sys.Host } {
+        let .Some(raw) = t_real_progs()? else {
+            return
+        }
+        let p = Progs.parse(raw.view_of())?
+        assert Progs.builtin_id(p, 0).is_none()
+        assert Progs.builtin_id(p, 1) == .Some(1)
+        assert Progs.builtin_id(p, 5) == .Some(6)
+        assert Progs.builtin_id(p, 65) == .Some(78)
+        assert Progs.builtin_id(p, 66).is_none()
+        assert Progs.builtin_id(p, 2091).is_none()
+        // makevectors(1) ... setspawnparms(65); the Fixme slots are absent.
+        assert Progs.function_name(p, 65) == "setspawnparms"
+        assert p.functions[65].first_statement == -78
+        let all = Progs.num_builtins(p)
+        let seen: u64 = 0
+        for i in 0..p.functions.len() {
+            if Progs.builtin_id(p, i).is_some() {
+                seen += 1
+            }
+        }
+        assert seen == all
+        assert all == 65
+    }
+}
+
+test "progs.dat global and field lookups" {
+    provide { std.sys.Host } {
+        let .Some(raw) = t_real_progs()? else {
+            return
+        }
+        let p = Progs.parse(raw.view_of())?
+        // System globals (provdefs.h layout).
+        assert Progs.global_index(p, "self") == .Some(28)
+        assert Progs.global_index(p, "other") == .Some(29)
+        assert Progs.global_index(p, "world") == .Some(30)
+        assert Progs.global_index(p, "time") == .Some(31)
+        assert Progs.global_index(p, "v_forward") == .Some(59)
+        assert Progs.global_index(p, "v_up") == .Some(62)
+        assert Progs.global_index(p, "v_right") == .Some(65)
+        assert Progs.global_index(p, "trace_fraction") == .Some(70)
+        assert Progs.global_index(p, "trace_endpos") == .Some(71)
+        assert Progs.global_index(p, "trace_ent") == .Some(78)
+        assert Progs.global_index(p, "msg_entity") == .Some(81)
+        assert Progs.global_index(p, "parm1") == .Some(43)
+        assert Progs.global_index(p, "parm7") == .Some(49)
+        assert Progs.global_index(p, "intermission_running") == .Some(3928)
+        assert Progs.global_index(p, "no_such_global").is_none()
+        // Initial globals image: TRUE is 1.0, FALSE is 0.0, IT_AXE is 4096.
+        let g = p.globals.view_of()
+        assert std.f32.from_bits(qc_rd_u32(g, 214 * 4)) == 1.0
+        assert std.f32.from_bits(qc_rd_u32(g, 213 * 4)) == 0.0
+        assert std.f32.from_bits(qc_rd_u32(g, 254 * 4)) == 1.0
+        assert std.f32.from_bits(qc_rd_u32(g, 253 * 4)) == 4096.0
+
+        // Entity fields (progdefs.h layout).
+        assert Progs.field_offset(p, "origin") == .Some(10)
+        assert Progs.field_offset(p, "angles") == .Some(19)
+        assert Progs.field_offset(p, "mins") == .Some(33)
+        assert Progs.field_offset(p, "maxs") == .Some(36)
+        assert Progs.field_offset(p, "size") == .Some(39)
+        assert Progs.field_offset(p, "solid") == .Some(9)
+        assert Progs.field_offset(p, "movetype") == .Some(8)
+        assert Progs.field_offset(p, "classname") == .Some(28)
+        assert Progs.field_offset(p, "model") == .Some(29)
+        assert Progs.field_offset(p, "modelindex") == .Some(0)
+        assert Progs.field_offset(p, "think") == .Some(44)
+        assert Progs.field_offset(p, "nextthink") == .Some(46)
+        assert Progs.field_offset(p, "frame") == .Some(30)
+        assert Progs.field_offset(p, "health") == .Some(48)
+        assert Progs.field_offset(p, "takedamage") == .Some(59)
+        assert Progs.field_offset(p, "chain") == .Some(60)
+        assert Progs.field_offset(p, "flags") == .Some(76)
+        assert Progs.field_offset(p, "colormap") == .Some(77)
+        assert Progs.field_offset(p, "skin") == .Some(31)
+        assert Progs.field_offset(p, "ideal_yaw") == .Some(85)
+        assert Progs.field_offset(p, "yaw_speed") == .Some(86)
+        assert Progs.field_offset(p, "no_such_field").is_none()
+        // The last field fits inside one 195-word entity record.
+        let last = p.fielddefs[p.fielddefs.len() - 1]
+        assert last.ofs.to_u64() < p.entityfields
+        let od = match p.field_def("origin") {
+            .Some(d) => d,
+            .None => Def { kind: 0, ofs: 0, name_ofs: -1 }
+        }
+        assert od.etype() == EV_VECTOR
+        let sd = match p.global_def("self") {
+            .Some(d) => d,
+            .None => Def { kind: 0, ofs: 0, name_ofs: -1 }
+        }
+        assert sd.etype() == EV_ENTITY
+        let td = match p.global_def("time") {
+            .Some(d) => d,
+            .None => Def { kind: 0, ofs: 0, name_ofs: -1 }
+        }
+        assert td.etype() == EV_FLOAT
+        for d in p.fielddefs {
+            assert !d.saveglobal()
+        }
+    }
+}
+
+test "progs.dat string table" {
+    provide { std.sys.Host } {
+        let .Some(raw) = t_real_progs()? else {
+            return
+        }
+        let p = Progs.parse(raw.view_of())?
+        assert Progs.string_bytes(p, 0).len() == 0
+        assert p.strings[0] == 0
+        assert qc_bytes_eq_str(Progs.string_bytes(p, 1), "defs.qc")
+        assert Progs.string_str(p, 1) == "defs.qc"
+        assert Progs.string_valid(p, 0)
+        assert !Progs.string_valid(p, 88336)
+        assert !Progs.string_valid(p, 999999)
+        // Every function name is a non-empty string in the table.
+        assert Progs.function_name(p, 1) == "makevectors"
+        assert Progs.function_name(p, 208) == "main"
+        assert Progs.string_is_empty(p, 0)
+        assert !Progs.string_is_empty(p, 1)
+        // String equality is bytewise (empty vs "a").
+        let a_ofs = Progs.function_index(p, "main") ?? 0
+        let fa = p.functions[a_ofs]
+        assert Progs.string_equal(p, fa.name_ofs.to_u64(), fa.name_ofs.to_u64())
+        assert p.field_offset("no_such_field").is_none()
+        // string_bytes past the end is empty, not a trap.
+        assert Progs.string_bytes(p, 999999).len() == 0
+    }
+}
+
+test "progs.dat rejects synthetic bad headers" {
+    // Truncated: header must be 60 bytes.
+    let short: Vec<u8> = Vec.filled<u8>(59, 0)
+    let r0 = try Progs.parse(short.view_of())
+    assert r0.is_err()
+    assert match r0 {
+        .Err(ProgsError.Truncated) => true,
+        _ => false,
+    }
+
+    // Version mismatch (PROG_VERSION is 6).
+    let bad_version = t_header(5, 5927, [0; 13])
+    let r1 = try Progs.parse(bad_version.view_of())
+    assert match r1 {
+        .Err(ProgsError.BadVersion(v)) => v == 5,
+        _ => false,
+    }
+    bad_version.clear()
+
+    // Crc mismatch (PROGHEADER_CRC is 5927).
+    let bad_crc = t_header(6, 1234, [0; 13])
+    let r2 = try Progs.parse(bad_crc.view_of())
+    assert match r2 {
+        .Err(ProgsError.BadCrc(c)) => c == 1234,
+        _ => false,
+    }
+
+    // Good header, empty tables: PR_LoadProgs would point at nothing.
+    let empty = t_header(6, 5927, [0; 13])
+    let r3 = try Progs.parse(empty.view_of())
+    assert match r3 {
+        .Err(ProgsError.BadSection(sec)) => sec == SEC_STATEMENTS,
+        _ => false,
+    }
+
+    // Statement table past the end of the file.
+    let words: [i32; 13] = [0; 13]
+    words[0] = 60 // ofs_statements
+    words[1] = 4096 // numstatements
+    let far = t_header(6, 5927, words)
+    let r4 = try Progs.parse(far.view_of())
+    assert match r4 {
+        .Err(ProgsError.BadSection(sec)) => sec == SEC_STATEMENTS,
+        _ => false,
+    }
+}

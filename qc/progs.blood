@@ -1,0 +1,549 @@
+// q1qc — Quake 1 QuakeC VM: progs.dat loader.
+//
+// Transliterated from WinQuake pr_comp.h / pr_edict.c (dprograms_t and
+// PR_LoadProgs). A progs.dat is a 60-byte header followed by six sections:
+// statements, global defs, field defs, functions, the string table and the
+// initial globals. Every integer is little-endian; the on-disk format is
+// 32-bit (statement and def fields are 16-bit, function records 36 bytes).
+//
+// `Progs` owns an immutable snapshot of the tables plus the initial globals
+// image. Mutable state (the running globals and the edicts) lives in `Vm`
+// (vm.blood), which copies the globals image and appends temporary strings to
+// the string table.
+//
+// Quake strings are raw bytes, not UTF-8: `string_bytes` hands out the bytes
+// up to the NUL, `string_str` is a lossy `str` view for names and messages.
+
+namespace q1qc
+
+/// dprograms_t.version / PROG_VERSION.
+pub const PROG_VERSION: u32 = 6
+
+/// PROGHEADER_CRC: PR_LoadProgs rejects any other header crc ("progs.dat
+/// system vars have been modified, progdefs.h is out of date").
+pub const PROGHEADER_CRC: u32 = 5927
+
+/// dprograms_t size: 15 little-endian i32 fields.
+pub const HEADER_SIZE: u64 = 60
+
+pub const STATEMENT_SIZE: u64 = 8
+pub const DEF_SIZE: u64 = 8
+pub const FUNCTION_SIZE: u64 = 36
+
+/// ddef_t.type bit 15: "save in savegame" (global defs only; PR_LoadProgs
+/// rejects it on field defs).
+pub const DEF_SAVEGLOBAL: u16 = 32768
+
+/// dfunction_t.parm_size has MAX_PARMS = 8 entries.
+pub const MAX_PARMS: u64 = 8
+
+// etype_t (pr_comp.h).
+pub const EV_VOID: u16 = 0
+pub const EV_STRING: u16 = 1
+pub const EV_FLOAT: u16 = 2
+pub const EV_VECTOR: u16 = 3
+pub const EV_ENTITY: u16 = 4
+pub const EV_FIELD: u16 = 5
+pub const EV_FUNCTION: u16 = 6
+pub const EV_POINTER: u16 = 7
+
+// Section ids for `ProgsError.BadSection`: which table's offset, count or
+// size is inconsistent with the file.
+pub const SEC_STATEMENTS: u32 = 0
+pub const SEC_GLOBALDEFS: u32 = 1
+pub const SEC_FIELDDEFS: u32 = 2
+pub const SEC_FUNCTIONS: u32 = 3
+pub const SEC_STRINGS: u32 = 4
+pub const SEC_GLOBALS: u32 = 5
+
+/// Why a progs.dat could not be loaded.
+@derive(Copy, Show)
+pub enum ProgsError {
+    /// Fewer than HEADER_SIZE bytes.
+    Truncated
+    /// Header version is not PROG_VERSION (6).
+    BadVersion(u32)
+    /// Header crc is not PROGHEADER_CRC (5927).
+    BadCrc(u32)
+    /// A section (see SEC_*) has a negative offset/count, or its range falls
+    /// outside the file, or a required table is empty.
+    BadSection(u32)
+    /// A def or function name offset does not point into the string table.
+    BadString(i64)
+    /// entityfields is not positive; edict records would have size 0.
+    NoEntityFields
+}
+
+/// dstatement_t: 8 bytes, `op a b c`. Operands of code opcodes are word
+/// (4-byte) offsets into the globals; IF/IFNOT/GOTO reinterpret `a`/`b` as
+/// relative statement displacements.
+@derive(Copy)
+pub struct Statement {
+    pub op: u16
+    pub a: i16
+    pub b: i16
+    pub c: i16
+}
+
+/// ddef_t: 8 bytes. `kind` is the raw etype_t (global defs may carry
+/// DEF_SAVEGLOBAL); `ofs` is a word offset: into the globals for a global
+/// def, into the entity record (entvars_t) for a field def.
+@derive(Copy)
+pub struct Def {
+    pub kind: u16
+    pub ofs: u16
+    pub name_ofs: i32
+}
+
+/// dfunction_t: 36 bytes.
+@derive(Copy)
+pub struct Function {
+    /// First statement index; negative means a builtin, `-n` is the index
+    /// into WinQuake's `pr_builtin[]` table (pr_cmds.c).
+    pub first_statement: i32
+    /// First global word of the frame (parameters and locals).
+    pub parm_start: i32
+    /// Number of frame words saved/restored across calls.
+    pub locals: i32
+    /// Profiling counter (runtime; not maintained by this package).
+    pub profile: i32
+    pub name_ofs: i32
+    pub file_ofs: i32
+    pub numparms: i32
+    pub parm_size: [u8; 8]
+}
+
+/// Loaded progs.dat tables. Lookups are linear scans over the defs, like
+/// ED_FindFunction/ED_GlobalAtOfs in pr_edict.c.
+pub struct Progs {
+    pub version: u32
+    pub crc: u32
+    pub statements: Vec<Statement>
+    pub globaldefs: Vec<Def>
+    pub fielddefs: Vec<Def>
+    pub functions: Vec<Function>
+    /// The string table (raw bytes; NUL-terminated entries) as loaded, plus
+    /// any temporary strings a `Vm` has appended after it.
+    pub strings: Vec<u8>
+    /// The initial globals image, `numglobals * 4` bytes.
+    pub globals: Vec<u8>
+    /// Number of 4-byte slots in one edict's QC-visible record
+    /// (entvars_t plus progs fields).
+    pub entityfields: u64
+}
+
+//=============================================================================
+// Little-endian readers (shared with vm.blood)
+//=============================================================================
+
+pub fn qc_rd_u16(d: [u8], at: u64) -> u16 {
+    d[at].to_u16() | (d[at + 1].to_u16() << 8)
+}
+
+pub fn qc_rd_i16(d: [u8], at: u64) -> i16 {
+    let u = qc_rd_u16(d, at).to_i32()
+    let v = if u >= 32768 { u - 65536 } else { u }
+    v.to_i16()
+}
+
+pub fn qc_rd_u32(d: [u8], at: u64) -> u32 {
+    d[at].to_u32()
+        | (d[at + 1].to_u32() << 8)
+        | (d[at + 2].to_u32() << 16)
+        | (d[at + 3].to_u32() << 24)
+}
+
+pub fn qc_rd_i32(d: [u8], at: u64) -> i32 {
+    std.u32.cast_signed(qc_rd_u32(d, at))
+}
+
+/// Bytewise equality of two slices (Quake `strcmp(...) == 0`).
+pub fn qc_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Bytewise equality of a raw table slice and a `str` (name lookup).
+pub fn qc_bytes_eq_str(a: [u8], s: str) -> bool {
+    if a.len() != s.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != s.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+/// Word size of an etype_t in the 32-bit progs format: only vectors take
+/// three words (`type_size[]` in pr_edict.c, with 32-bit pointers).
+pub fn etype_words(kind: u16) -> u64 {
+    if kind == EV_VECTOR {
+        3
+    } else {
+        1
+    }
+}
+
+/// `Def.etype`: the etype_t with the saveglobal flag stripped.
+pub fn Def.etype(d: Def) -> u16 {
+    d.kind & 32767
+}
+
+/// `Def.saveglobal`: DEF_SAVEGLOBAL bit set (globals only).
+pub fn Def.saveglobal(d: Def) -> bool {
+    (d.kind & DEF_SAVEGLOBAL) != 0
+}
+
+//=============================================================================
+// Parsing
+//=============================================================================
+
+priv fn section_start(
+    data_len: u64,
+    ofs: i32,
+    num: i32,
+    elem_size: u64,
+    id: u32,
+) -> u64 fails { ProgsError } {
+    if ofs < 0 || num < 0 {
+        fail ProgsError.BadSection(id)
+    }
+    let start = ofs.to_u64()
+    let bytes = num.to_u64() * elem_size
+    if start > data_len || bytes > data_len - start {
+        fail ProgsError.BadSection(id)
+    }
+    start
+}
+
+/// Parse a `progs.dat`. Validates the header version and crc like
+/// PR_LoadProgs, that every section lies inside the file, that the string
+/// table is NUL-terminated, and that every def/function name offset lands in
+/// the string table. The tables are copied; `data` is not retained.
+pub fn Progs.parse(data: [u8]) -> Progs fails { ProgsError } {
+    if data.len() < HEADER_SIZE {
+        fail ProgsError.Truncated
+    }
+    let version = qc_rd_u32(data, 0)
+    if version != PROG_VERSION {
+        fail ProgsError.BadVersion(version)
+    }
+    let crc = qc_rd_u32(data, 4)
+    if crc != PROGHEADER_CRC {
+        fail ProgsError.BadCrc(crc)
+    }
+
+    let ofs_statements = qc_rd_i32(data, 8)
+    let numstatements = qc_rd_i32(data, 12)
+    let ofs_globaldefs = qc_rd_i32(data, 16)
+    let numglobaldefs = qc_rd_i32(data, 20)
+    let ofs_fielddefs = qc_rd_i32(data, 24)
+    let numfielddefs = qc_rd_i32(data, 28)
+    let ofs_functions = qc_rd_i32(data, 32)
+    let numfunctions = qc_rd_i32(data, 36)
+    let ofs_strings = qc_rd_i32(data, 40)
+    let numstrings = qc_rd_i32(data, 44)
+    let ofs_globals = qc_rd_i32(data, 48)
+    let numglobals = qc_rd_i32(data, 52)
+    let entityfields = qc_rd_i32(data, 56)
+
+    let len = data.len()
+    let st_at = section_start(len, ofs_statements, numstatements, STATEMENT_SIZE, SEC_STATEMENTS)?
+    let gd_at = section_start(len, ofs_globaldefs, numglobaldefs, DEF_SIZE, SEC_GLOBALDEFS)?
+    let fd_at = section_start(len, ofs_fielddefs, numfielddefs, DEF_SIZE, SEC_FIELDDEFS)?
+    let fn_at = section_start(len, ofs_functions, numfunctions, FUNCTION_SIZE, SEC_FUNCTIONS)?
+    let str_at = section_start(len, ofs_strings, numstrings, 1, SEC_STRINGS)?
+    let gl_at = section_start(len, ofs_globals, numglobals, 4, SEC_GLOBALS)?
+
+    if numstatements < 1 {
+        fail ProgsError.BadSection(SEC_STATEMENTS)
+    }
+    if numfunctions < 1 {
+        fail ProgsError.BadSection(SEC_FUNCTIONS)
+    }
+    if numstrings < 1 {
+        fail ProgsError.BadSection(SEC_STRINGS)
+    }
+    if entityfields < 1 {
+        fail ProgsError.NoEntityFields
+    }
+
+    let nst = numstatements.to_u64()
+    let statements = Vec.with_capacity<Statement>(nst)
+    for i in 0..nst {
+        let at = st_at + i * STATEMENT_SIZE
+        statements.push(Statement {
+            op: qc_rd_u16(data, at)
+            a: qc_rd_i16(data, at + 2)
+            b: qc_rd_i16(data, at + 4)
+            c: qc_rd_i16(data, at + 6)
+        })
+    }
+
+    let ngd = numglobaldefs.to_u64()
+    let globaldefs = Vec.with_capacity<Def>(ngd)
+    for i in 0..ngd {
+        let at = gd_at + i * DEF_SIZE
+        globaldefs.push(Def {
+            kind: qc_rd_u16(data, at)
+            ofs: qc_rd_u16(data, at + 2)
+            name_ofs: qc_rd_i32(data, at + 4)
+        })
+    }
+
+    let nfd = numfielddefs.to_u64()
+    let fielddefs = Vec.with_capacity<Def>(nfd)
+    for i in 0..nfd {
+        let at = fd_at + i * DEF_SIZE
+        let d = Def {
+            kind: qc_rd_u16(data, at)
+            ofs: qc_rd_u16(data, at + 2)
+            name_ofs: qc_rd_i32(data, at + 4)
+        }
+        // PR_LoadProgs: "pr_fielddefs[i].type & DEF_SAVEGLOBAL".
+        if d.saveglobal() {
+            fail ProgsError.BadSection(SEC_FIELDDEFS)
+        }
+        fielddefs.push(d)
+    }
+
+    let nfn = numfunctions.to_u64()
+    let functions = Vec.with_capacity<Function>(nfn)
+    for i in 0..nfn {
+        let at = fn_at + i * FUNCTION_SIZE
+        let psz: [u8; 8] = [0; 8]
+        for k in 0..8 {
+            psz[k] = data[at + 28 + k]
+        }
+        functions.push(Function {
+            first_statement: qc_rd_i32(data, at)
+            parm_start: qc_rd_i32(data, at + 4)
+            locals: qc_rd_i32(data, at + 8)
+            profile: qc_rd_i32(data, at + 12)
+            name_ofs: qc_rd_i32(data, at + 16)
+            file_ofs: qc_rd_i32(data, at + 20)
+            numparms: qc_rd_i32(data, at + 24)
+            parm_size: psz
+        })
+    }
+
+    let nstr = numstrings.to_u64()
+    let strings = Vec.with_capacity<u8>(nstr)
+    for i in 0..nstr {
+        strings.push(data[str_at + i])
+    }
+    // The table must end in a NUL so every offset inside it terminates.
+    if strings[nstr - 1] != 0 {
+        fail ProgsError.BadSection(SEC_STRINGS)
+    }
+
+    let ngl = numglobals.to_u64()
+    let globals = Vec.with_capacity<u8>(ngl * 4)
+    for i in 0..ngl * 4 {
+        globals.push(data[gl_at + i])
+    }
+
+    let progs = Progs {
+        version
+        crc
+        statements
+        globaldefs
+        fielddefs
+        functions
+        strings
+        globals
+        entityfields: entityfields.to_u64()
+    }
+
+    let slen = progs.strings.len()
+    for f in progs.functions {
+        let name = f.name_ofs.to_i64()
+        if f.name_ofs < 0 || name.to_u64() >= slen {
+            fail ProgsError.BadString(name)
+        }
+        let file = f.file_ofs.to_i64()
+        if f.file_ofs < 0 || file.to_u64() >= slen {
+            fail ProgsError.BadString(file)
+        }
+    }
+    for d in progs.globaldefs {
+        let n = d.name_ofs.to_i64()
+        if d.name_ofs < 0 || n.to_u64() >= slen {
+            fail ProgsError.BadString(n)
+        }
+    }
+    for d in progs.fielddefs {
+        let n = d.name_ofs.to_i64()
+        if d.name_ofs < 0 || n.to_u64() >= slen {
+            fail ProgsError.BadString(n)
+        }
+    }
+    progs
+}
+
+//=============================================================================
+// Strings
+//=============================================================================
+
+/// Bytes from `ofs` up to (not including) the NUL terminator. An offset past
+/// the table returns an empty slice; callers that must reject bad offsets go
+/// through `Progs.string_valid` or the VM's checked readers.
+pub fn Progs.string_bytes(p: Progs, ofs: u64) -> [u8] {
+    let s = p.strings.view_of()
+    if ofs >= s.len() {
+        return s[0..0]
+    }
+    let end = ofs
+    while end < s.len() && s[end] != 0 {
+        end += 1
+    }
+    s[ofs..end]
+}
+
+/// True when `ofs` addresses a byte inside the string table (a NUL is
+/// guaranteed at or before the end of the table).
+pub fn Progs.string_valid(p: Progs, ofs: u64) -> bool {
+    ofs < p.strings.len()
+}
+
+/// Lossy UTF-8 copy of the string at `ofs` for names and messages.
+pub fn Progs.string_str(p: Progs, ofs: u64) -> str {
+    std.text.from_utf8_lossy(p.string_bytes(ofs))
+}
+
+/// `strcmp(strings[a], strings[b]) == 0`, bytewise.
+pub fn Progs.string_equal(p: Progs, a: u64, b: u64) -> bool {
+    qc_bytes_eq(p.string_bytes(a), p.string_bytes(b))
+}
+
+/// True when the string at `ofs` is empty (`!pr_strings[ofs]`, ofs 0 is the
+/// shared empty string).
+pub fn Progs.string_is_empty(p: Progs, ofs: u64) -> bool {
+    if ofs == 0 {
+        return true
+    }
+    let s = p.strings.view_of()
+    if ofs >= s.len() {
+        return true
+    }
+    s[ofs] == 0
+}
+
+//=============================================================================
+// Lookups
+//=============================================================================
+
+/// ED_FindFunction: first function whose name equals `name`.
+pub fn Progs.function_index(p: Progs, name: str) -> Option<u64> {
+    for i in 0..p.functions.len() {
+        let f = p.functions[i]
+        if f.name_ofs >= 0 && qc_bytes_eq_str(p.string_bytes(f.name_ofs.to_u64()), name) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Function name as a lossy string; empty when `idx` is out of range.
+pub fn Progs.function_name(p: Progs, idx: u64) -> str {
+    if idx >= p.functions.len() {
+        return ""
+    }
+    let f = p.functions[idx]
+    if f.name_ofs < 0 {
+        return ""
+    }
+    p.string_str(f.name_ofs.to_u64())
+}
+
+/// Function name as raw table bytes.
+pub fn Progs.function_name_bytes(p: Progs, idx: u64) -> [u8] {
+    let f = p.functions[idx]
+    if f.name_ofs < 0 {
+        return p.string_bytes(p.strings.len())
+    }
+    p.string_bytes(f.name_ofs.to_u64())
+}
+
+/// First global def named `name` (ED_GlobalAtOfs by name).
+pub fn Progs.global_def(p: Progs, name: str) -> Option<Def> {
+    for i in 0..p.globaldefs.len() {
+        let d = p.globaldefs[i]
+        if d.name_ofs >= 0 && qc_bytes_eq_str(p.string_bytes(d.name_ofs.to_u64()), name) {
+            return .Some(d)
+        }
+    }
+    .None
+}
+
+/// Word offset of the global named `name` (what opcodes and `G_FLOAT` use).
+pub fn Progs.global_index(p: Progs, name: str) -> Option<u64> {
+    match p.global_def(name) {
+        .Some(d) => .Some(d.ofs.to_u64()),
+        .None => .None,
+    }
+}
+
+/// First field def named `name` (ED_FindField).
+pub fn Progs.field_def(p: Progs, name: str) -> Option<Def> {
+    for i in 0..p.fielddefs.len() {
+        let d = p.fielddefs[i]
+        if d.name_ofs >= 0 && qc_bytes_eq_str(p.string_bytes(d.name_ofs.to_u64()), name) {
+            return .Some(d)
+        }
+    }
+    .None
+}
+
+/// Word offset of the entity field named `name` (relative to entvars_t).
+pub fn Progs.field_offset(p: Progs, name: str) -> Option<u64> {
+    match p.field_def(name) {
+        .Some(d) => .Some(d.ofs.to_u64()),
+        .None => .None,
+    }
+}
+
+/// Number of functions whose first_statement is negative (builtins).
+pub fn Progs.num_builtins(p: Progs) -> u64 {
+    let n: u64 = 0
+    for f in p.functions {
+        if f.first_statement < 0 {
+            n += 1
+        }
+    }
+    n
+}
+
+/// Builtin table index (`-first_statement`) of function `idx`, if it is one.
+pub fn Progs.builtin_id(p: Progs, idx: u64) -> Option<u64> {
+    if idx >= p.functions.len() {
+        return .None
+    }
+    let fs = p.functions[idx].first_statement
+    if fs < 0 {
+        .Some((0 - fs.to_i64()).to_u64())
+    } else {
+        .None
+    }
+}
+
+/// Bytes per edict record: entityfields words. (WinQuake's pr_edict_size
+/// adds the C-only edict_t prefix; this VM stores only the QC-visible
+/// entvars_t region, and edict references are n * entity_size.)
+pub fn Progs.entity_size(p: Progs) -> u64 {
+    p.entityfields * 4
+}
+
+/// Number of 4-byte words in the globals region.
+pub fn Progs.num_globals(p: Progs) -> u64 {
+    p.globals.len() / 4
+}
