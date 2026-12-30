@@ -62,6 +62,7 @@ pub enum WadError {
     BadLumpOffset
     LumpNotFound
     BadLumpNum
+    FileNotFound
 }
 
 pub fn cleanup_name(name: str) -> [u8; 16] {
@@ -250,4 +251,18 @@ pub fn Wad.get_lump_num(w: Wad, num: u64) -> [u8] fails { WadError } {
         fail WadError.BadLumpNum
     }
     lump_slice(w, w.lumps[num])
+}
+
+/// `W_LoadWadFile` wired to the real search path: `COM_LoadHunkFile` becomes
+/// `Fs.load_hunk_file`, whose NUL-terminated buffer is handed straight to
+/// `Wad.parse` (C's hunk buffer also carries the extra 0 byte). The failure
+/// row composes all four error sets instead of translating them: FsError and
+/// HunkError come from the load path, WadError from parsing, and a missing
+/// file is WadError.FileNotFound in place of the C Sys_Error.
+pub fn w_load_wad_file(mut fs: Fs, filename: str) -> Wad needs { std.sys.Fs } fails { FsError, HunkError, WadError, std.sys.IoError } {
+    let maybe = fs.load_hunk_file(filename)?
+    let .Some(buf) = maybe else {
+        fail WadError.FileNotFound
+    }
+    Wad.parse(std.bytes.Bytes.from_vec(move buf))?
 }

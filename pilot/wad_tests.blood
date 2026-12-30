@@ -228,3 +228,111 @@ test "infotable offset out of range fails BadLumpOffset" {
     let got2 = try { Wad.parse(move b2)?; false } catch { WadError.BadLumpOffset => true, _ => ? }
     assert got2
 }
+
+//=============================================================================
+// M4: W_LoadWadFile over the Fs search path
+//=============================================================================
+
+priv fn w_pak_one(name: str, data: Vec<u8>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([0x50, 0x41, 0x43, 0x4b]) // PACK
+    b.push_u32_le(12)
+    b.push_u32_le(64)
+    for i in 0..56 {
+        if i < name.len() {
+            b.push_byte(name.byte(i))
+        } else {
+            b.push_byte(0)
+        }
+    }
+    b.push_u32_le(76) // 12 header + 64 directory entry
+    b.push_u32_le(data.len().to_u32())
+    b.push_bytes(data.view_of())
+    b.into_vec()
+}
+
+test "w_load_wad_file reads a loose wad through Fs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/id1")?
+        let raw = valid_wad().into_vec()
+        std.sys.Fs.write("/id1/gfx.wad", raw)?
+        let fs = Fs.new(4096)
+        fs.add_game_dir("/id1")?
+
+        let w = w_load_wad_file(mut fs, "gfx.wad")?
+        assert w.num_lumps() == 4
+        let pic = w.get_lump_name("CONCHARS")?
+        assert pic.len() == 12
+        // 256x128 little-endian after the QPIC pass.
+        assert pic[0] == 0x00 && pic[1] == 0x01 && pic[2] == 0x00 && pic[3] == 0x00
+        assert pic[4] == 0x80 && pic[5] == 0x00 && pic[6] == 0x00 && pic[7] == 0x00
+        let g = w.get_lump_name("gfx.wad")?
+        assert g.len() == 2 && g[0] == 0x6f && g[1] == 0x6b
+        // Hunk arena got the loaded file (16 header + align16(163) = 16+176).
+        assert fs.hunk_low_mark() == 192
+    }
+}
+
+test "w_load_wad_file reads a wad from inside a synthetic pak" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/id1")?
+        let raw = valid_wad().into_vec()
+        let pak = w_pak_one("gfx.wad", raw)
+        std.sys.Fs.write("/id1/pak0.pak", pak)?
+        let fs = Fs.new(4096)
+        fs.add_game_dir("/id1")?
+        assert fs.num_packs() == 1
+        assert fs.search_path_is_pack(0)
+
+        let w = w_load_wad_file(mut fs, "gfx.wad")?
+        assert w.num_lumps() == 4
+        assert w.get_lumpinfo("ConChars")?.lump_type == TYP_QPIC
+        let pic = w.get_lump_name("conchars")?
+        assert pic[0] == 0x00 && pic[1] == 0x01 && pic[2] == 0x00 && pic[3] == 0x00
+        assert pic[4] == 0x80 && pic[5] == 0x00 && pic[6] == 0x00 && pic[7] == 0x00
+    }
+}
+
+test "w_load_wad_file missing file fails FileNotFound" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/id1")?
+        let fs = Fs.new(1024)
+        fs.add_game_dir("/id1")?
+        let got = try {
+            w_load_wad_file(mut fs, "nope.wad")?
+            false
+        } catch {
+            WadError.FileNotFound => true,
+            _ => ?,
+        }
+        assert got
+    }
+}
+
+test "w_load_wad_file propagates wad parse errors through Fs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/id1")?
+        std.sys.Fs.write("/id1/bad.wad", [0x57, 0x41, 0x44, 0x31, 0, 0, 0, 0, 0, 0, 0, 0])?
+        std.sys.Fs.write("/id1/short.wad", [0x57, 0x41, 0x44, 0x32])?
+        let fs = Fs.new(1024)
+        fs.add_game_dir("/id1")?
+
+        let bad = try {
+            w_load_wad_file(mut fs, "bad.wad")?
+            false
+        } catch {
+            WadError.BadId => true,
+            _ => ?,
+        }
+        assert bad
+
+        let short = try {
+            w_load_wad_file(mut fs, "short.wad")?
+            false
+        } catch {
+            WadError.Truncated => true,
+            _ => ?,
+        }
+        assert short
+    }
+}
