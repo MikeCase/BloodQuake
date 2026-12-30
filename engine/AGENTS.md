@@ -128,3 +128,53 @@ Run `blood check` and `blood test` after edits (both auto-sync disk).
 - Other lanes editing `pilot/phys.blood` / `pilot/bsp.blood` or `qc/` can transiently break the
   workspace load (`unbound_name`, `old_syntax`); scoped `blood check <files...>` still works, and a
   mirrored temp workspace (copied pilot+engine, no qc) builds/runs when the real one is mid-flight.
+
+## Scars (blood 0.0.23, from R4d: q1fs ModelStore + brush submodels)
+
+- Files: `world_scene.blood` now builds a `q1fs.ModelStore`: `store.load_brush_world(bsp)` registers
+  `*0..*N`; each entity resolves its name through `store.load_named(fs, name)` (explicit `model`, `*N`,
+  or `classname_model`) and switches on `store.handle(id)`: `.Brush { submodel }` -> `BrushInstance`,
+  `.Alias` -> `store.alias(id)` view Mdl -> `mdl_mesh`, `.Sprite` -> `store.sprite(id)` view Spr ->
+  billboard, `.None` -> placeholder (load_named never fails; logs via Stdio itself). Engine-side MDL/SPR
+  caches (`load_mdl_cached`/`load_spr_cached`, `mdls`/`sprs` vecs) are gone; only GL texture ids are
+  cached (key `"a<id>#<skin>"` / `"s<id>"`). `store.alias()/sprite()` views pass straight into
+  `q1fs.Mdl.*`/`q1fs.Spr.*` accessors and `mdl_mesh`.
+- World faces vs brushes: `World.batches` covers ALL faces (world + submodel face ranges), so the
+  engine draws the static world from `world.submodels[0].batches` (faces 0..5059 in e1m1) and each
+  `*N` entity from `world.submodels[N].batches` via its BrushInstance — every face drawn once, and
+  e1m1 renders pixel-identical to the R4b all-faces path. Fallback to `world.batches` if submodel 0 is
+  empty. `Scene` gained `brush_meshes: Vec<Vec<DrawBatch>>` (index = submodel; slot 0 empty) and
+  `brush_instances: Vec<BrushInstance { submodel, origin, angles }>`; `window.blood` calls
+  `draw_brushes(instances, meshes)` after the world/alias batches and before sprites.
+- Brush transform (gl_rsurf.c R_DrawBrushModel 1143-1146 + gl_rmain.c R_RotateForEntity 122-129):
+  `glPushMatrix; glTranslatef(origin); glRotatef(yaw,0,0,1); glRotatef(-pitch,0,1,0);
+  glRotatef(roll,1,0,0)` — but R_DrawBrushModel negates `e->angles[0]` before the call ("stupid quake
+  bug"), so net rotation is `Rz(yaw) * Ry(+pitch) * Rx(roll)` (opposite pitch sign from aliases).
+  Implemented with GL matrix stack (`Gl.push_matrix/pop_matrix/translatef/rotatef` added) around the
+  shared map-space submodel batches; dynamic entities only update `BrushInstance.origin/angles`.
+  Pure-math mirror: `brush_vertex(angles, x, y, z)` in `entity_models.blood` (test `brush_rotation`).
+- Brush vertices are in MAP coordinates (e1m1 submodel 1 bbox x[208,256] y[512,616] z[0,128]), entity
+  origin is (0,0,0) for all 57 `*N` entities in e1m1. The map `angle` key on func_door/func_plat/
+  func_button/triggers is a movement direction: QuakeC `SetMovedir` ends with `self.angles = '0 0 0'`
+  before rendering, so `brush_angles_consumed(classname)` zeroes angles for those classnames at static
+  load (raw-angle rotation would swing map-space geometry around the map origin; all 57 e1m1 brush
+  entities render at identity). Non-Quake brush classnames keep raw angles. Triggers are drawn too
+  (26 of the 57; real Quake server never sets their modelindex so they are invisible in-game) —
+  filter `trigger_*` if that matters later.
+- e1m1 counts: 369 entities, brush_drawn 57 (all 57 *N, brush_submodels 58 incl. world), alias_drawn 54,
+  sprites_placed 8, models_loaded 12 (11 MDL + 1 SPR), store_count 70 / store_version 70 (58 submodels
+  + 12), entity_triangles 16486, skipped brush0=0 nomodel=250 unknown=0 warnings=0. World (submodel 0):
+  60 batches / 44256 verts / 14752 tris; totals 114 batches / 93714 verts / 31238 tris. ~1.0 ms/frame
+  uncapped (~996 fps), vsync 117 fps at 1024x768.
+- Mouse-look determinism: `SDL_SetRelativeMouseMode(1)` warps the pointer, queueing a synthetic
+  SDL_MOUSEMOTION whose xrel/yrel depends on pointer/window position; the live physical mouse also
+  drifts the camera during a capture. `run_3d_loop` now drains pending events right after enabling
+  relative mode and ignores `SDL_MOUSEMOTION` on the first frame, so `--spawn` starts exactly at the
+  pose. For pixel-exact A/B screenshots use a virtual display (`Xvfb :99 -screen 0 1280x1024x24
+  +extension GLX`, engine runs on llvmpipe, capture with `DISPLAY=:99 import -window <id>`): two runs
+  and R4b-baseline-vs-R4d compared 0 differing pixels. On DISPLAY=:0 capture quickly (~0.9 s) unless
+  the desktop mouse is idle.
+- Other lanes adding `game/` (`bqgame`) / `qc/` files mid-edit can break workspace-wide `blood check`
+  and `blood build`/`test` (unhandled_failure / old_syntax in their files); `blood check <engine
+  files>`, `blood lint <engine files>`, `blood test bqengine.<names>` and `blood build` (when engine's
+  own build succeeds) still pin the problem to them.

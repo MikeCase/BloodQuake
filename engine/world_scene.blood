@@ -52,10 +52,24 @@ pub struct DrawBatch {
     pub down: f32
 }
 
-/// GL-ready scene: draw batches (world + MDL entities), sprite billboards,
-/// GL texture names to free, and the camera spawn.
+/// Static brush submodel instance (`*N` entity: door, platform, button,
+/// trigger, ...). `submodel` indexes `Scene.brush_meshes`; `origin` and
+/// `angles` (degrees, Quake sieve order pitch/yaw/roll) are the entity
+/// transform fed to the R_DrawBrushModel rule. Future dynamic code only
+/// updates origin/angles per frame; the shared submodel meshes stay put.
+@derive(Copy) pub struct BrushInstance {
+    pub submodel: u16
+    pub origin: [f32; 3]
+    pub angles: [f32; 3]
+}
+
+/// GL-ready scene: draw batches (world submodel 0 + alias entities), brush
+/// submodel meshes + instances, sprite billboards, GL texture names to free,
+/// and the camera spawn.
 pub struct Scene {
     pub batches: Vec<DrawBatch>
+    pub brush_meshes: Vec<Vec<DrawBatch>>
+    pub brush_instances: Vec<BrushInstance>
     pub sprites: Vec<SpriteBillboard>
     pub texture_ids: Vec<u32>
     pub spawn: Spawn
@@ -75,13 +89,16 @@ pub struct WorldStats {
     pub batches: u64
     pub vertices: u64
     pub triangles: u64
+    pub brush_submodels: u64
     pub entities: u64
-    pub entity_mdl: u64
+    pub entity_brush: u64
+    pub entity_alias: u64
     pub entity_sprites: u64
     pub entity_models_loaded: u64
-    pub entity_sprites_loaded: u64
+    pub store_count: u64
+    pub store_version: u64
     pub entity_triangles: u64
-    pub entity_skipped_brush: u64
+    pub entity_skipped_brush0: u64
     pub entity_skipped_nomodel: u64
     pub entity_skipped_unknown: u64
     pub entity_warnings: u64
@@ -259,21 +276,19 @@ pub fn load_packs(mut fs: q1fs.Fs, target: str) -> u64 needs { std.sys.Fs } fail
 // Static entity models (R4b)
 //=============================================================================
 
-/// Working state while turning entities into draw batches and billboards.
+/// Working state while turning entities into draw batches, brush instances
+/// and billboards. The model registry itself is `q1fs.ModelStore`.
 priv struct EntityLoader {
     batches: Vec<DrawBatch>
+    brush_instances: Vec<BrushInstance>
     sprites: Vec<SpriteBillboard>
     texture_ids: Vec<u32>
-    mdl_names: Vec<str>
-    mdls: Vec<q1fs.Mdl>
-    spr_names: Vec<str>
-    sprs: Vec<q1fs.Spr>
     tex_cache: Map<str, u32>
-    models_loaded: u64
-    sprites_loaded: u64
-    drawn: u64
+    used_models: Vec<u64>
+    entity_brush: u64
+    entity_alias: u64
     sprites_placed: u64
-    skipped_brush: u64
+    skipped_brush0: u64
     skipped_nomodel: u64
     skipped_unknown: u64
     warnings: u64
@@ -281,126 +296,126 @@ priv struct EntityLoader {
     entity_vertices: u64
 }
 
-/// Load an MDL once per unique name (cached in `loader`). A parse/IO failure
-/// bumps `warnings` and returns .None instead of aborting the map load.
-priv fn load_mdl_cached(mut loader: EntityLoader, mut fs: q1fs.Fs, name: str) -> Option<u64> needs { std.sys.Fs, std.sys.Stdio } {
-    for i in 0..loader.mdl_names.len() {
-        if loader.mdl_names[i] == name {
-            return .Some(i)
+/// Record a model id drawn by an entity so `models_loaded` reports unique
+/// alias/sprite assets actually placed.
+priv fn note_model(mut loader: EntityLoader, id: u64) {
+    for i in 0..loader.used_models.len() {
+        if loader.used_models[i] == id {
+            return
         }
     }
-    let loaded: Option<q1fs.Mdl> = try { .Some(q1fs.load_mdl_file(mut fs, name)?) } catch {
-        _ => {
-            loader.warnings += 1
-            let msg = "warning: failed to load model "
-            msg.push(name)
-            msg.push("\n")
-            std.sys.Stdio.eprintln(msg)
-            .None
-        }
-    }
-    let .Some(mdl) = loaded else {
-        return .None
-    }
-    loader.models_loaded += 1
-    loader.mdl_names.push(name.clone())
-    loader.mdls.push(move mdl)
-    .Some(loader.mdls.len() - 1)
+    loader.used_models.push(id)
 }
 
-/// Load a SPR once per unique name.
-priv fn load_spr_cached(mut loader: EntityLoader, mut fs: q1fs.Fs, name: str) -> Option<u64> needs { std.sys.Fs, std.sys.Stdio } {
-    for i in 0..loader.spr_names.len() {
-        if loader.spr_names[i] == name {
-            return .Some(i)
-        }
+/// Quake 1 brush classnames whose map `angle` key is a movement direction:
+/// QuakeC's SetMovedir ends with `self.angles = '0 0 0'`, so at render time
+/// these entities have zero angles and their map-space BSP vertices are already
+/// in the final pose. Triggers never rotate either. Anything else (a mod's
+/// rotating brush) keeps its raw entity angles.
+priv fn brush_angles_consumed(classname: str) -> bool {
+    if classname == "func_door" || classname == "func_door_secret" || classname == "func_plat" || classname == "func_button" || classname == "func_wall" || classname == "func_illusionary" || classname == "func_wall_toggle" || classname == "func_train" || classname == "func_bossgate" || classname == "func_episodegate" {
+        return true
     }
-    let loaded: Option<q1fs.Spr> = try { .Some(q1fs.load_spr_file(mut fs, name)?) } catch {
-        _ => {
-            loader.warnings += 1
-            let msg = "warning: failed to load sprite "
-            msg.push(name)
-            msg.push("\n")
-            std.sys.Stdio.eprintln(msg)
-            .None
-        }
-    }
-    let .Some(spr) = loaded else {
-        return .None
-    }
-    loader.sprites_loaded += 1
-    loader.spr_names.push(name.clone())
-    loader.sprs.push(move spr)
-    .Some(loader.sprs.len() - 1)
+    classname.starts_with("trigger_")
 }
 
-/// Upload (or reuse) the RGB texture for skin `skin_req` of model `midx`.
-/// Skin indices out of range fall back to skin 0. Colormap (player colors) is
-/// not applied.
-priv fn mdl_texture(mut loader: EntityLoader, midx: u64, name: str, skin_req: i64, palette: q1fs.Palette) -> u32 needs { Gl } {
-    let skin_count = q1fs.Mdl.skin_count(loader.mdls[midx])
+/// Convert q1fs WorldBatch lists (u8 light colour) into interleaved f32
+/// DrawBatches using the already-uploaded texture id table.
+priv fn convert_world_batches(batches: [q1fs.WorldBatch], texture_ids: [u32]) -> (Vec<DrawBatch>, u64) {
+    let out: Vec<DrawBatch> = Vec.with_capacity(batches.len())
+    let total_verts: u64 = 0
+    for bi in 0..batches.len() {
+        let tex_index = batches[bi].texture
+        let tid: u32 = if tex_index < texture_ids.len() { texture_ids[tex_index] } else { 0 }
+        let vs = batches[bi].vertices.view_of()
+        let mesh: Vec<f32> = Vec.with_capacity(vs.len() * VERTEX_FLOATS)
+        for vi in 0..vs.len() {
+            let v = vs[vi]
+            push_vertex(mut mesh, v.x, v.y, v.z, v.u, v.v, v.r.to_f32() / 255.0, v.g.to_f32() / 255.0, v.b.to_f32() / 255.0)
+        }
+        total_verts += vs.len()
+        out.push(DrawBatch { texture: tid, mesh })
+    }
+    (out, total_verts)
+}
+
+/// Upload (or reuse) the RGB texture for skin `skin_req` of the alias model
+/// registered at store id `id`. Out-of-range skins fall back to skin 0;
+/// colormap (player colors) is not applied.
+priv fn mdl_texture(mut loader: EntityLoader, store: q1fs.ModelStore, id: q1fs.ModelId, skin_req: i64, palette: q1fs.Palette) -> u32 needs { Gl } {
+    let .Some(mdl) = store.alias(id) else {
+        loader.warnings += 1
+        return 0
+    }
+    let skin_count = q1fs.Mdl.skin_count(mdl)
     let skin: u64 = if skin_req < 0 || skin_req.to_u64() >= skin_count { 0 } else { skin_req.to_u64() }
-    let key = name.clone()
+    let key = "a"
+    key.push(std.text.show(id.to_u64()))
     key.push("#")
     key.push(std.text.show(skin))
     let cached = loader.tex_cache.lookup(key)
-    if cached is .Some(id) {
-        return id
+    if cached is .Some(tex) {
+        return tex
     }
-    let w = loader.mdls[midx].skinwidth
-    let h = loader.mdls[midx].skinheight
-    let .Some(pixels) = q1fs.Mdl.skin_pixels(loader.mdls[midx], skin, 0) else {
+    let w = mdl.skinwidth
+    let h = mdl.skinheight
+    let .Some(pixels) = q1fs.Mdl.skin_pixels(mdl, skin, 0) else {
         loader.warnings += 1
         return 0
     }
     let rgb = expand_rgb(palette, pixels)
-    let id = upload_texture(w, h, rgb.view_of())
-    if id == 0 {
+    let tex = upload_texture(w, h, rgb.view_of())
+    if tex == 0 {
         loader.warnings += 1
         return 0
     }
-    loader.tex_cache.insert(key, id)
-    loader.texture_ids.push(id)
-    id
+    loader.tex_cache.insert(key, tex)
+    loader.texture_ids.push(tex)
+    tex
 }
 
-/// Upload (or reuse) the RGBA texture for sprite frame 0, image 0.
-priv fn sprite_texture(mut loader: EntityLoader, sidx: u64, name: str, palette: q1fs.Palette) -> u32 needs { Gl } {
-    let cached = loader.tex_cache.lookup(name)
-    if cached is .Some(id) {
-        return id
+/// Upload (or reuse) the RGBA texture for sprite frame 0, image 0 at store id `id`.
+priv fn sprite_texture(mut loader: EntityLoader, store: q1fs.ModelStore, id: q1fs.ModelId, palette: q1fs.Palette) -> u32 needs { Gl } {
+    let key = "s"
+    key.push(std.text.show(id.to_u64()))
+    let cached = loader.tex_cache.lookup(key)
+    if cached is .Some(tex) {
+        return tex
     }
-    let .Some(pixels) = q1fs.Spr.image_pixels(loader.sprs[sidx], 0, 0) else {
+    let .Some(spr) = store.sprite(id) else {
         loader.warnings += 1
         return 0
     }
-    let .Some(dims) = q1fs.Spr.image_dims(loader.sprs[sidx], 0, 0) else {
+    let .Some(pixels) = q1fs.Spr.image_pixels(spr, 0, 0) else {
+        loader.warnings += 1
+        return 0
+    }
+    let .Some(dims) = q1fs.Spr.image_dims(spr, 0, 0) else {
         loader.warnings += 1
         return 0
     }
     let (w32, h32) = dims
     let rgba = expand_rgba(palette, pixels)
-    let id = upload_texture_rgba(w32.to_u64(), h32.to_u64(), rgba.view_of())
-    if id == 0 {
+    let tex = upload_texture_rgba(w32.to_u64(), h32.to_u64(), rgba.view_of())
+    if tex == 0 {
         loader.warnings += 1
         return 0
     }
-    loader.tex_cache.insert(name.clone(), id)
-    loader.texture_ids.push(id)
-    id
+    loader.tex_cache.insert(key, tex)
+    loader.texture_ids.push(tex)
+    tex
 }
 
-/// Turn every entity into static draw data: `*N` brush submodels are skipped,
-/// explicit `.mdl`/`.spr` model keys are honored, otherwise the classname
-/// table picks the model. MDL entities become world-space draw batches (pose
-/// 0 / frame 0 or the entity `frame`), sprite entities become billboards.
-priv fn append_entities(mut loader: EntityLoader, mut fs: q1fs.Fs, entities: Vec<Entity>, palette: q1fs.Palette) needs { std.sys.Fs, Gl, std.sys.Stdio } {
+/// Turn every entity into static draw data via the q1fs model registry:
+/// - `*N` brush (or any name resolving to ModelHandle.Brush): BrushInstance;
+///   submodel 0 is the world, so it is skipped as an entity.
+/// - alias MDL: world-space draw batch (pose 0 / entity `frame`, UV + shade
+///   rule from R4b).
+/// - sprite: camera-facing billboard.
+/// - none (no model key/classname entry, or placeholder): counted as skipped.
+priv fn append_entities(mut loader: EntityLoader, mut fs: q1fs.Fs, mut store: q1fs.ModelStore, entities: Vec<Entity>, palette: q1fs.Palette) needs { std.sys.Fs, Gl, std.sys.Stdio } {
     for ei in 0..entities.len() {
         let model_field = entities[ei].model.clone()
-        if model_field.len() > 0 && model_field.starts_with("*") {
-            loader.skipped_brush += 1
-            continue
-        }
         let classname = entities[ei].classname.clone()
         let picked: Option<(str, i64)> = if model_field.len() > 0 {
             .Some((model_field, entities[ei].skin))
@@ -411,65 +426,116 @@ priv fn append_entities(mut loader: EntityLoader, mut fs: q1fs.Fs, entities: Vec
             loader.skipped_nomodel += 1
             continue
         }
-        let skin: i64 = if entities[ei].skin != 0 { entities[ei].skin } else { table_skin }
+        let id: q1fs.ModelId = store.load_named(mut fs, model)
+        match store.handle(id) {
+            .Brush { submodel } => {
+                if submodel == 0 {
+                    loader.skipped_brush0 += 1
+                    continue
+                }
+                let angles: [f32; 3] = if brush_angles_consumed(classname) {
+                    [0.0, 0.0, 0.0]
+                } else {
+                    entities[ei].angles
+                }
+                loader.brush_instances.push(BrushInstance {
+                    submodel
+                    origin: entities[ei].origin
+                    angles
+                })
+                loader.entity_brush += 1
+            }
+            .Alias { .. } => {
+                let skin: i64 = if entities[ei].skin != 0 { entities[ei].skin } else { table_skin }
+                let tex = mdl_texture(mut loader, store, id, skin, palette)
+                if tex == 0 {
+                    continue
+                }
+                let .Some(mdl) = store.alias(id) else {
+                    loader.warnings += 1
+                    continue
+                }
+                let mesh = mdl_mesh(mdl, entities[ei].frame, entities[ei].origin, entities[ei].angles)
+                let tris = mesh.len() / VERTEX_FLOATS / 3
+                loader.entity_triangles += tris
+                loader.entity_vertices += tris * 3
+                loader.batches.push(DrawBatch { texture: tex, mesh })
+                note_model(mut loader, id.to_u64())
+                loader.entity_alias += 1
+            }
+            .Sprite { .. } => {
+                let tex = sprite_texture(mut loader, store, id, palette)
+                if tex == 0 {
+                    continue
+                }
+                let .Some(spr) = store.sprite(id) else {
+                    loader.warnings += 1
+                    continue
+                }
+                let dims = q1fs.Spr.image_dims(spr, 0, 0)
+                let org = q1fs.Spr.image_origin(spr, 0, 0)
+                let .Some(d) = dims else {
+                    loader.warnings += 1
+                    continue
+                }
+                let .Some(o) = org else {
+                    loader.warnings += 1
+                    continue
+                }
+                let scale = entities[ei].scale
+                let w = d.0.to_f32()
+                let h = d.1.to_f32()
+                let ox = o[0].to_f32()
+                let oy = o[1].to_f32()
+                loader.sprites.push(SpriteBillboard {
+                    texture: tex
+                    x: entities[ei].origin[0]
+                    y: entities[ei].origin[1]
+                    z: entities[ei].origin[2]
+                    left: ox * scale
+                    right: (w + ox) * scale
+                    up: oy * scale
+                    down: (oy - h) * scale
+                })
+                note_model(mut loader, id.to_u64())
+                loader.sprites_placed += 1
+            }
+            .None => {
+                // Placeholder from ModelStore (missing/unparseable asset).
+                loader.warnings += 1
+                loader.skipped_unknown += 1
+            }
+        }
+    }
+}
 
-        if model.ends_with(".spr") {
-            let sidx: u64 = match load_spr_cached(mut loader, mut fs, model) {
-                .Some(v) => v
-                .None => continue
-            }
-            let tex = sprite_texture(mut loader, sidx, model, palette)
-            if tex == 0 {
-                continue
-            }
-            let dims = q1fs.Spr.image_dims(loader.sprs[sidx], 0, 0)
-            let org = q1fs.Spr.image_origin(loader.sprs[sidx], 0, 0)
-            let .Some(d) = dims else {
-                loader.warnings += 1
-                continue
-            }
-            let .Some(o) = org else {
-                loader.warnings += 1
-                continue
-            }
-            let scale = entities[ei].scale
-            let w = d.0.to_f32()
-            let h = d.1.to_f32()
-            let ox = o[0].to_f32()
-            let oy = o[1].to_f32()
-            loader.sprites.push(SpriteBillboard {
-                texture: tex
-                x: entities[ei].origin[0]
-                y: entities[ei].origin[1]
-                z: entities[ei].origin[2]
-                left: ox * scale
-                right: (w + ox) * scale
-                up: oy * scale
-                down: (oy - h) * scale
-            })
-            loader.sprites_placed += 1
+/// Draw brush submodel instances with the GLQuake brush transform: save the
+/// view matrix, translate by entity origin, rotate Rz(yaw), Ry(+pitch) (the
+/// pitch negation in gl_rsurf.c R_DrawBrushModel:1144-1146), Rx(roll), draw the
+/// submodel's map-space batches, restore. Mirrors R_DrawBrushModel +
+/// R_RotateForEntity; shared submodel meshes mean dynamic entities only update
+/// their BrushInstance origin/angles.
+pub fn draw_brushes(instances: [BrushInstance], meshes: [Vec<DrawBatch>]) needs { Gl } {
+    for i in 0..instances.len() {
+        let inst = instances[i]
+        let sm = inst.submodel.to_u64()
+        if sm >= meshes.len() {
             continue
         }
-
-        if model.ends_with(".mdl") {
-            let midx: u64 = match load_mdl_cached(mut loader, mut fs, model) {
-                .Some(v) => v
-                .None => continue
-            }
-            let tex = mdl_texture(mut loader, midx, model, skin, palette)
-            if tex == 0 {
-                continue
-            }
-            let mesh = mdl_mesh(loader.mdls[midx], entities[ei].frame, entities[ei].origin, entities[ei].angles)
-            let tris = mesh.len() / VERTEX_FLOATS / 3
-            loader.entity_triangles += tris
-            loader.entity_vertices += tris * 3
-            loader.batches.push(DrawBatch { texture: tex, mesh })
-            loader.drawn += 1
+        let sub = meshes[sm]
+        let sub_count = sub.len()
+        if sub_count == 0 {
             continue
         }
-
-        loader.skipped_unknown += 1
+        Gl.push_matrix()
+        Gl.translatef(inst.origin[0], inst.origin[1], inst.origin[2])
+        Gl.rotatef(inst.angles[1], 0.0, 0.0, 1.0)
+        Gl.rotatef(inst.angles[0], 0.0, 1.0, 0.0)
+        Gl.rotatef(inst.angles[2], 1.0, 0.0, 0.0)
+        for bi in 0..sub_count {
+            draw_textured_mesh(meshes[sm][bi].texture, meshes[sm][bi].mesh.view_of())
+        }
+        Gl.pop_matrix()
     }
 }
 
@@ -511,8 +577,10 @@ pub fn draw_sprites(camera: Camera, sprites: [SpriteBillboard]) needs { Gl } {
     end_alpha_test()
 }
 
-/// Load the map from `target` (id1 dir or .pak), upload every texture once,
-/// convert world batches and static entity models to interleaved meshes.
+/// Load the map from `target` (id1 dir or .pak): register the BSP brush
+/// submodels and named models in a q1fs ModelStore, upload every texture
+/// once, convert the static world (submodel 0), brush submodel meshes and
+/// entity models to interleaved meshes.
 pub fn load_world_scene(target: str, map_file: str) -> (Scene, WorldStats) needs { std.sys.Fs, Gl, std.sys.Stdio } fails { q1fs.FsError, q1fs.HunkError, q1fs.BspError, q1fs.PaletteError, std.sys.IoError, SceneError } {
     let fs = q1fs.Fs.new(4 * 1024 * 1024)
     let packs = load_packs(mut fs, target)?
@@ -523,9 +591,15 @@ pub fn load_world_scene(target: str, map_file: str) -> (Scene, WorldStats) needs
     let palette = q1fs.load_palette(mut fs, "gfx/palette.lmp")?
     let spawn = parse_spawn(bsp.entities)
 
+    // Model registry: registers `*0..*N` brush submodels; aliases/sprites are
+    // loaded on demand from entity names.
+    let store = q1fs.ModelStore.new()
+    let (_world_model_id, submodel_ids) = store.load_brush_world(bsp)
+    let submodel_count = submodel_ids.len()
+
     let world = q1fs.build_world(bsp, palette)
     let tex_count = world.textures.len()
-    let texture_ids: Vec<u32> = Vec.with_capacity(tex_count + 16)
+    let texture_ids: Vec<u32> = Vec.with_capacity(tex_count + 32)
     for ti in 0..tex_count {
         let w = world.textures[ti].width
         let h = world.textures[ti].height
@@ -533,45 +607,51 @@ pub fn load_world_scene(target: str, map_file: str) -> (Scene, WorldStats) needs
         texture_ids.push(upload_texture(w, h, rgb))
     }
 
-    let batch_count = world.batches.len()
-    let batches: Vec<DrawBatch> = Vec.with_capacity(batch_count + 64)
-    let total_verts: u64 = 0
-    for bi in 0..batch_count {
-        let tex_index = world.batches[bi].texture
-        let tid: u32 = if tex_index < texture_ids.len() { texture_ids[tex_index] } else { 0 }
-        let vs = world.batches[bi].vertices.view_of()
-        let mesh: Vec<f32> = Vec.with_capacity(vs.len() * VERTEX_FLOATS)
-        for vi in 0..vs.len() {
-            let v = vs[vi]
-            push_vertex(mut mesh, v.x, v.y, v.z, v.u, v.v, v.r.to_f32() / 255.0, v.g.to_f32() / 255.0, v.b.to_f32() / 255.0)
+    // Static world = submodel 0's face range (the world model). World.batches
+    // covers every face (world + brush submodels), so using it here would draw
+    // brush faces twice; fall back to it only when submodel 0 is empty.
+    let has_sub0 = world.submodels.len() > 0 && world.submodels[0].batches.len() > 0
+    let world_src: [q1fs.WorldBatch] = if has_sub0 {
+        world.submodels[0].batches.view_of()
+    } else {
+        world.batches.view_of()
+    }
+    let converted = convert_world_batches(world_src, texture_ids.view_of())
+    let batches = converted.0
+    let total_verts = converted.1
+
+    // Per-submodel brush meshes (map coordinates); index = submodel number.
+    // Submodel 0 is the world already in `batches`, so its slot stays empty.
+    let brush_meshes: Vec<Vec<DrawBatch>> = Vec.with_capacity(world.submodels.len())
+    for si in 0..world.submodels.len() {
+        if si == 0 {
+            brush_meshes.push(Vec.new<DrawBatch>())
+        } else {
+            let conv = convert_world_batches(world.submodels[si].batches.view_of(), texture_ids.view_of())
+            brush_meshes.push(conv.0)
         }
-        total_verts += vs.len()
-        batches.push(DrawBatch { texture: tid, mesh })
     }
 
     let entities = parse_entities(bsp.entities)
     let entity_count = entities.len()
     let loader = EntityLoader {
         batches
+        brush_instances: Vec.with_capacity(64)
         sprites: Vec.with_capacity(16)
         texture_ids
-        mdl_names: []
-        mdls: []
-        spr_names: []
-        sprs: []
         tex_cache: Map.new<str, u32>()
-        models_loaded: 0
-        sprites_loaded: 0
-        drawn: 0
+        used_models: []
+        entity_brush: 0
+        entity_alias: 0
         sprites_placed: 0
-        skipped_brush: 0
+        skipped_brush0: 0
         skipped_nomodel: 0
         skipped_unknown: 0
         warnings: 0
         entity_triangles: 0
         entity_vertices: 0
     }
-    append_entities(mut loader, mut fs, entities, palette)
+    append_entities(mut loader, mut fs, mut store, entities, palette)
 
     let stats = WorldStats {
         packs
@@ -583,22 +663,27 @@ pub fn load_world_scene(target: str, map_file: str) -> (Scene, WorldStats) needs
         bsp_textures: bsp.textures.len()
         bsp_entity_bytes: bsp.entities.len()
         textures: tex_count
-        batches: batch_count + loader.drawn
+        batches: loader.batches.len()
         vertices: total_verts + loader.entity_vertices
         triangles: total_verts / 3 + loader.entity_triangles
+        brush_submodels: submodel_count
         entities: entity_count
-        entity_mdl: loader.drawn
+        entity_brush: loader.entity_brush
+        entity_alias: loader.entity_alias
         entity_sprites: loader.sprites_placed
-        entity_models_loaded: loader.models_loaded
-        entity_sprites_loaded: loader.sprites_loaded
+        entity_models_loaded: loader.used_models.len()
+        store_count: store.count()
+        store_version: store.version()
         entity_triangles: loader.entity_triangles
-        entity_skipped_brush: loader.skipped_brush
+        entity_skipped_brush0: loader.skipped_brush0
         entity_skipped_nomodel: loader.skipped_nomodel
         entity_skipped_unknown: loader.skipped_unknown
         entity_warnings: loader.warnings
     }
     let scene = Scene {
         batches: loader.batches
+        brush_meshes
+        brush_instances: loader.brush_instances
         sprites: loader.sprites
         texture_ids: loader.texture_ids
         spawn
@@ -639,19 +724,26 @@ pub fn append_world_stats(mut out: std.bytes.Bytes, s: WorldStats, map_file: str
     out.push_byte('\n')
     out.push_str("entities: ")
     out.push_u64(s.entities)
-    out.push_str(" mdl_drawn: ")
-    out.push_u64(s.entity_mdl)
+    out.push_str(" brush_drawn: ")
+    out.push_u64(s.entity_brush)
+    out.push_str(" alias_drawn: ")
+    out.push_u64(s.entity_alias)
     out.push_str(" sprites_placed: ")
     out.push_u64(s.entity_sprites)
-    out.push_str(" models_loaded: ")
+    out.push_byte('\n')
+    out.push_str("models_loaded: ")
     out.push_u64(s.entity_models_loaded)
-    out.push_str(" sprites_loaded: ")
-    out.push_u64(s.entity_sprites_loaded)
+    out.push_str(" store_count: ")
+    out.push_u64(s.store_count)
+    out.push_str(" store_version: ")
+    out.push_u64(s.store_version)
+    out.push_str(" brush_submodels: ")
+    out.push_u64(s.brush_submodels)
     out.push_str(" entity_triangles: ")
     out.push_u64(s.entity_triangles)
     out.push_byte('\n')
-    out.push_str("entities_skipped: brush=")
-    out.push_u64(s.entity_skipped_brush)
+    out.push_str("entities_skipped: brush0=")
+    out.push_u64(s.entity_skipped_brush0)
     out.push_str(" nomodel=")
     out.push_u64(s.entity_skipped_nomodel)
     out.push_str(" unknown=")
@@ -693,4 +785,13 @@ test "map_and_spawn_args" {
     assert ov.x == 100.0 && ov.y == 200.0 && ov.z == 32.0
     assert ov.yaw > 1.5707 && ov.yaw < 1.5709
     assert parse_spawn_override("bogus") is .None
+}
+
+test "brush_angle_rule" {
+    assert brush_angles_consumed("func_door") && brush_angles_consumed("func_door_secret")
+    assert brush_angles_consumed("func_plat") && brush_angles_consumed("func_button")
+    assert brush_angles_consumed("func_wall") && brush_angles_consumed("trigger_once")
+    assert brush_angles_consumed("trigger_multiple") && brush_angles_consumed("trigger_teleport")
+    assert !brush_angles_consumed("func_rotating") && !brush_angles_consumed("misc_explobox")
+    assert !brush_angles_consumed("monster_army")
 }

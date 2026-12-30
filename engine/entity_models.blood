@@ -212,6 +212,16 @@ pub fn rotation_apply(angles_deg: [f32; 3], x: f32, y: f32, z: f32) -> (f32, f32
     (x3, y3, z2)
 }
 
+/// Brush-model vertex transform: gl_rsurf.c R_DrawBrushModel (lines 1144-1146)
+/// negates the entity pitch before R_RotateForEntity and restores it (the
+/// "stupid quake bug"), so the rotation is Rz(yaw) * Ry(+pitch) * Rx(roll) —
+/// the opposite pitch sign from alias models. Brush submodel vertices are in
+/// map coordinates, so the caller only applies this when entity angles are
+/// non-zero and then adds the entity origin.
+pub fn brush_vertex(angles_deg: [f32; 3], x: f32, y: f32, z: f32) -> (f32, f32, f32) {
+    rotation_apply([-angles_deg[0], angles_deg[1], angles_deg[2]], x, y, z)
+}
+
 /// Alias vertex shade: GLQuake builds a shade vector from the entity yaw
 /// (gl_rmain.c: shadevector = normalize(cos(-yaw), sin(-yaw), 1)) and dots
 /// it with the vertex's quantized normal. Mapped to a 0..1 grey with ambient
@@ -331,6 +341,22 @@ test "alias_rotation" {
     // Ry(-pitch) then Rz(yaw): +X -> +Z (pitch) -> +Z (yaw leaves Z alone).
     let (cx, cy, cz) = rotation_apply([90.0, 90.0, 0.0], 1.0, 0.0, 0.0)
     assert near(cx, 0.0) && near(cy, 0.0) && near(cz, 1.0)
+}
+
+test "brush_rotation" {
+    // Brush pitch uses the negated-pitch rule: +90 sends +X to -Z (Ry(+90)),
+    // the opposite of the alias-model Ry(-pitch) rule (which sends +X to +Z).
+    let (bx, by, bz) = brush_vertex([90.0, 0.0, 0.0], 1.0, 0.0, 0.0)
+    assert near(bx, 0.0) && near(by, 0.0) && near(bz, -1.0)
+    let (ax, ay, az) = rotation_apply([90.0, 0.0, 0.0], 1.0, 0.0, 0.0)
+    assert near(ax, 0.0) && near(ay, 0.0) && near(az, 1.0)
+    // Yaw and roll match the alias rule: yaw +90 takes +X to +Y, roll +90 +Y to +Z.
+    let (yx, yy, yz) = brush_vertex([0.0, 90.0, 0.0], 1.0, 0.0, 0.0)
+    assert near(yx, 0.0) && near(yy, 1.0) && near(yz, 0.0)
+    let (rx, ry, rz) = brush_vertex([0.0, 0.0, 90.0], 0.0, 1.0, 0.0)
+    assert near(rx, 0.0) && near(ry, 0.0) && near(rz, 1.0)
+    let (ix, iy, iz) = brush_vertex([0.0, 0.0, 0.0], 3.0, -4.0, 5.0)
+    assert near(ix, 3.0) && near(iy, -4.0) && near(iz, 5.0)
 }
 
 test "alias_shade_table" {

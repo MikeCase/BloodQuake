@@ -314,6 +314,8 @@ priv fn build_demo_scene(grid: u64) -> Scene needs { Gl } {
     texture_ids.push(floor_tex)
     Scene {
         batches
+        brush_meshes: Vec.new<Vec<DrawBatch>>()
+        brush_instances: Vec.new<BrushInstance>()
         sprites: Vec.new<SpriteBillboard>()
         texture_ids
         spawn: Spawn { x: 0.0, y: 0.0, z: 32.0, yaw: std.f32.PI, pitch: -0.10 }
@@ -359,12 +361,20 @@ priv fn run_3d_loop(window: SdlWindow, opts: Options, move scene: Scene) -> Loop
     let start_ms = Sdl.get_ticks64()
     let relative_mouse = Sdl.set_relative_mouse_mode(1)
     defer Sdl.set_relative_mouse_mode(0)
+    // SDL_SetRelativeMouseMode warps the pointer into the window, which queues
+    // a synthetic motion event whose xrel/yrel depends on where the pointer
+    // was; drain it (and any other startup events) and also ignore motion on
+    // the first frame so the camera starts exactly at the spawn pose.
+    let drain = SdlEvent { bytes: [0; 56] }
+    while Sdl.poll_event(mut drain) != 0 {
+    }
     let camera = Camera.at(scene.spawn.x, scene.spawn.y, scene.spawn.z, scene.spawn.yaw, scene.spawn.pitch)
     let keys = Keys {}
     let mouse_dx: f32 = 0.0
     let mouse_dy: f32 = 0.0
     let last_ms = Sdl.get_ticks64()
     let running = true
+    let first_frame = true
 
     while running && !frame_done(presented, opts.frames) {
         mouse_dx = 0.0
@@ -396,8 +406,10 @@ priv fn run_3d_loop(window: SdlWindow, opts: Options, move scene: Scene) -> Loop
                 }
             } else if kind == SDL_MOUSEMOTION {
                 // SDL_MouseMotionEvent: xrel at byte 28, yrel at byte 32 (Sint32).
-                mouse_dx += event_u32(event, 28).to_i32().to_f32()
-                mouse_dy += event_u32(event, 32).to_i32().to_f32()
+                if !first_frame {
+                    mouse_dx += event_u32(event, 28).to_i32().to_f32()
+                    mouse_dy += event_u32(event, 32).to_i32().to_f32()
+                }
             }
         }
 
@@ -416,9 +428,11 @@ priv fn run_3d_loop(window: SdlWindow, opts: Options, move scene: Scene) -> Loop
         for bi in 0..batch_count {
             draw_textured_mesh(scene.batches[bi].texture, scene.batches[bi].mesh.view_of())
         }
+        draw_brushes(scene.brush_instances.view_of(), scene.brush_meshes.view_of())
         draw_sprites(camera, scene.sprites.view_of())
         Sdl.gl_swap_window(window)
         presented += 1
+        first_frame = false
     }
 
     let tex_count = scene.texture_ids.len()

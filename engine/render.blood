@@ -39,6 +39,10 @@ pub extern service Gl {
     fn load_identity() = "glLoadIdentity"
     fn load_matrixf(@ptr m: [f32]) = "glLoadMatrixf"
     fn frustum(left: f64, right: f64, bottom: f64, top: f64, near: f64, far: f64) = "glFrustum"
+    fn push_matrix() = "glPushMatrix"
+    fn pop_matrix() = "glPopMatrix"
+    fn translatef(x: f32, y: f32, z: f32) = "glTranslatef"
+    fn rotatef(angle: f32, x: f32, y: f32, z: f32) = "glRotatef"
     // textures
     fn gen_textures(n: i32, @ptr mut ids: [u32]) = "glGenTextures"
     fn delete_textures(n: i32, @ptr ids: [u32]) = "glDeleteTextures"
