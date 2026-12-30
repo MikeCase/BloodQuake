@@ -1,0 +1,1641 @@
+// Copyright (C) 1996-1997 Id Software, Inc.
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License
+// as published by the Free Software Foundation; either version 2
+// of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+//
+// See the GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program; if not, write to the Free Software
+// Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+//
+// Transliterated from id Software's WinQuake world collision and player
+// movement:
+//   world.c    SV_InitBoxHull / SV_HullForBox / SV_HullForEntity,
+//              SV_HullPointContents, SV_PointContents, SV_TestEntityPosition,
+//              SV_RecursiveHullCheck, SV_ClipMoveToEntity, SV_ClipToLinks,
+//              SV_MoveBounds, SV_Move
+//   sv_user.c  SV_UserFriction, SV_Accelerate, SV_AirAccelerate,
+//              DropPunchAngle, SV_WaterMove, SV_WaterJump, SV_AirMove,
+//              SV_ClientThink (view.c V_CalcRoll for angles[ROLL])
+//   sv_phys.c  SV_CheckVelocity, ClipVelocity, SV_FlyMove, SV_AddGravity,
+//              SV_PushEntity, SV_CheckStuck, SV_CheckWater, SV_WallFriction,
+//              SV_TryUnstick, SV_WalkMove, SV_Physics_Client flow,
+//              SV_CheckWaterTransition, SV_Physics_Toss
+//
+// The QC-side pieces that WinQuake keeps in QuakeC (original player.qc) are
+// marked "QC-derived": the jump velocity (270), FL_JUMPRELEASED debounce,
+// CheckWaterJump (waterjump velocity 225), and the run_cmd ordering that
+// mirrors SV_ClientThink followed by SV_Physics_Client (PlayerPreThink ->
+// CheckVelocity -> CheckWater -> gravity -> CheckStuck -> WalkMove).
+//
+// No engine/GL/QuakeC calls; no touch/impact callbacks (SV_Impact is a no-op
+// here) and no areanode broadphase: SV_ClipToLinks is a flat scan over
+// PhysWorld.brushes.  WinQuake has no brush-entity rotation support outside
+// #ifdef QUAKE2, so BrushEntity.angles is stored but not used for clipping.
+//
+// Recursion: SV_RecursiveHullCheck is ported recursively, bounded by
+// MAX_TRACE_DEPTH recursion levels (a well-formed BSP is far shallower; the
+// guard only protects against a malformed cyclic tree, which Bsp.parse does
+// not reject).  On overflow the trace reports startsolid so callers stop.
+
+namespace q1fs
+
+//=============================================================================
+// Contents / movetype / solid / flags / buttons (bspfile.h, server.h)
+//=============================================================================
+
+pub const CONTENTS_EMPTY: i32 = -1
+pub const CONTENTS_SOLID: i32 = -2
+pub const CONTENTS_WATER: i32 = -3
+pub const CONTENTS_SLIME: i32 = -4
+pub const CONTENTS_LAVA: i32 = -5
+pub const CONTENTS_SKY: i32 = -6
+pub const CONTENTS_ORIGIN: i32 = -7
+pub const CONTENTS_CLIP: i32 = -8
+pub const CONTENTS_CURRENT_0: i32 = -9
+pub const CONTENTS_CURRENT_90: i32 = -10
+pub const CONTENTS_CURRENT_180: i32 = -11
+pub const CONTENTS_CURRENT_270: i32 = -12
+pub const CONTENTS_CURRENT_UP: i32 = -13
+pub const CONTENTS_CURRENT_DOWN: i32 = -14
+
+// world.h SV_Move type
+pub const MOVE_NORMAL: i32 = 0
+pub const MOVE_NOMONSTERS: i32 = 1
+pub const MOVE_MISSILE: i32 = 2
+
+// server.h solid values
+pub const SOLID_NOT: i32 = 0
+pub const SOLID_TRIGGER: i32 = 1
+pub const SOLID_BBOX: i32 = 2
+pub const SOLID_SLIDEBOX: i32 = 3
+pub const SOLID_BSP: i32 = 4
+
+// server.h movetype values
+pub const MOVETYPE_NONE: i32 = 0
+pub const MOVETYPE_WALK: i32 = 3
+pub const MOVETYPE_STEP: i32 = 4
+pub const MOVETYPE_FLY: i32 = 5
+pub const MOVETYPE_TOSS: i32 = 6
+pub const MOVETYPE_PUSH: i32 = 7
+pub const MOVETYPE_NOCLIP: i32 = 8
+pub const MOVETYPE_FLYMISSILE: i32 = 9
+pub const MOVETYPE_BOUNCE: i32 = 10
+
+// server.h flags
+pub const FL_FLY: i32 = 1
+pub const FL_SWIM: i32 = 2
+pub const FL_CONVEYOR: i32 = 4
+pub const FL_CLIENT: i32 = 8
+pub const FL_INWATER: i32 = 16
+pub const FL_MONSTER: i32 = 32
+pub const FL_GODMODE: i32 = 64
+pub const FL_NOTARGET: i32 = 128
+pub const FL_ITEM: i32 = 256
+pub const FL_ONGROUND: i32 = 512
+pub const FL_PARTIALGROUND: i32 = 1024
+pub const FL_WATERJUMP: i32 = 2048
+pub const FL_JUMPRELEASED: i32 = 4096
+
+// UserCmd.buttons bits: QW usercmd_t convention (bit 0 = button0/attack,
+// bit 1 = button2/jump).  WinQuake's own usercmd_t has no buttons field; the
+// bits arrive separately in SV_ReadClientMove.
+pub const BUTTON_ATTACK: i32 = 1
+pub const BUTTON_JUMP: i32 = 2
+
+// angle indices (quakedef.h)
+pub const PITCH: u64 = 0
+pub const YAW: u64 = 1
+pub const ROLL: u64 = 2
+
+//=============================================================================
+// Movement constants (WinQuake cvar defaults, mathlib, world.c)
+//=============================================================================
+
+pub const DIST_EPSILON: f32 = 0.03125
+pub const STOP_EPSILON: f32 = 0.1
+pub const ON_EPSILON: f32 = 0.1
+pub const MAX_CLIP_PLANES: u64 = 5
+pub const MAX_TRACE_DEPTH: u32 = 1024
+
+pub const SV_FRICTION_DEFAULT: f32 = 4.0
+pub const SV_STOPSPEED_DEFAULT: f32 = 100.0
+pub const SV_GRAVITY_DEFAULT: f32 = 800.0
+pub const SV_MAXSPEED_DEFAULT: f32 = 320.0
+pub const SV_ACCELERATE_DEFAULT: f32 = 10.0
+pub const SV_MAXVELOCITY_DEFAULT: f32 = 2000.0
+pub const SV_STEPSIZE_DEFAULT: f32 = 18.0
+pub const SV_EDGEFRICTION_DEFAULT: f32 = 2.0
+pub const CL_ROLLANGLE_DEFAULT: f32 = 2.0
+pub const CL_ROLLSPEED_DEFAULT: f32 = 200.0
+pub const DEFAULT_VIEWHEIGHT: f32 = 22.0
+pub const JUMP_VELOCITY: f32 = 270.0
+pub const WATERJUMP_VELOCITY: f32 = 225.0
+
+// Hull boxes from Mod_LoadClipnodes / Mod_MakeHull0.
+pub const HULL0_CLIP_MINS: [f32; 3] = [0.0f32, 0.0, 0.0]
+pub const HULL0_CLIP_MAXS: [f32; 3] = [0.0f32, 0.0, 0.0]
+pub const HULL1_CLIP_MINS: [f32; 3] = [-16.0, -16.0, -24.0]
+pub const HULL1_CLIP_MAXS: [f32; 3] = [16.0, 16.0, 32.0]
+pub const HULL2_CLIP_MINS: [f32; 3] = [-32.0, -32.0, -24.0]
+pub const HULL2_CLIP_MAXS: [f32; 3] = [32.0, 32.0, 64.0]
+
+// Player entity box (VEC_HULL in QuakeC; SetMinMaxSize in PutClientInServer).
+pub const PLAYER_MINS: [f32; 3] = [-16.0, -16.0, -24.0]
+pub const PLAYER_MAXS: [f32; 3] = [16.0, 16.0, 32.0]
+pub const PLAYER_VIEW_OFS: [f32; 3] = [0.0, 0.0, 22.0]
+
+// Trace.ent / passent id for the world entity (sv.edicts). Brush entities use
+// whatever nonzero id the caller puts in BrushEntity.id.
+pub const WORLD_ENT: u64 = 0
+
+//=============================================================================
+// Types
+//=============================================================================
+
+@derive(Copy, Eq, Show)
+pub struct MoveVars {
+    pub friction: f32
+    pub stopspeed: f32
+    pub gravity: f32
+    pub maxspeed: f32
+    pub accelerate: f32
+    pub maxvelocity: f32
+    pub stepsize: f32
+    pub edgefriction: f32
+    pub nostep: bool
+    pub rollangle: f32
+    pub rollspeed: f32
+}
+
+pub fn MoveVars.defaults() -> MoveVars {
+    MoveVars {
+        friction: SV_FRICTION_DEFAULT,
+        stopspeed: SV_STOPSPEED_DEFAULT,
+        gravity: SV_GRAVITY_DEFAULT,
+        maxspeed: SV_MAXSPEED_DEFAULT,
+        accelerate: SV_ACCELERATE_DEFAULT,
+        maxvelocity: SV_MAXVELOCITY_DEFAULT,
+        stepsize: SV_STEPSIZE_DEFAULT,
+        edgefriction: SV_EDGEFRICTION_DEFAULT,
+        nostep: false,
+        rollangle: CL_ROLLANGLE_DEFAULT,
+        rollspeed: CL_ROLLSPEED_DEFAULT,
+    }
+}
+
+/// trace_t plus the fields SV_RecursiveHullCheck writes.
+@derive(Copy, Eq, Show)
+pub struct Trace {
+    pub allsolid: bool
+    pub startsolid: bool
+    pub inopen: bool
+    pub inwater: bool
+    pub fraction: f32
+    pub endpos: [f32; 3]
+    pub plane_normal: [f32; 3]
+    pub plane_dist: f32
+    pub ent: u64
+}
+
+/// A SOLID_BSP / MOVETYPE_PUSH entity: a brush submodel placed at origin.
+/// `angles` is kept for parity with edict_t.v.angles but WinQuake only
+/// rotates brush clipping under QUAKE2, so it is unused here.
+@derive(Copy, Eq, Show)
+pub struct BrushEntity {
+    pub id: u64
+    pub submodel: u64
+    pub origin: [f32; 3]
+    pub angles: [f32; 3]
+}
+
+/// Owns the BSP and the list of brush entities clipped after the world.
+pub struct PhysWorld {
+    pub bsp: Bsp
+    pub brushes: Vec<BrushEntity>
+}
+
+pub fn PhysWorld.new(move bsp: Bsp) -> PhysWorld {
+    PhysWorld { bsp, brushes: Vec.new() }
+}
+
+pub fn PhysWorld.add_brush(mut w: PhysWorld, ent: BrushEntity) {
+    w.brushes.push(ent)
+}
+
+/// QW-style usercmd plus buttons bitmask.  WinQuake splits viewangles into
+/// edict.v_angle before think and carries buttons on the client struct.
+@derive(Copy, Eq, Show)
+pub struct UserCmd {
+    pub viewangles: [f32; 3]
+    pub forwardmove: f32
+    pub sidemove: f32
+    pub upmove: f32
+    pub buttons: i32
+}
+
+/// The edict_t.v fields the movement reads and writes.
+@derive(Eq, Show)
+pub struct PlayerState {
+    pub origin: [f32; 3]
+    pub velocity: [f32; 3]
+    pub v_angle: [f32; 3]
+    pub angles: [f32; 3]
+    pub view_ofs: [f32; 3]
+    pub punchangle: [f32; 3]
+    pub mins: [f32; 3]
+    pub maxs: [f32; 3]
+    pub oldorigin: [f32; 3]
+    pub movedir: [f32; 3]
+    pub flags: i32
+    pub movetype: i32
+    pub solid: i32
+    pub waterlevel: i32
+    /// 0 means "not initialized yet" (C tests `if (!ent->v.watertype)`),
+    /// CONTENTS_EMPTY (-1) means dry and initialised.
+    pub watertype: i32
+    pub health: f32
+    pub teleport_time: f32
+    /// Server time (sv.time); used by SV_WaterJump's timeout. Caller-driven.
+    pub time: f32
+    pub groundentity: u64
+}
+
+pub fn PlayerState.new(origin: [f32; 3]) -> PlayerState {
+    PlayerState {
+        origin,
+        velocity: [0.0f32, 0.0, 0.0],
+        v_angle: [0.0f32, 0.0, 0.0],
+        angles: [0.0f32, 0.0, 0.0],
+        view_ofs: PLAYER_VIEW_OFS,
+        punchangle: [0.0f32, 0.0, 0.0],
+        mins: PLAYER_MINS,
+        maxs: PLAYER_MAXS,
+        oldorigin: origin,
+        movedir: [0.0f32, 0.0, 0.0],
+        flags: 0,
+        movetype: MOVETYPE_WALK,
+        solid: SOLID_SLIDEBOX,
+        waterlevel: 0,
+        watertype: 0,
+        health: 100.0,
+        teleport_time: 0.0,
+        time: 0.0,
+        groundentity: WORLD_ENT,
+    }
+}
+
+/// Result of SV_CheckWaterTransition for the caller's sound/event handling.
+@derive(Copy, Eq, Show)
+pub enum WaterEvent {
+    Spawned
+    Enter
+    Leave
+}
+
+//=============================================================================
+// Small vector helpers (mathlib.c)
+//=============================================================================
+
+priv fn phys_vadd(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+priv fn phys_vsub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+priv fn phys_vscale(a: [f32; 3], s: f32) -> [f32; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+priv fn phys_vmad(a: [f32; 3], s: f32, b: [f32; 3]) -> [f32; 3] {
+    [a[0] + s * b[0], a[1] + s * b[1], a[2] + s * b[2]]
+}
+
+priv fn phys_vneg(a: [f32; 3]) -> [f32; 3] {
+    [-a[0], -a[1], -a[2]]
+}
+
+priv fn phys_dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+priv fn phys_cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+priv fn phys_len(a: [f32; 3]) -> f32 {
+    std.f32.sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2])
+}
+
+/// mathlib VectorNormalize: returns the original length and the unit vector.
+priv fn phys_normalize(v: [f32; 3]) -> (f32, [f32; 3]) {
+    let length = phys_len(v)
+    if length != 0.0 {
+        let ilength = 1.0 / length
+        (length, [v[0] * ilength, v[1] * ilength, v[2] * ilength])
+    } else {
+        (0.0, v)
+    }
+}
+
+/// mathlib AngleVectors: forward, right, up from pitch/yaw/roll degrees.
+pub fn angle_vectors(angles: [f32; 3]) -> ([f32; 3], [f32; 3], [f32; 3]) {
+    let deg2rad = 3.14159265358979323846 * 2.0 / 360.0
+    let sy = std.f32.sin(angles[YAW] * deg2rad)
+    let cy = std.f32.cos(angles[YAW] * deg2rad)
+    let sp = std.f32.sin(angles[PITCH] * deg2rad)
+    let cp = std.f32.cos(angles[PITCH] * deg2rad)
+    let sr = std.f32.sin(angles[ROLL] * deg2rad)
+    let cr = std.f32.cos(angles[ROLL] * deg2rad)
+
+    let forward = [cp * cy, cp * sy, -sp]
+    let right = [
+        -1.0 * sr * sp * cy + -1.0 * cr * -sy,
+        -1.0 * sr * sp * sy + -1.0 * cr * cy,
+        -1.0 * sr * cp,
+    ]
+    let up = [
+        cr * sp * cy + -sr * -sy,
+        cr * sp * sy + -sr * cy,
+        cr * cp,
+    ]
+    (forward, right, up)
+}
+
+/// view.c V_CalcRoll (used for edict angles[ROLL] in SV_ClientThink).
+pub fn calc_roll(angles: [f32; 3], velocity: [f32; 3], rollangle: f32, rollspeed: f32) -> f32 {
+    let (_forward, right, _up) = angle_vectors(angles)
+    let side = phys_dot(velocity, right)
+    let sign = if side < 0.0 { -1.0f32 } else { 1.0f32 }
+    side = std.f32.abs(side)
+    let value = rollangle
+    if side < rollspeed {
+        side = side * value / rollspeed
+    } else {
+        side = value
+    }
+    side * sign
+}
+
+//=============================================================================
+// Hull geometry (world.c: SV_HullPointContents / SV_RecursiveHullCheck)
+//=============================================================================
+
+pub fn hull_clip_mins(hull: u64) -> [f32; 3] {
+    if hull == 0 {
+        HULL0_CLIP_MINS
+    } else if hull == 1 {
+        HULL1_CLIP_MINS
+    } else if hull == 2 {
+        HULL2_CLIP_MINS
+    } else {
+        [0.0f32, 0.0, 0.0]
+    }
+}
+
+pub fn hull_clip_maxs(hull: u64) -> [f32; 3] {
+    if hull == 0 {
+        HULL0_CLIP_MAXS
+    } else if hull == 1 {
+        HULL1_CLIP_MAXS
+    } else if hull == 2 {
+        HULL2_CLIP_MAXS
+    } else {
+        [0.0f32, 0.0, 0.0]
+    }
+}
+
+/// Hull 0 reads nodes/leafs (Mod_MakeHull0 flattened the same tree into
+/// clipnodes with leaf contents as the negative children); hulls 1-3 read
+/// clipnodes whose negative children are already contents codes.
+priv fn phys_leaf_contents(bsp: Bsp, leaf: i64) -> i32 {
+    if leaf < 0 {
+        return CONTENTS_SOLID
+    }
+    let l = leaf.to_u64()
+    if l >= bsp.leafs.len() {
+        return CONTENTS_SOLID
+    }
+    bsp.leafs[l].contents
+}
+
+/// Map a raw on-disk child code to the value SV_RecursiveHullCheck uses.
+priv fn phys_hull_child(bsp: Bsp, hull: u64, c: i16) -> i32 {
+    if c >= 0 {
+        c.to_i32()
+    } else if hull == 0 {
+        phys_leaf_contents(bsp, 0i64 - c.to_i64() - 1)
+    } else {
+        c.to_i32()
+    }
+}
+
+/// (planenum, children) for clipnode `num` in `hull`, None if out of range.
+priv fn phys_hull_node(bsp: Bsp, hull: u64, num: i32) -> Option<(u64, [i16; 2])> {
+    if num < 0 {
+        return .None
+    }
+    let n = num.to_u64()
+    if hull == 0 {
+        if n >= bsp.nodes.len() {
+            return .None
+        }
+        let node = bsp.nodes[n]
+        .Some((node.planenum, node.children))
+    } else {
+        if n >= bsp.clipnodes.len() {
+            return .None
+        }
+        let node = bsp.clipnodes[n]
+        .Some((node.planenum, node.children))
+    }
+}
+
+/// SV_HullPointContents.  Negative`num` is a contents code.  Out-of-range
+/// node numbers return CONTENTS_SOLID (C calls Sys_Error; Bsp.parse already
+/// validated all node/child indices).
+pub fn hull_point_contents(bsp: Bsp, hull: u64, num: i32, point: [f32; 3]) -> i32 {
+    let n = num
+    while n >= 0 {
+        let maybe = phys_hull_node(bsp, hull, n)
+        let .Some(pair) = maybe else {
+            return CONTENTS_SOLID
+        }
+        let (planenum, children) = pair
+        if planenum >= bsp.planes.len() {
+            return CONTENTS_SOLID
+        }
+        let plane = bsp.planes[planenum]
+        let d: f32 = if plane.plane_type < 3 {
+            let t = plane.plane_type.to_u64()
+            point[t] - plane.dist
+        } else {
+            phys_dot(plane.normal, point) - plane.dist
+        }
+        if d < 0.0 {
+            n = phys_hull_child(bsp, hull, children[1])
+        } else {
+            n = phys_hull_child(bsp, hull, children[0])
+        }
+    }
+    n
+}
+
+/// World hull root for `hull`: submodel 0's headnode[hull].
+pub fn world_headnode(bsp: Bsp, hull: u64) -> Option<i32> {
+    if hull >= MAX_MAP_HULLS || bsp.submodels.len() == 0 {
+        return .None
+    }
+    .Some(bsp.submodels[0].headnode[hull])
+}
+
+/// SV_PointContents: hull 0 at world headnode, currents folded to water.
+pub fn point_contents(world: PhysWorld, point: [f32; 3]) -> i32 {
+    let maybe = world_headnode(world.bsp, 0)
+    let .Some(head) = maybe else {
+        return CONTENTS_SOLID
+    }
+    let cont = hull_point_contents(world.bsp, 0, head, point)
+    if cont <= CONTENTS_CURRENT_0 && cont >= CONTENTS_CURRENT_DOWN {
+        cont = CONTENTS_WATER
+    }
+    cont
+}
+
+/// SV_TruePointContents.
+pub fn true_point_contents(world: PhysWorld, point: [f32; 3]) -> i32 {
+    let maybe = world_headnode(world.bsp, 0)
+    let .Some(head) = maybe else {
+        return CONTENTS_SOLID
+    }
+    hull_point_contents(world.bsp, 0, head, point)
+}
+
+pub fn point_in_solid(world: PhysWorld, point: [f32; 3]) -> bool {
+    true_point_contents(world, point) == CONTENTS_SOLID
+}
+
+/// Default trace as SV_ClipMoveToEntity fills it before clipping: fraction 1,
+/// allsolid true (cleared only when the hull walk reaches a non-solid leaf),
+/// endpos = end, ent = world.
+pub fn Trace.at_end(end: [f32; 3]) -> Trace {
+    Trace {
+        allsolid: true,
+        startsolid: false,
+        inopen: false,
+        inwater: false,
+        fraction: 1.0,
+        endpos: end,
+        plane_normal: [0.0f32, 0.0, 0.0],
+        plane_dist: 0.0,
+        ent: WORLD_ENT,
+    }
+}
+
+/// SV_RecursiveHullCheck.  `first`/`last` are the hull's firstclipnode and
+/// lastclipnode bounds (headnode and len-1).  Returns false once an impact
+/// has been recorded (C returns false to stop descending), true when the
+/// segment reached an empty leaf.
+pub fn recursive_hull_check(
+    bsp: Bsp,
+    hull: u64,
+    first: i32,
+    last: i32,
+    num: i32,
+    p1f: f32,
+    p2f: f32,
+    p1: [f32; 3],
+    p2: [f32; 3],
+    mut trace: Trace,
+) -> bool {
+    phys_hull_check(bsp, hull, first, last, num, p1f, p2f, p1, p2, mut trace, 0)
+}
+
+priv fn phys_hull_check(
+    bsp: Bsp,
+    hull: u64,
+    first: i32,
+    last: i32,
+    num: i32,
+    p1f: f32,
+    p2f: f32,
+    p1: [f32; 3],
+    p2: [f32; 3],
+    mut trace: Trace,
+    depth: u32,
+) -> bool {
+    // check for empty
+    if num < 0 {
+        if num != CONTENTS_SOLID {
+            trace.allsolid = false
+            if num == CONTENTS_EMPTY {
+                trace.inopen = true
+            } else {
+                trace.inwater = true
+            }
+        } else {
+            trace.startsolid = true
+        }
+        return true
+    }
+
+    if depth >= MAX_TRACE_DEPTH || num < first || num > last {
+        // C calls Sys_Error on a bad node number; report solid instead.
+        trace.startsolid = true
+        return true
+    }
+
+    let maybe = phys_hull_node(bsp, hull, num)
+    let .Some(pair) = maybe else {
+        trace.startsolid = true
+        return true
+    }
+    let (planenum, children) = pair
+    if planenum >= bsp.planes.len() {
+        trace.startsolid = true
+        return true
+    }
+    let plane = bsp.planes[planenum]
+
+    let t1: f32 = 0.0
+    let t2: f32 = 0.0
+    if plane.plane_type < 3 {
+        let axis = plane.plane_type.to_u64()
+        t1 = p1[axis] - plane.dist
+        t2 = p2[axis] - plane.dist
+    } else {
+        t1 = phys_dot(plane.normal, p1) - plane.dist
+        t2 = phys_dot(plane.normal, p2) - plane.dist
+    }
+
+    let c0 = phys_hull_child(bsp, hull, children[0])
+    let c1 = phys_hull_child(bsp, hull, children[1])
+    if t1 >= 0.0 && t2 >= 0.0 {
+        return phys_hull_check(
+            bsp, hull, first, last, c0, p1f, p2f, p1, p2, mut trace, depth + 1,
+        )
+    }
+    if t1 < 0.0 && t2 < 0.0 {
+        return phys_hull_check(
+            bsp, hull, first, last, c1, p1f, p2f, p1, p2, mut trace, depth + 1,
+        )
+    }
+
+    // put the crosspoint DIST_EPSILON pixels on the near side
+    let frac: f32 = 0.0
+    if t1 < 0.0 {
+        frac = (t1 + DIST_EPSILON) / (t1 - t2)
+    } else {
+        frac = (t1 - DIST_EPSILON) / (t1 - t2)
+    }
+    if frac < 0.0 {
+        frac = 0.0
+    }
+    if frac > 1.0 {
+        frac = 1.0
+    }
+
+    let midf = p1f + (p2f - p1f) * frac
+    let mid = phys_vmad(p1, frac, phys_vsub(p2, p1))
+
+    let side: u64 = if t1 < 0.0 { 1 } else { 0 }
+    let child_side = if side == 0 { c0 } else { c1 }
+    let child_other = if side == 0 { c1 } else { c0 }
+
+    // move up to the node
+    if !phys_hull_check(
+        bsp, hull, first, last, child_side, p1f, midf, p1, mid, mut trace, depth + 1,
+    ) {
+        return false
+    }
+
+    if hull_point_contents(bsp, hull, child_other, mid) != CONTENTS_SOLID {
+        // go past the node
+        return phys_hull_check(
+            bsp, hull, first, last, child_other, midf, p2f, mid, p2, mut trace, depth + 1,
+        )
+    }
+
+    if trace.allsolid {
+        return false // never got out of the solid area
+    }
+
+    // the other side of the node is solid, this is the impact point
+    if side == 0 {
+        trace.plane_normal = plane.normal
+        trace.plane_dist = plane.dist
+    } else {
+        trace.plane_normal = phys_vneg(plane.normal)
+        trace.plane_dist = -plane.dist
+    }
+
+    // "shouldn't really happen, but does occasionally"
+    while hull_point_contents(bsp, hull, first, mid) == CONTENTS_SOLID {
+        frac -= 0.1
+        if frac < 0.0 {
+            trace.fraction = midf
+            trace.endpos = mid
+            return false
+        }
+        midf = p1f + (p2f - p1f) * frac
+        mid = phys_vmad(p1, frac, phys_vsub(p2, p1))
+    }
+
+    trace.fraction = midf
+    trace.endpos = mid
+    false
+}
+
+//=============================================================================
+// SV_HullForEntity / SV_ClipMoveToEntity / SV_Move (world.c)
+//=============================================================================
+
+/// SV_HullForEntity for a SOLID_BSP/MOVETYPE_PUSH model: pick hull by the
+/// tested box width, then offset the test point by clip_mins - mins + origin.
+pub fn hull_for_bsp(origin: [f32; 3], mins: [f32; 3], maxs: [f32; 3]) -> (u64, [f32; 3]) {
+    let size0 = maxs[0] - mins[0]
+    let hull: u64 = if size0 < 3.0 {
+        0
+    } else if size0 <= 32.0 {
+        1
+    } else {
+        2
+    }
+    let cmins = hull_clip_mins(hull)
+    let offset = [
+        cmins[0] - mins[0] + origin[0],
+        cmins[1] - mins[1] + origin[1],
+        cmins[2] - mins[2] + origin[2],
+    ]
+    (hull, offset)
+}
+
+/// SV_ClipMoveToEntity against one brush submodel at `origin`.
+pub fn clip_move_to_brush(
+    bsp: Bsp,
+    ent: u64,
+    submodel: u64,
+    origin: [f32; 3],
+    start: [f32; 3],
+    mins: [f32; 3],
+    maxs: [f32; 3],
+    end: [f32; 3],
+) -> Trace {
+    let trace = Trace.at_end(end)
+    if submodel >= bsp.submodels.len() {
+        return trace
+    }
+    let sm = bsp.submodels[submodel]
+    let (hull, offset) = hull_for_bsp(origin, mins, maxs)
+    let start_l = phys_vsub(start, offset)
+    let end_l = phys_vsub(end, offset)
+    let head = sm.headnode[hull]
+    let last: i32 = if hull == 0 {
+        bsp.nodes.len().to_i32() - 1
+    } else {
+        bsp.clipnodes.len().to_i32() - 1
+    }
+    let _ = recursive_hull_check(
+        bsp, hull, head, last, head, 0.0, 1.0, start_l, end_l, mut trace,
+    )
+    // fix trace up by the offset
+    if trace.fraction != 1.0 {
+        trace.endpos = phys_vadd(trace.endpos, offset)
+    }
+    // did we clip the move?
+    if trace.fraction < 1.0 || trace.startsolid {
+        trace.ent = ent
+    }
+    trace
+}
+
+/// SV_Move: trace `start`..`end` with box `mins`/`maxs` through the world
+/// (submodel 0) and then every brush entity (SV_ClipToLinks).  The world is
+/// clipped first; if the start is inside the world solid (allsolid) no links
+/// are tested, matching `if (clip->trace.allsolid) return;`.  `passent` is
+/// the entity id to skip (self).  Touch/impact callbacks are not run.
+pub fn sv_move(
+    world: PhysWorld,
+    start: [f32; 3],
+    mins: [f32; 3],
+    maxs: [f32; 3],
+    end: [f32; 3],
+    move_type: i32,
+    passent: Option<u64>,
+) -> Trace {
+    let _ = move_type
+    let clip_trace = clip_move_to_brush(
+        world.bsp, WORLD_ENT, 0, [0.0f32, 0.0, 0.0], start, mins, maxs, end,
+    )
+    let n = world.brushes.len()
+    for i in 0..n {
+        if clip_trace.allsolid {
+            break
+        }
+        let br = world.brushes[i]
+        if passent is .Some(pid) {
+            if pid == br.id {
+                continue
+            }
+        }
+        // MOVE_NOMONSTERS skips non-BSP solids; every BrushEntity here is
+        // SOLID_BSP, so nothing is skipped for that test.
+        if br.submodel >= world.bsp.submodels.len() {
+            continue
+        }
+        let t = clip_move_to_brush(
+            world.bsp, br.id, br.submodel, br.origin, start, mins, maxs, end,
+        )
+        if t.allsolid || t.startsolid || t.fraction < clip_trace.fraction {
+            if clip_trace.startsolid {
+                clip_trace = t
+                clip_trace.startsolid = true
+            } else {
+                clip_trace = t
+            }
+        } else if t.startsolid {
+            clip_trace.startsolid = true
+        }
+    }
+    clip_trace
+}
+
+/// SV_TestEntityPosition: true when the box at origin starts in solid
+/// (C returns the world edict, i.e. non-NULL).
+pub fn sv_test_entity_position(
+    world: PhysWorld,
+    origin: [f32; 3],
+    mins: [f32; 3],
+    maxs: [f32; 3],
+    passent: Option<u64>,
+) -> bool {
+    let trace = sv_move(world, origin, mins, maxs, origin, MOVE_NORMAL, passent)
+    trace.startsolid
+}
+
+//=============================================================================
+// sv_phys.c primitives
+//=============================================================================
+
+/// ClipVelocity: slide off an impacting plane; returns blocked flags
+/// (1 = floor, 2 = step/wall) and the projected velocity.
+pub fn clip_velocity(in_v: [f32; 3], normal: [f32; 3], overbounce: f32) -> (i32, [f32; 3]) {
+    let blocked: i32 = 0
+    if normal[2] > 0.0 {
+        blocked |= 1
+    }
+    if normal[2] == 0.0 {
+        blocked |= 2
+    }
+    let backoff = phys_dot(in_v, normal) * overbounce
+    let out_v = [0.0f32, 0.0, 0.0]
+    for i in 0..3u64 {
+        let change = normal[i] * backoff
+        out_v[i] = in_v[i] - change
+        if out_v[i] > -STOP_EPSILON && out_v[i] < STOP_EPSILON {
+            out_v[i] = 0.0
+        }
+    }
+    (blocked, out_v)
+}
+
+/// SV_CheckVelocity: fix NaN velocity/origin components and bound velocity
+/// to +/- sv_maxvelocity.
+pub fn check_velocity(mut ps: PlayerState, vars: MoveVars) {
+    for i in 0..3u64 {
+        if std.f32.is_nan(ps.velocity[i]) {
+            ps.velocity[i] = 0.0
+        }
+        if std.f32.is_nan(ps.origin[i]) {
+            ps.origin[i] = 0.0
+        }
+        if ps.velocity[i] > vars.maxvelocity {
+            ps.velocity[i] = vars.maxvelocity
+        } else if ps.velocity[i] < -vars.maxvelocity {
+            ps.velocity[i] = -vars.maxvelocity
+        }
+    }
+}
+
+/// SV_AddGravity (entity gravity multiplier 1).
+pub fn add_gravity(mut ps: PlayerState, vars: MoveVars, dt: f32) {
+    ps.velocity[2] -= vars.gravity * dt
+}
+
+/// SV_PushEntity: move by `push` with clipping, leave velocity untouched.
+/// Link/impact callbacks are dropped.
+pub fn push_entity(
+    world: PhysWorld,
+    mut ps: PlayerState,
+    push: [f32; 3],
+    passent: Option<u64>,
+) -> Trace {
+    let end = phys_vadd(ps.origin, push)
+    let mtype = MOVE_NORMAL
+    if ps.movetype == MOVETYPE_FLYMISSILE {
+        mtype = MOVE_MISSILE
+    } else if ps.solid == SOLID_TRIGGER || ps.solid == SOLID_NOT {
+        mtype = MOVE_NOMONSTERS
+    }
+    let trace = sv_move(world, ps.origin, ps.mins, ps.maxs, end, mtype, passent)
+    ps.origin = trace.endpos
+    trace
+}
+
+/// SV_FlyMove: slide a box along up to MAX_CLIP_PLANES with 4 bumps.
+/// Returns (blocked flags, last vertical-wall steptrace) and updates
+/// origin/velocity/flags/groundentity.
+pub fn fly_move(
+    world: PhysWorld,
+    mut ps: PlayerState,
+    time: f32,
+    passent: Option<u64>,
+) -> (i32, Trace) {
+    let numbumps: u64 = 4
+    let blocked: i32 = 0
+    let original_velocity = ps.velocity
+    let primal_velocity = ps.velocity
+    let numplanes: u64 = 0
+    let planes: [[f32; 3]; 5] = [[0.0f32, 0.0, 0.0]; 5]
+    let steptrace = Trace.at_end(ps.origin)
+    let time_left = time
+
+    for bumpcount in 0..numbumps {
+        let _ = bumpcount
+        if ps.velocity[0] == 0.0 && ps.velocity[1] == 0.0 && ps.velocity[2] == 0.0 {
+            break
+        }
+        let end = [0.0f32, 0.0, 0.0]
+        for i in 0..3u64 {
+            end[i] = ps.origin[i] + time_left * ps.velocity[i]
+        }
+        let trace = sv_move(world, ps.origin, ps.mins, ps.maxs, end, MOVE_NORMAL, passent)
+
+        if trace.allsolid {
+            // entity is trapped in another solid
+            ps.velocity = [0.0f32, 0.0, 0.0]
+            return (3, steptrace)
+        }
+        if trace.fraction > 0.0 {
+            // actually covered some distance
+            ps.origin = trace.endpos
+            original_velocity = ps.velocity
+            numplanes = 0
+        }
+        if trace.fraction == 1.0 {
+            break // moved the entire distance
+        }
+        // C: if (!trace.ent) Sys_Error; our world ent is 0 so no check.
+
+        if trace.plane_normal[2] > 0.7 {
+            blocked |= 1 // floor
+            // trace.ent is always SOLID_BSP here (world or brush).
+            ps.flags |= FL_ONGROUND
+            ps.groundentity = trace.ent
+        }
+        if trace.plane_normal[2] == 0.0 {
+            blocked |= 2 // step
+            steptrace = trace
+        }
+
+        // SV_Impact(ent, trace.ent) is a no-op without QuakeC.
+
+        time_left -= time_left * trace.fraction
+
+        // clip to another plane
+        if numplanes >= MAX_CLIP_PLANES {
+            ps.velocity = [0.0f32, 0.0, 0.0]
+            return (3, steptrace)
+        }
+        planes[numplanes] = trace.plane_normal
+        numplanes += 1
+
+        // modify original_velocity so it parallels all of the clip planes
+        let new_velocity = [0.0f32, 0.0, 0.0]
+        let found = for i in 0..numplanes {
+            let (_b, nv) = clip_velocity(original_velocity, planes[i], 1.0)
+            let ok = true
+            for j in 0..numplanes {
+                if j != i && phys_dot(nv, planes[j]) < 0.0 {
+                    ok = false
+                }
+            }
+            if ok {
+                new_velocity = nv
+                break true
+            }
+        } else {
+            false
+        }
+
+        if found {
+            // go along this plane
+            ps.velocity = new_velocity
+        } else {
+            // go along the crease
+            if numplanes != 2 {
+                ps.velocity = [0.0f32, 0.0, 0.0]
+                return (7, steptrace)
+            }
+            let dir = phys_cross(planes[0], planes[1])
+            let d = phys_dot(dir, ps.velocity)
+            ps.velocity = phys_vscale(dir, d)
+        }
+
+        // if original velocity is against the original velocity, stop dead
+        if phys_dot(ps.velocity, primal_velocity) <= 0.0 {
+            ps.velocity = [0.0f32, 0.0, 0.0]
+            return (blocked, steptrace)
+        }
+    }
+    (blocked, steptrace)
+}
+
+/// SV_CheckStuck: if stuck, try oldorigin, then a 3x3x18 grid above origin.
+pub fn check_stuck(world: PhysWorld, mut ps: PlayerState, passent: Option<u64>) {
+    if !sv_test_entity_position(world, ps.origin, ps.mins, ps.maxs, passent) {
+        ps.oldorigin = ps.origin
+        return
+    }
+    let org = ps.origin
+    ps.origin = ps.oldorigin
+    if !sv_test_entity_position(world, ps.origin, ps.mins, ps.maxs, passent) {
+        return
+    }
+    for z in 0..18u64 {
+        for i in -1i64..=1 {
+            for j in -1i64..=1 {
+                ps.origin = [
+                    org[0] + i.to_f32(),
+                    org[1] + j.to_f32(),
+                    org[2] + z.to_f32(),
+                ]
+                if !sv_test_entity_position(world, ps.origin, ps.mins, ps.maxs, passent) {
+                    return
+                }
+            }
+        }
+    }
+    ps.origin = org
+}
+
+/// SV_CheckWater: sets waterlevel/watertype from the point contents at feet,
+/// waist (box mid) and view height; true when waterlevel > 1.
+pub fn check_water(world: PhysWorld, mut ps: PlayerState) -> bool {
+    let point = [ps.origin[0], ps.origin[1], ps.origin[2] + ps.mins[2] + 1.0]
+    ps.waterlevel = 0
+    ps.watertype = CONTENTS_EMPTY
+    let cont = point_contents(world, point)
+    if cont <= CONTENTS_WATER {
+        ps.watertype = cont
+        ps.waterlevel = 1
+        point[2] = ps.origin[2] + (ps.mins[2] + ps.maxs[2]) * 0.5
+        cont = point_contents(world, point)
+        if cont <= CONTENTS_WATER {
+            ps.waterlevel = 2
+            point[2] = ps.origin[2] + ps.view_ofs[2]
+            cont = point_contents(world, point)
+            if cont <= CONTENTS_WATER {
+                ps.waterlevel = 3
+            }
+        }
+    }
+    ps.waterlevel > 1
+}
+
+/// SV_WallFriction: cut tangential velocity when running against a wall at
+/// a grazing view angle.
+pub fn wall_friction(mut ps: PlayerState, trace: Trace) {
+    let (forward, _right, _up) = angle_vectors(ps.v_angle)
+    let d = phys_dot(trace.plane_normal, forward)
+    d += 0.5
+    if d >= 0.0 {
+        return
+    }
+    // cut the tangential velocity
+    let i = phys_dot(trace.plane_normal, ps.velocity)
+    let into = phys_vscale(trace.plane_normal, i)
+    let side = phys_vsub(ps.velocity, into)
+    ps.velocity[0] = side[0] * (1.0 + d)
+    ps.velocity[1] = side[1] * (1.0 + d)
+}
+
+/// SV_TryUnstick: push 1-2 units in the 8 axial/diagonal directions and
+/// retry the move; returns the clip flags or 7 when nothing helped.
+pub fn try_unstick(
+    world: PhysWorld,
+    mut ps: PlayerState,
+    oldvel: [f32; 3],
+    passent: Option<u64>,
+) -> i32 {
+    let oldorg = ps.origin
+    for i in 0..8u64 {
+        let dir = [0.0f32, 0.0, 0.0]
+        if i == 0 {
+            dir[0] = 2.0
+        } else if i == 1 {
+            dir[1] = 2.0
+        } else if i == 2 {
+            dir[0] = -2.0
+        } else if i == 3 {
+            dir[1] = -2.0
+        } else if i == 4 {
+            dir[0] = 2.0
+            dir[1] = 2.0
+        } else if i == 5 {
+            dir[0] = -2.0
+            dir[1] = 2.0
+        } else if i == 6 {
+            dir[0] = 2.0
+            dir[1] = -2.0
+        } else {
+            dir[0] = -2.0
+            dir[1] = -2.0
+        }
+
+        let _ = push_entity(world, mut ps, dir, passent)
+
+        // retry the original move
+        ps.velocity = [oldvel[0], oldvel[1], 0.0]
+        let (clip, _steptrace) = fly_move(world, mut ps, 0.1, passent)
+
+        let dx = std.f32.abs(oldorg[0] - ps.origin[0])
+        let dy = std.f32.abs(oldorg[1] - ps.origin[1])
+        if dy > 4.0 || dx > 4.0 {
+            return clip
+        }
+        // go back to the original pos and try again
+        ps.origin = oldorg
+    }
+    ps.velocity = [0.0f32, 0.0, 0.0]
+    7 // still not moving
+}
+
+/// SV_WalkMove: regular FlyMove, then up/forward/down step retry when the
+/// move blocked on a step and the player was on the ground or in water.
+pub fn walk_move(
+    world: PhysWorld,
+    mut ps: PlayerState,
+    vars: MoveVars,
+    dt: f32,
+    passent: Option<u64>,
+) {
+    let oldonground = (ps.flags & FL_ONGROUND) != 0
+    ps.flags &= ~FL_ONGROUND
+
+    let oldorg = ps.origin
+    let oldvel = ps.velocity
+
+    let (clip0, steptrace0) = fly_move(world, mut ps, dt, passent)
+    let clip = clip0
+    let steptrace = steptrace0
+
+    if (clip & 2) == 0 {
+        return // move didn't block on a step
+    }
+    if !oldonground && ps.waterlevel == 0 {
+        return // don't stair up while jumping
+    }
+    if ps.movetype != MOVETYPE_WALK {
+        return // gibbed by a trigger
+    }
+    if vars.nostep {
+        return
+    }
+    if (ps.flags & FL_WATERJUMP) != 0 {
+        return
+    }
+
+    let nosteporg = ps.origin
+    let nostepvel = ps.velocity
+
+    // try moving up and forward to go up a step
+    ps.origin = oldorg // back to start pos
+
+    let upmove = [0.0f32, 0.0, vars.stepsize]
+    let downmove = [0.0f32, 0.0, -vars.stepsize + oldvel[2] * dt]
+
+    // move up
+    let _ = push_entity(world, mut ps, upmove, passent)
+
+    // move forward
+    ps.velocity = [oldvel[0], oldvel[1], 0.0]
+    let (clip2, steptrace2) = fly_move(world, mut ps, dt, passent)
+    clip = clip2
+    steptrace = steptrace2
+
+    // check for stuckness, possibly due to the limited precision of floats
+    if clip != 0 {
+        let dx = std.f32.abs(oldorg[0] - ps.origin[0])
+        let dy = std.f32.abs(oldorg[1] - ps.origin[1])
+        if dy < 0.03125 && dx < 0.03125 {
+            // stepping up didn't make any progress
+            clip = try_unstick(world, mut ps, oldvel, passent)
+        }
+    }
+
+    // extra friction based on view angle
+    if (clip & 2) != 0 {
+        wall_friction(mut ps, steptrace)
+    }
+
+    // move down
+    let downtrace = push_entity(world, mut ps, downmove, passent)
+    if downtrace.plane_normal[2] > 0.7 {
+        // C tests ent->v.solid == SOLID_BSP (player is SOLID_SLIDEBOX), kept
+        // verbatim so stair/landing flag timing matches WinQuake.
+        if ps.solid == SOLID_BSP {
+            ps.flags |= FL_ONGROUND
+            ps.groundentity = downtrace.ent
+        }
+    } else {
+        // if the push down didn't end up on good ground, use the move without
+        // the step up
+        ps.origin = nosteporg
+        ps.velocity = nostepvel
+    }
+}
+
+/// SV_UserFriction: ground friction with an edge-friction dropoff probe.
+pub fn user_friction(
+    world: PhysWorld,
+    mut ps: PlayerState,
+    vars: MoveVars,
+    dt: f32,
+    passent: Option<u64>,
+) {
+    let vel = ps.velocity
+    let speed = std.f32.sqrt(vel[0] * vel[0] + vel[1] * vel[1])
+    if speed == 0.0 {
+        return
+    }
+    // if the leading edge is over a dropoff, increase friction
+    let start = [
+        ps.origin[0] + vel[0] / speed * 16.0,
+        ps.origin[1] + vel[1] / speed * 16.0,
+        ps.origin[2] + ps.mins[2],
+    ]
+    let stop = [start[0], start[1], start[2] - 34.0]
+    let trace = sv_move(world, start, [0.0f32, 0.0, 0.0], [0.0f32, 0.0, 0.0], stop, MOVE_NOMONSTERS, passent)
+    let friction = if trace.fraction == 1.0 {
+        vars.friction * vars.edgefriction
+    } else {
+        vars.friction
+    }
+
+    // apply friction
+    let control = if speed < vars.stopspeed { vars.stopspeed } else { speed }
+    let newspeed = speed - dt * control * friction
+    if newspeed < 0.0 {
+        newspeed = 0.0
+    }
+    newspeed /= speed
+
+    ps.velocity[0] = vel[0] * newspeed
+    ps.velocity[1] = vel[1] * newspeed
+    ps.velocity[2] = vel[2] * newspeed
+}
+
+/// SV_Accelerate.
+pub fn accelerate(mut ps: PlayerState, vars: MoveVars, dt: f32, wishdir: [f32; 3], wishspeed: f32) {
+    let currentspeed = phys_dot(ps.velocity, wishdir)
+    let addspeed = wishspeed - currentspeed
+    if addspeed <= 0.0 {
+        return
+    }
+    let accelspeed = vars.accelerate * dt * wishspeed
+    if accelspeed > addspeed {
+        accelspeed = addspeed
+    }
+    for i in 0..3u64 {
+        ps.velocity[i] += accelspeed * wishdir[i]
+    }
+}
+
+/// SV_AirAccelerate.  `wishveloc` is the capped wish velocity (wishvel in
+/// SV_AirMove); `wishspeed` is the pre-Dot wishspeed global.
+pub fn air_accelerate(
+    mut ps: PlayerState,
+    vars: MoveVars,
+    dt: f32,
+    wishveloc: [f32; 3],
+    wishspeed: f32,
+) {
+    let (wishspd_len, wishdir) = phys_normalize(wishveloc)
+    let wishspd = wishspd_len
+    if wishspd > 30.0 {
+        wishspd = 30.0
+    }
+    let currentspeed = phys_dot(ps.velocity, wishdir)
+    let addspeed = wishspd - currentspeed
+    if addspeed <= 0.0 {
+        return
+    }
+    let accelspeed = vars.accelerate * wishspeed * dt
+    if accelspeed > addspeed {
+        accelspeed = addspeed
+    }
+    for i in 0..3u64 {
+        ps.velocity[i] += accelspeed * wishdir[i]
+    }
+}
+
+/// DropPunchAngle.
+pub fn drop_punch_angle(mut ps: PlayerState, dt: f32) {
+    let (len0, unit) = phys_normalize(ps.punchangle)
+    let len = len0 - 10.0 * dt
+    if len < 0.0 {
+        len = 0.0
+    }
+    ps.punchangle = phys_vscale(unit, len)
+}
+
+/// SV_WaterMove: 3D wish velocity, water friction, then accelerate.
+pub fn water_move(mut ps: PlayerState, cmd: UserCmd, vars: MoveVars, dt: f32) {
+    let (forward, right, _up) = angle_vectors(ps.v_angle)
+    let wishvel = [0.0f32, 0.0, 0.0]
+    for i in 0..3u64 {
+        wishvel[i] = forward[i] * cmd.forwardmove + right[i] * cmd.sidemove
+    }
+    if cmd.forwardmove == 0.0 && cmd.sidemove == 0.0 && cmd.upmove == 0.0 {
+        wishvel[2] -= 60.0 // drift towards bottom
+    } else {
+        wishvel[2] += cmd.upmove
+    }
+
+    let wishspeed = phys_len(wishvel)
+    if wishspeed > vars.maxspeed {
+        let s = vars.maxspeed / wishspeed
+        wishvel = phys_vscale(wishvel, s)
+        wishspeed = vars.maxspeed
+    }
+    wishspeed *= 0.7
+
+    // water friction
+    let speed = phys_len(ps.velocity)
+    let newspeed: f32 = 0.0
+    if speed != 0.0 {
+        newspeed = speed - dt * speed * vars.friction
+        if newspeed < 0.0 {
+            newspeed = 0.0
+        }
+        ps.velocity = phys_vscale(ps.velocity, newspeed / speed)
+    } else {
+        newspeed = 0.0
+    }
+
+    // water acceleration
+    if wishspeed == 0.0 {
+        return
+    }
+    let addspeed = wishspeed - newspeed
+    if addspeed <= 0.0 {
+        return
+    }
+    let (_l, wdir) = phys_normalize(wishvel)
+    let accelspeed = vars.accelerate * wishspeed * dt
+    if accelspeed > addspeed {
+        accelspeed = addspeed
+    }
+    for i in 0..3u64 {
+        ps.velocity[i] += accelspeed * wdir[i]
+    }
+}
+
+/// SV_WaterJump: while FL_WATERJUMP is active hold movedir as horizontal
+/// velocity; clear the flag when sv.time passes teleport_time or dry.
+pub fn water_jump_think(mut ps: PlayerState) {
+    if ps.time > ps.teleport_time || ps.waterlevel == 0 {
+        ps.flags &= ~FL_WATERJUMP
+        ps.teleport_time = 0.0
+    }
+    ps.velocity[0] = ps.movedir[0]
+    ps.velocity[1] = ps.movedir[1]
+}
+
+/// SV_AirMove: wish velocity from angles (or v_angle for water), noclip,
+/// ground friction+accelerate when onground, air accelerate otherwise.
+pub fn air_move(
+    world: PhysWorld,
+    mut ps: PlayerState,
+    cmd: UserCmd,
+    vars: MoveVars,
+    dt: f32,
+    onground: bool,
+    passent: Option<u64>,
+) {
+    let (forward, right, _up) = angle_vectors(ps.angles)
+
+    let fmove = cmd.forwardmove
+    let smove = cmd.sidemove
+
+    // hack to not let you back into teleporter
+    if ps.time < ps.teleport_time && fmove < 0.0 {
+        fmove = 0.0
+    }
+
+    let wishvel = [0.0f32, 0.0, 0.0]
+    for i in 0..3u64 {
+        wishvel[i] = forward[i] * fmove + right[i] * smove
+    }
+    if ps.movetype != MOVETYPE_WALK {
+        wishvel[2] = cmd.upmove
+    } else {
+        wishvel[2] = 0.0
+    }
+
+    let (wishspeed0, wishdir) = phys_normalize(wishvel)
+    let wishspeed = wishspeed0
+    if wishspeed > vars.maxspeed {
+        let s = vars.maxspeed / wishspeed
+        wishvel = phys_vscale(wishvel, s)
+        wishspeed = vars.maxspeed
+    }
+
+    if ps.movetype == MOVETYPE_NOCLIP {
+        // noclip
+        ps.velocity = wishvel
+    } else if onground {
+        user_friction(world, mut ps, vars, dt, passent)
+        accelerate(mut ps, vars, dt, wishdir, wishspeed)
+    } else {
+        // not on ground, so little effect on velocity
+        air_accelerate(mut ps, vars, dt, wishvel, wishspeed)
+    }
+}
+
+//=============================================================================
+// Water transition / events
+//=============================================================================
+
+/// SV_CheckWaterTransition (WinQuake, non-QUAKE2): contents at origin.
+/// Caller-supplied events replace SV_StartSound.
+pub fn check_water_transition(world: PhysWorld, mut ps: PlayerState) -> Option<WaterEvent> {
+    let cont = point_contents(world, ps.origin)
+    if ps.watertype == 0 {
+        // just spawned here
+        ps.watertype = cont
+        ps.waterlevel = 1
+        return .Some(WaterEvent.Spawned)
+    }
+    if cont <= CONTENTS_WATER {
+        let ev: Option<WaterEvent> = if ps.watertype == CONTENTS_EMPTY {
+            .Some(WaterEvent.Enter)
+        } else {
+            .None
+        }
+        ps.watertype = cont
+        ps.waterlevel = 1
+        ev
+    } else {
+        let ev: Option<WaterEvent> = if ps.watertype != CONTENTS_EMPTY {
+            .Some(WaterEvent.Leave)
+        } else {
+            .None
+        }
+        ps.watertype = CONTENTS_EMPTY
+        ps.waterlevel = cont
+        ev
+    }
+}
+
+/// Non-mutating version of the transition test used by run_cmd so the
+/// player's SV_CheckWater waterlevel (2/3 for swimming) is not clobbered.
+pub fn water_transition_event(world: PhysWorld, ps: PlayerState) -> Option<WaterEvent> {
+    let cont = point_contents(world, ps.origin)
+    if ps.watertype == 0 {
+        return .Some(WaterEvent.Spawned)
+    }
+    if cont <= CONTENTS_WATER {
+        if ps.watertype == CONTENTS_EMPTY {
+            return .Some(WaterEvent.Enter)
+        }
+        return .None
+    }
+    if ps.watertype != CONTENTS_EMPTY {
+        return .Some(WaterEvent.Leave)
+    }
+    .None
+}
+
+//=============================================================================
+// QC-derived player jump / waterjump (original player.qc)
+//=============================================================================
+
+/// PlayerJump: jump when FL_ONGROUND and FL_JUMPRELEASED; in water >= 2
+/// try to hop onto a ledge instead.
+pub fn check_jump(
+    world: PhysWorld,
+    mut ps: PlayerState,
+    cmd: UserCmd,
+    vars: MoveVars,
+    passent: Option<u64>,
+) {
+    let _ = vars
+    if (ps.flags & FL_WATERJUMP) != 0 {
+        return
+    }
+    if (cmd.buttons & BUTTON_JUMP) == 0 {
+        ps.flags |= FL_JUMPRELEASED
+        return
+    }
+    if ps.waterlevel >= 2 {
+        check_water_jump(world, mut ps, passent)
+        return
+    }
+    if (ps.flags & FL_ONGROUND) == 0 {
+        return
+    }
+    if (ps.flags & FL_JUMPRELEASED) == 0 {
+        return // don't pogo stick
+    }
+    ps.flags &= ~FL_JUMPRELEASED
+    ps.velocity[2] = JUMP_VELOCITY
+}
+
+/// CheckWaterJump: line trace at waist and eye level in view (v_angle)
+/// forward; on a ledge sets movedir, FL_WATERJUMP, velocity[2] = 225 and
+/// teleport_time = time + 2.  `angles` is the entity angles (makevectors in
+/// QC uses self.angles).
+pub fn check_water_jump(world: PhysWorld, mut ps: PlayerState, passent: Option<u64>) {
+    let (forward, _right, _up) = angle_vectors(ps.angles)
+    let fwd = [forward[0], forward[1], 0.0]
+    let (_flen, fwdn) = phys_normalize(fwd)
+
+    let start0 = [ps.origin[0], ps.origin[1], ps.origin[2] + 8.0]
+    let end0 = phys_vmad(start0, 24.0, fwdn)
+    let tr = sv_move(world, start0, [0.0f32, 0.0, 0.0], [0.0f32, 0.0, 0.0], end0, MOVE_NORMAL, passent)
+    if tr.fraction < 1.0 {
+        // solid at waist
+        let start1 = [ps.origin[0], ps.origin[1], ps.origin[2] + ps.maxs[2]]
+        let end1 = phys_vmad(start1, 24.0, fwdn)
+        ps.movedir = phys_vscale(tr.plane_normal, -50.0)
+        let tr2 = sv_move(world, start1, [0.0f32, 0.0, 0.0], [0.0f32, 0.0, 0.0], end1, MOVE_NORMAL, passent)
+        if tr2.fraction == 1.0 {
+            // open at eye level
+            ps.flags |= FL_WATERJUMP
+            ps.velocity[2] = WATERJUMP_VELOCITY
+            ps.flags &= ~FL_JUMPRELEASED
+            ps.teleport_time = ps.time + 2.0
+        }
+    }
+}
+
+//=============================================================================
+// SV_ClientThink + SV_Physics_Client composite
+//=============================================================================
+
+/// One client frame: SV_ClientThink (view angles, punch, waterjump,
+/// water/air move) followed by SV_Physics_Client's WALK/FLY/NOCLIP/NONE step
+/// (jump pre-think, CheckVelocity, CheckWater, gravity, CheckStuck,
+/// WalkMove).  `dt` is host_frametime; `passent` is the player's own entity
+/// id when it owns brush entities, otherwise None.  ps.time is read for
+/// teleport/waterjump timeouts and is not advanced.  Returns the water
+/// transition event for sound playback.
+pub fn run_cmd(
+    world: PhysWorld,
+    mut ps: PlayerState,
+    cmd: UserCmd,
+    vars: MoveVars,
+    dt: f32,
+    passent: Option<u64>,
+) -> Option<WaterEvent> {
+    // ---- SV_ClientThink ----
+    if ps.movetype != MOVETYPE_NONE {
+        let onground = (ps.flags & FL_ONGROUND) != 0
+
+        drop_punch_angle(mut ps, dt)
+
+        if ps.health > 0.0 {
+            // angles: v_angle from the command, show 1/3 pitch, roll from vel
+            ps.v_angle = cmd.viewangles
+            let va = phys_vadd(ps.v_angle, ps.punchangle)
+            ps.angles[ROLL] = calc_roll(ps.angles, ps.velocity, vars.rollangle, vars.rollspeed) * 4.0
+            ps.angles[PITCH] = -va[PITCH] / 3.0
+            ps.angles[YAW] = va[YAW]
+
+            if (ps.flags & FL_WATERJUMP) != 0 {
+                water_jump_think(mut ps)
+            } else if ps.waterlevel >= 2 && ps.movetype != MOVETYPE_NOCLIP {
+                water_move(mut ps, cmd, vars, dt)
+            } else {
+                air_move(world, mut ps, cmd, vars, dt, onground, passent)
+            }
+        }
+    }
+
+    // ---- SV_Physics_Client ----
+    if ps.movetype != MOVETYPE_NONE {
+        check_velocity(mut ps, vars)
+        if ps.movetype == MOVETYPE_WALK {
+            check_jump(world, mut ps, cmd, vars, passent)
+            let in_water = check_water(world, mut ps)
+            if !in_water && (ps.flags & FL_WATERJUMP) == 0 {
+                add_gravity(mut ps, vars, dt)
+            }
+            check_stuck(world, mut ps, passent)
+            walk_move(world, mut ps, vars, dt, passent)
+        } else if ps.movetype == MOVETYPE_FLY {
+            let _ = fly_move(world, mut ps, dt, passent)
+        } else if ps.movetype == MOVETYPE_NOCLIP {
+            ps.origin = phys_vmad(ps.origin, dt, ps.velocity)
+        }
+    }
+
+    water_transition_event(world, ps)
+}
+
+//=============================================================================
+// Optional entity physics: SV_Physics_Toss (MOVETYPE_TOSS / MOVETYPE_BOUNCE)
+//=============================================================================
+
+/// SV_Physics_Toss without SV_RunThink/touch: returns without moving when
+/// FL_ONGROUND; otherwise CheckVelocity, gravity (not FLY/FLYMISSILE), move
+/// by velocity*dt, ClipVelocity on impact, ground-stop when normal[2] > 0.7
+/// and (vel[2] < 60 or not BOUNCE), then CheckWaterTransition.  Angles are
+/// left to the caller (avelocity integration is trivial: angles += dt*avel).
+pub fn toss_step(
+    world: PhysWorld,
+    mut ps: PlayerState,
+    vars: MoveVars,
+    dt: f32,
+    passent: Option<u64>,
+) -> Option<WaterEvent> {
+    if (ps.flags & FL_ONGROUND) != 0 {
+        return .None
+    }
+    check_velocity(mut ps, vars)
+    if ps.movetype != MOVETYPE_FLY && ps.movetype != MOVETYPE_FLYMISSILE {
+        add_gravity(mut ps, vars, dt)
+    }
+    let mv = phys_vscale(ps.velocity, dt)
+    let trace = push_entity(world, mut ps, mv, passent)
+    if trace.fraction == 1.0 {
+        return .None
+    }
+    let backoff: f32 = if ps.movetype == MOVETYPE_BOUNCE { 1.5 } else { 1.0 }
+    let (_b, nv) = clip_velocity(ps.velocity, trace.plane_normal, backoff)
+    ps.velocity = nv
+    // stop if on ground
+    if trace.plane_normal[2] > 0.7 {
+        if ps.velocity[2] < 60.0 || ps.movetype != MOVETYPE_BOUNCE {
+            ps.flags |= FL_ONGROUND
+            ps.groundentity = trace.ent
+            ps.velocity = [0.0f32, 0.0, 0.0]
+        }
+    }
+    check_water_transition(world, mut ps)
+}

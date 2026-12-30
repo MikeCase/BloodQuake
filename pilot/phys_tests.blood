@@ -1,0 +1,606 @@
+namespace q1fs
+
+// Synthetic BSP fixtures for q1fs.phys.  All private helpers are `pt_`
+// prefixed (the package shares one namespace with every other file/tests).
+
+@derive(Copy)
+priv struct PtPlane {
+    nx: f32
+    ny: f32
+    nz: f32
+    dist: f32
+    ptype: u8
+}
+
+@derive(Copy)
+priv struct PtNode {
+    planenum: u32
+    c0: i16
+    c1: i16
+}
+
+@derive(Copy)
+priv struct PtLeaf {
+    contents: i32
+    visofs: i32
+}
+
+@derive(Copy)
+priv struct PtModel {
+    mins: [f32; 3]
+    maxs: [f32; 3]
+    origin: [f32; 3]
+    head: [i32; 4]
+    visleafs: i32
+    firstface: i32
+    numfaces: i32
+}
+
+priv fn pt_f32(mut b: std.bytes.Bytes, v: f32) {
+    b.push_u32_le(std.f32.to_bits(v))
+}
+
+priv fn pt_i16(mut b: std.bytes.Bytes, v: i16) {
+    b.push_u16_le(v.to_u16())
+}
+
+priv fn pt_plane(nx: f32, ny: f32, nz: f32, dist: f32, ptype: u8) -> PtPlane {
+    PtPlane { nx, ny, nz, dist, ptype }
+}
+
+// Chain node: plane `planenum`, front child = next index or front_child when
+// `last` is set, back child = back_child.
+priv fn pt_node(planenum: u32, c0: i16, c1: i16) -> PtNode {
+    PtNode { planenum, c0, c1 }
+}
+
+priv fn pt_assemble(
+    planes: Vec<PtPlane>,
+    nodes: Vec<PtNode>,
+    clipnodes: Vec<PtNode>,
+    leafs: Vec<PtLeaf>,
+    models: Vec<PtModel>,
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for _ in 0..BSP_HEADER_SIZE {
+        b.push_byte(0)
+    }
+    let offs: [u32; 15] = [0; 15]
+    let lens: [u32; 15] = [0; 15]
+
+    offs[LUMP_PLANES] = b.len().to_u32()
+    for p in planes {
+        pt_f32(mut b, p.nx)
+        pt_f32(mut b, p.ny)
+        pt_f32(mut b, p.nz)
+        pt_f32(mut b, p.dist)
+        b.push_u32_le(p.ptype.to_u32())
+    }
+    lens[LUMP_PLANES] = (b.len() - offs[LUMP_PLANES].to_u64()).to_u32()
+
+    offs[LUMP_NODES] = b.len().to_u32()
+    for n in nodes {
+        b.push_u32_le(n.planenum)
+        pt_i16(mut b, n.c0)
+        pt_i16(mut b, n.c1)
+        for _ in 0..6u64 {
+            pt_i16(mut b, 0)
+        }
+        b.push_u16_le(0)
+        b.push_u16_le(0)
+    }
+    lens[LUMP_NODES] = (b.len() - offs[LUMP_NODES].to_u64()).to_u32()
+
+    offs[LUMP_CLIPNODES] = b.len().to_u32()
+    for n in clipnodes {
+        b.push_u32_le(n.planenum)
+        pt_i16(mut b, n.c0)
+        pt_i16(mut b, n.c1)
+    }
+    lens[LUMP_CLIPNODES] = (b.len() - offs[LUMP_CLIPNODES].to_u64()).to_u32()
+
+    offs[LUMP_LEAFS] = b.len().to_u32()
+    for l in leafs {
+        b.push_u32_le(l.contents.to_u32())
+        b.push_u32_le(l.visofs.to_u32())
+        for _ in 0..6u64 {
+            pt_i16(mut b, 0)
+        }
+        b.push_u16_le(0)
+        b.push_u16_le(0)
+        b.push_bytes([0, 0, 0, 0])
+    }
+    lens[LUMP_LEAFS] = (b.len() - offs[LUMP_LEAFS].to_u64()).to_u32()
+
+    offs[LUMP_MODELS] = b.len().to_u32()
+    for m in models {
+        for i in 0..3u64 {
+            pt_f32(mut b, m.mins[i])
+        }
+        for i in 0..3u64 {
+            pt_f32(mut b, m.maxs[i])
+        }
+        for i in 0..3u64 {
+            pt_f32(mut b, m.origin[i])
+        }
+        for i in 0..4u64 {
+            b.push_u32_le(m.head[i].to_u32())
+        }
+        b.push_u32_le(m.visleafs.to_u32())
+        b.push_u32_le(m.firstface.to_u32())
+        b.push_u32_le(m.numfaces.to_u32())
+    }
+    lens[LUMP_MODELS] = (b.len() - offs[LUMP_MODELS].to_u64()).to_u32()
+
+    b.put_u32_le(0, BSPVERSION.to_u32())
+    for i in 0..HEADER_LUMPS {
+        b.put_u32_le(4 + i * 8, offs[i])
+        b.put_u32_le(8 + i * 8, lens[i])
+    }
+    b.into_vec()
+}
+
+// Interior room [0,128]^3.  `contents` is the interior leaf contents:
+// -1 (CONTENTS_EMPTY) for air, -3 (CONTENTS_WATER) for a flooded room.
+// Hull 0 chains planes 0..5; hull 1 chains planes 6..11 with the player box
+// (mins -16,-16,-24 / maxs 16,16,32) removed: origin in [16,112]x[16,112]x
+// [24,96].
+priv fn pt_room_bsp(contents: i32) -> Vec<u8> {
+    let planes: Vec<PtPlane> = [
+        pt_plane(0.0, 0.0, 1.0, 0.0, PLANE_Z),
+        pt_plane(0.0, 0.0, -1.0, -128.0, PLANE_ANYZ),
+        pt_plane(1.0, 0.0, 0.0, 0.0, PLANE_X),
+        pt_plane(-1.0, 0.0, 0.0, -128.0, PLANE_ANYX),
+        pt_plane(0.0, 1.0, 0.0, 0.0, PLANE_Y),
+        pt_plane(0.0, -1.0, 0.0, -128.0, PLANE_ANYY),
+        pt_plane(0.0, 0.0, 1.0, 24.0, PLANE_Z),
+        pt_plane(0.0, 0.0, -1.0, -96.0, PLANE_ANYZ),
+        pt_plane(1.0, 0.0, 0.0, 16.0, PLANE_X),
+        pt_plane(-1.0, 0.0, 0.0, -112.0, PLANE_ANYX),
+        pt_plane(0.0, 1.0, 0.0, 16.0, PLANE_Y),
+        pt_plane(0.0, -1.0, 0.0, -112.0, PLANE_ANYY),
+    ]
+
+    // hull 0 nodes: front continues, back = leaf 0 (solid, child code -1);
+    // last front = leaf 1 (contents, child code -2).
+    let nodes: Vec<PtNode> = [
+        pt_node(0, 1, -1),
+        pt_node(1, 2, -1),
+        pt_node(2, 3, -1),
+        pt_node(3, 4, -1),
+        pt_node(4, 5, -1),
+        pt_node(5, -2, -1),
+    ]
+    // hull 1 clipnodes: negative children are contents directly.
+    let clipnodes: Vec<PtNode> = [
+        pt_node(6, 1, CONTENTS_SOLID.to_i16()),
+        pt_node(7, 2, CONTENTS_SOLID.to_i16()),
+        pt_node(8, 3, CONTENTS_SOLID.to_i16()),
+        pt_node(9, 4, CONTENTS_SOLID.to_i16()),
+        pt_node(10, 5, CONTENTS_SOLID.to_i16()),
+        pt_node(11, contents.to_i16(), CONTENTS_SOLID.to_i16()),
+    ]
+    let leafs: Vec<PtLeaf> = [
+        PtLeaf { contents: CONTENTS_SOLID, visofs: -1 },
+        PtLeaf { contents, visofs: -1 },
+    ]
+    let models: Vec<PtModel> = [PtModel {
+        mins: [0.0, 0.0, 0.0],
+        maxs: [128.0, 128.0, 128.0],
+        origin: [0.0, 0.0, 0.0],
+        head: [0, 0, 0, 0],
+        visleafs: 1,
+        firstface: 0,
+        numfaces: 0,
+    }]
+    pt_assemble(planes, nodes, clipnodes, leafs, models)
+}
+
+// Room plus a solid pillar brush box x,y in [40,72], z in [-64,128].
+// Submodel 1: hull 0 = solid box planes (indices 12..17), hull 1 = box
+// expanded for the player hull (indices 18..23): solid for origin in
+// [24,88] x [24,88] x [-96,152].
+priv fn pt_room_brush_bsp() -> Vec<u8> {
+    let planes: Vec<PtPlane> = [
+        // world hull 0 (0..5)
+        pt_plane(0.0, 0.0, 1.0, 0.0, PLANE_Z),
+        pt_plane(0.0, 0.0, -1.0, -128.0, PLANE_ANYZ),
+        pt_plane(1.0, 0.0, 0.0, 0.0, PLANE_X),
+        pt_plane(-1.0, 0.0, 0.0, -128.0, PLANE_ANYX),
+        pt_plane(0.0, 1.0, 0.0, 0.0, PLANE_Y),
+        pt_plane(0.0, -1.0, 0.0, -128.0, PLANE_ANYY),
+        // world hull 1 (6..11)
+        pt_plane(0.0, 0.0, 1.0, 24.0, PLANE_Z),
+        pt_plane(0.0, 0.0, -1.0, -96.0, PLANE_ANYZ),
+        pt_plane(1.0, 0.0, 0.0, 16.0, PLANE_X),
+        pt_plane(-1.0, 0.0, 0.0, -112.0, PLANE_ANYX),
+        pt_plane(0.0, 1.0, 0.0, 16.0, PLANE_Y),
+        pt_plane(0.0, -1.0, 0.0, -112.0, PLANE_ANYY),
+        // brush hull 0 (12..17): solid box, front = outside
+        pt_plane(-1.0, 0.0, 0.0, -40.0, PLANE_ANYX),
+        pt_plane(1.0, 0.0, 0.0, 72.0, PLANE_X),
+        pt_plane(0.0, -1.0, 0.0, -40.0, PLANE_ANYY),
+        pt_plane(0.0, 1.0, 0.0, 72.0, PLANE_Y),
+        pt_plane(0.0, 0.0, -1.0, 64.0, PLANE_ANYZ),
+        pt_plane(0.0, 0.0, 1.0, 128.0, PLANE_Z),
+        // brush hull 1 (18..23): expanded solid region, front = outside
+        pt_plane(-1.0, 0.0, 0.0, -24.0, PLANE_ANYX),
+        pt_plane(1.0, 0.0, 0.0, 88.0, PLANE_X),
+        pt_plane(0.0, -1.0, 0.0, -24.0, PLANE_ANYY),
+        pt_plane(0.0, 1.0, 0.0, 88.0, PLANE_Y),
+        pt_plane(0.0, 0.0, -1.0, 96.0, PLANE_ANYZ),
+        pt_plane(0.0, 0.0, 1.0, 152.0, PLANE_Z),
+    ]
+
+    // world hull0 nodes 0..5
+    let nodes: Vec<PtNode> = [
+        pt_node(0, 1, -1),
+        pt_node(1, 2, -1),
+        pt_node(2, 3, -1),
+        pt_node(3, 4, -1),
+        pt_node(4, 5, -1),
+        pt_node(5, -2, -1),
+        // brush hull0 nodes 6..11 (front -> EMPTY leaf1 == -2)
+        pt_node(12, -2, 7),
+        pt_node(13, -2, 8),
+        pt_node(14, -2, 9),
+        pt_node(15, -2, 10),
+        pt_node(16, -2, 11),
+        pt_node(17, -2, -1),
+    ]
+    let clipnodes: Vec<PtNode> = [
+        // world hull1 0..5
+        pt_node(6, 1, CONTENTS_SOLID.to_i16()),
+        pt_node(7, 2, CONTENTS_SOLID.to_i16()),
+        pt_node(8, 3, CONTENTS_SOLID.to_i16()),
+        pt_node(9, 4, CONTENTS_SOLID.to_i16()),
+        pt_node(10, 5, CONTENTS_SOLID.to_i16()),
+        pt_node(11, CONTENTS_EMPTY.to_i16(), CONTENTS_SOLID.to_i16()),
+        // brush hull1 6..11
+        pt_node(18, CONTENTS_EMPTY.to_i16(), 7),
+        pt_node(19, CONTENTS_EMPTY.to_i16(), 8),
+        pt_node(20, CONTENTS_EMPTY.to_i16(), 9),
+        pt_node(21, CONTENTS_EMPTY.to_i16(), 10),
+        pt_node(22, CONTENTS_EMPTY.to_i16(), 11),
+        pt_node(23, CONTENTS_EMPTY.to_i16(), CONTENTS_SOLID.to_i16()),
+    ]
+    let leafs: Vec<PtLeaf> = [
+        PtLeaf { contents: CONTENTS_SOLID, visofs: -1 },
+        PtLeaf { contents: CONTENTS_EMPTY, visofs: -1 },
+    ]
+    let models: Vec<PtModel> = [
+        PtModel {
+            mins: [0.0, 0.0, 0.0],
+            maxs: [128.0, 128.0, 128.0],
+            origin: [0.0, 0.0, 0.0],
+            head: [0, 0, 0, 0],
+            visleafs: 1,
+            firstface: 0,
+            numfaces: 0,
+        },
+        PtModel {
+            mins: [40.0, 40.0, -64.0],
+            maxs: [72.0, 72.0, 128.0],
+            origin: [0.0, 0.0, 0.0],
+            head: [6, 6, 6, 6],
+            visleafs: 1,
+            firstface: 0,
+            numfaces: 0,
+        },
+    ]
+    pt_assemble(planes, nodes, clipnodes, leafs, models)
+}
+
+priv fn pt_room_world() -> PhysWorld fails { BspError } {
+    let bsp = Bsp.parse(std.bytes.Bytes.from_vec(pt_room_bsp(CONTENTS_EMPTY)))?
+    PhysWorld.new(bsp)
+}
+
+priv fn pt_near(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b
+    d < eps && d > -eps
+}
+
+test "phys room: hull point contents and point tests" {
+    let w = pt_room_world()?
+    let bsp = w.bsp
+    // hull 0 via nodes/leafs
+    assert hull_point_contents(bsp, 0, 0, [64.0, 64.0, 64.0]) == CONTENTS_EMPTY
+    assert hull_point_contents(bsp, 0, 0, [64.0, 64.0, -5.0]) == CONTENTS_SOLID
+    assert hull_point_contents(bsp, 0, 0, [-5.0, 64.0, 64.0]) == CONTENTS_SOLID
+    assert hull_point_contents(bsp, 0, 0, [64.0, 140.0, 64.0]) == CONTENTS_SOLID
+    assert hull_point_contents(bsp, 0, 0, [64.0, 64.0, 140.0]) == CONTENTS_SOLID
+    // hull 1 via clipnodes: player origin inside [16,112]x[16,112]x[24,96]
+    assert hull_point_contents(bsp, 1, 0, [64.0, 64.0, 24.0]) == CONTENTS_EMPTY
+    assert hull_point_contents(bsp, 1, 0, [64.0, 64.0, 23.0]) == CONTENTS_SOLID
+    assert hull_point_contents(bsp, 1, 0, [15.0, 64.0, 64.0]) == CONTENTS_SOLID
+    assert hull_point_contents(bsp, 1, 0, [112.0, 64.0, 64.0]) == CONTENTS_EMPTY
+    assert hull_point_contents(bsp, 1, 0, [113.0, 64.0, 64.0]) == CONTENTS_SOLID
+
+    assert point_contents(w, [64.0, 64.0, 64.0]) == CONTENTS_EMPTY
+    assert true_point_contents(w, [64.0, 64.0, 64.0]) == CONTENTS_EMPTY
+    assert point_in_solid(w, [64.0, 64.0, -1.0])
+    assert !point_in_solid(w, [64.0, 64.0, 64.0])
+    assert world_headnode(bsp, 0) is .Some(0)
+    assert world_headnode(bsp, 1) is .Some(0)
+    assert world_headnode(bsp, 9).is_none()
+}
+
+test "phys room: point and player-hull traces hit floor and wall" {
+    let w = pt_room_world()?
+    let zero = [0.0f32, 0.0, 0.0]
+
+    // Point trace down: hull 0, floor z=0.
+    let tr = sv_move(w, [64.0, 64.0, 64.0], zero, zero, [64.0, 64.0, -10.0], MOVE_NORMAL, .None)
+    assert !tr.allsolid && !tr.startsolid
+    // crosspoint is pulled DIST_EPSILON (0.03125) to the near side
+    assert pt_near(tr.fraction, (64.0 - 0.03125) / 74.0, 0.0001)
+    assert pt_near(tr.endpos[2], 0.03125, 0.0001)
+    assert tr.plane_normal[0] == 0.0 && tr.plane_normal[1] == 0.0
+    assert tr.plane_normal[2] == 1.0
+    assert tr.plane_dist == 0.0
+    assert tr.ent == WORLD_ENT
+    assert tr.inopen
+
+    // Player box trace down: hull 1, floor for origin at z=24.
+    let tr2 = sv_move(w, [64.0, 64.0, 64.0], PLAYER_MINS, PLAYER_MAXS, [64.0, 64.0, -10.0], MOVE_NORMAL, .None)
+    assert !tr2.allsolid && !tr2.startsolid
+    assert pt_near(tr2.fraction, (40.0 - 0.03125) / 74.0, 0.0001)
+    assert pt_near(tr2.endpos[2], 24.0 + 0.03125, 0.001)
+    assert tr2.plane_normal[2] == 1.0 && tr2.plane_dist == 24.0
+    assert tr2.ent == WORLD_ENT
+
+    // Player box trace +x into the far wall: plane x=112 (normal -1,0,0 dist -112).
+    let tr3 = sv_move(w, [64.0, 64.0, 40.0], PLAYER_MINS, PLAYER_MAXS, [150.0, 64.0, 40.0], MOVE_NORMAL, .None)
+    assert !tr3.allsolid && !tr3.startsolid
+    assert pt_near(tr3.endpos[0], 112.0 - 0.03125, 0.001)
+    assert tr3.plane_normal[0] == -1.0 && tr3.plane_normal[2] == 0.0
+    assert tr3.plane_dist == -112.0
+
+    // Entire segment outside the room (above the ceiling): allsolid, still
+    // reports the requested end.
+    let tr4 = sv_move(w, [64.0, 64.0, 200.0], PLAYER_MINS, PLAYER_MAXS, [64.0, 64.0, 150.0], MOVE_NORMAL, .None)
+    assert tr4.allsolid && tr4.startsolid
+    assert tr4.fraction == 1.0
+    assert tr4.endpos[2] == 150.0
+
+    // Starts in solid, exits into the room: startsolid true but allsolid is
+    // cleared when the empty leaf is reached (C SV_RecursiveHullCheck does
+    // not record an impact plane on the way out).
+    let tr5 = sv_move(w, [64.0, 64.0, 200.0], PLAYER_MINS, PLAYER_MAXS, [64.0, 64.0, 40.0], MOVE_NORMAL, .None)
+    assert tr5.startsolid && !tr5.allsolid
+    assert tr5.fraction == 1.0
+    assert tr5.endpos[2] == 40.0
+    assert tr5.ent == WORLD_ENT
+
+    // Start above the ceiling, end below the floor: the segment crosses the
+    // floor plane (dist 24) and records that impact.
+    let tr6 = sv_move(w, [64.0, 64.0, 200.0], PLAYER_MINS, PLAYER_MAXS, [64.0, 64.0, 0.0], MOVE_NORMAL, .None)
+    assert tr6.startsolid && !tr6.allsolid
+    assert pt_near(tr6.fraction, (176.0 - 0.03125) / 200.0, 0.0001)
+    assert pt_near(tr6.endpos[2], 24.0 + 0.03125, 0.001)
+    assert tr6.plane_normal[2] == 1.0 && tr6.plane_dist == 24.0
+
+    // Start touching floor at z=24: startsolid? z=24 is on the plane (front)
+    // then the other planes pass -> empty leaf, not solid.
+    assert !sv_test_entity_position(w, [64.0, 64.0, 24.0], PLAYER_MINS, PLAYER_MAXS, .None)
+    assert sv_test_entity_position(w, [64.0, 64.0, 23.0], PLAYER_MINS, PLAYER_MAXS, .None)
+}
+
+test "phys brush: clip against submodel brush entity, passent skip" {
+    let bsp = Bsp.parse(std.bytes.Bytes.from_vec(pt_room_brush_bsp()))?
+    let w = PhysWorld.new(bsp)
+    w.add_brush(BrushEntity {
+        id: 1,
+        submodel: 1,
+        origin: [0.0, 0.0, 0.0],
+        angles: [0.0, 0.0, 0.0],
+    })
+    // Brush point contents (hull 0): pillar x,y in [40,72], z in [-64,128].
+    assert hull_point_contents(w.bsp, 0, 6, [50.0, 50.0, 10.0]) == CONTENTS_SOLID
+    assert hull_point_contents(w.bsp, 0, 6, [30.0, 50.0, 10.0]) == CONTENTS_EMPTY
+
+    // Player at (20,50,40) -> (60,50,40): brush hull solid starts at x=24.
+    let tr = sv_move(w, [20.0, 50.0, 40.0], PLAYER_MINS, PLAYER_MAXS, [60.0, 50.0, 40.0], MOVE_NORMAL, .None)
+    assert !tr.allsolid && !tr.startsolid
+    assert pt_near(tr.endpos[0], 24.0 - 0.03125, 0.001)
+    assert tr.plane_normal[0] == -1.0 && tr.plane_dist == -24.0
+    assert tr.ent == 1
+    assert pt_near(tr.fraction, (24.0 - 20.0 - 0.03125) / 40.0, 0.0001)
+
+    // Passing the brush entity skips it: full move to 60.
+    let tr2 = sv_move(w, [20.0, 50.0, 40.0], PLAYER_MINS, PLAYER_MAXS, [60.0, 50.0, 40.0], MOVE_NORMAL, .Some(1))
+    assert tr2.fraction == 1.0
+    assert tr2.endpos[0] == 60.0
+    assert tr2.ent == WORLD_ENT
+
+    // Entity position tests: (50,50,40) is inside the brush hull solid.
+    assert sv_test_entity_position(w, [50.0, 50.0, 40.0], PLAYER_MINS, PLAYER_MAXS, .None)
+    assert !sv_test_entity_position(w, [20.0, 50.0, 40.0], PLAYER_MINS, PLAYER_MAXS, .None)
+
+    // Pinch at x=24..88: standing inside brush solid is detected at x=30.
+    let tr3 = sv_move(w, [30.0, 50.0, 40.0], PLAYER_MINS, PLAYER_MAXS, [30.0, 50.0, 40.0], MOVE_NORMAL, .None)
+    assert tr3.startsolid && tr3.allsolid
+    assert tr3.ent == 1
+}
+
+test "phys move: walk forward on floor, friction/accelerate reach ~320" {
+    let w = pt_room_world()?
+    let vars = MoveVars.defaults()
+    let dt = 1.0 / 30.0
+    let ps0 = PlayerState.new([20.0, 64.0, 24.0])
+    ps0.flags = FL_ONGROUND | FL_JUMPRELEASED
+    ps0.view_ofs = PLAYER_VIEW_OFS
+    let cmd = UserCmd {
+        viewangles: [0.0, 0.0, 0.0],
+        forwardmove: 400.0,
+        sidemove: 0.0,
+        upmove: 0.0,
+        buttons: 0,
+    }
+    let ps = ps0
+    let max_x = ps.origin[0]
+    let max_vx: f32 = 0.0
+    for i in 0..30u64 {
+        ps.time = i.to_f32() * dt
+        let _ = run_cmd(w, mut ps, cmd, vars, dt, .None)
+        assert !sv_test_entity_position(w, ps.origin, ps.mins, ps.maxs, .None)
+        if ps.origin[0] > max_x {
+            max_x = ps.origin[0]
+        }
+        if ps.velocity[0] > max_vx {
+            max_vx = ps.velocity[0]
+        }
+    }
+    // On the flat floor the player keeps FL_ONGROUND and stays at floor eps.
+    assert (ps.flags & FL_ONGROUND) != 0
+    assert ps.origin[2] >= 24.0 && ps.origin[2] <= 24.0 + 0.03125 + 0.001
+    assert pt_near(ps.origin[1], 64.0, 0.001)
+    // Forward is +x at yaw 0; the wall clip stops the origin at 112-eps.
+    assert ps.origin[0] > 20.0
+    assert ps.origin[0] <= 112.0 - 0.03125 + 0.001
+    // Ground friction + accelerate: velocity hits maxspeed 320 quickly, then
+    // the wall zeroes it.
+    assert max_vx > 319.99 && max_vx <= 320.0 + 0.001
+    assert ps.velocity[0] == 0.0
+    assert ps.velocity[1] == 0.0
+    assert ps.velocity[2] == 0.0
+    assert max_x > 100.0
+}
+
+test "phys move: forward + jump, lands back on floor, never in solid" {
+    let w = pt_room_world()?
+    let vars = MoveVars.defaults()
+    let dt = 1.0 / 30.0
+    let ps = PlayerState.new([20.0, 64.0, 24.0])
+    ps.flags = FL_ONGROUND | FL_JUMPRELEASED
+    let cmd = UserCmd {
+        viewangles: [0.0, 0.0, 0.0],
+        forwardmove: 400.0,
+        sidemove: 0.0,
+        upmove: 0.0,
+        buttons: BUTTON_JUMP,
+    }
+    let start_z = ps.origin[2]
+    let max_z = start_z
+    let violations: u64 = 0
+    let airborne_ticks: u64 = 0
+    let landed_tick: i64 = -1
+    for i in 0..30u64 {
+        ps.time = i.to_f32() * dt
+        let _ = run_cmd(w, mut ps, cmd, vars, dt, .None)
+        if sv_test_entity_position(w, ps.origin, ps.mins, ps.maxs, .None) {
+            violations += 1
+        }
+        if ps.origin[2] > max_z {
+            max_z = ps.origin[2]
+        }
+        if (ps.flags & FL_ONGROUND) == 0 {
+            airborne_ticks += 1
+        } else if landed_tick < 0 && i > 2 {
+            landed_tick = i.to_i64()
+        }
+    }
+    assert violations == 0
+    assert max_z > start_z + 30.0
+    assert airborne_ticks > 10
+    assert landed_tick > 0
+    // Ends back on the floor (FL_ONGROUND restored, z at floor + eps).
+    assert (ps.flags & FL_ONGROUND) != 0
+    assert ps.origin[2] >= start_z && ps.origin[2] <= start_z + 0.03125 + 0.001
+    assert ps.origin[0] > 20.0
+    // Never above the ceiling / inside world hull.
+    assert ps.origin[2] <= 96.0
+}
+
+test "phys move: falling body lands with gravity, water room checks" {
+    let w = pt_room_world()?
+    let vars = MoveVars.defaults()
+    let dt = 1.0 / 30.0
+    let ps = PlayerState.new([64.0, 64.0, 80.0])
+    ps.flags = FL_JUMPRELEASED
+    let cmd = UserCmd {
+        viewangles: [0.0, 0.0, 0.0],
+        forwardmove: 0.0,
+        sidemove: 0.0,
+        upmove: 0.0,
+        buttons: 0,
+    }
+    for i in 0..60u64 {
+        ps.time = i.to_f32() * dt
+        let _ = run_cmd(w, mut ps, cmd, vars, dt, .None)
+        assert !sv_test_entity_position(w, ps.origin, ps.mins, ps.maxs, .None)
+    }
+    assert (ps.flags & FL_ONGROUND) != 0
+    assert ps.origin[2] >= 24.0 && ps.origin[2] <= 24.0 + 0.03125 + 0.001
+    assert ps.velocity[2] == 0.0
+
+    // Water room: interior is CONTENTS_WATER.
+    let bsp = Bsp.parse(std.bytes.Bytes.from_vec(pt_room_bsp(CONTENTS_WATER)))?
+    let ww = PhysWorld.new(bsp)
+    assert point_contents(ww, [64.0, 64.0, 64.0]) == CONTENTS_WATER
+    let psw = PlayerState.new([64.0, 64.0, 60.0])
+    psw.view_ofs = PLAYER_VIEW_OFS
+    let in_water = check_water(ww, mut psw)
+    assert in_water
+    assert psw.waterlevel == 3
+    assert psw.watertype == CONTENTS_WATER
+    // A freshly spawned entity has watertype 0 -> Spawned transition.
+    let psw_spawn = PlayerState.new([64.0, 64.0, 60.0])
+    assert check_water_transition(ww, mut psw_spawn) is .Some(WaterEvent.Spawned)
+    assert psw_spawn.watertype == CONTENTS_WATER
+    // Swim upward: upmove 200 beats the -60 drift.
+    let swim = UserCmd {
+        viewangles: [0.0, 0.0, 0.0],
+        forwardmove: 0.0,
+        sidemove: 0.0,
+        upmove: 200.0,
+        buttons: 0,
+    }
+    psw.flags = FL_JUMPRELEASED
+    for i in 0..6u64 {
+        psw.time = i.to_f32() * dt
+        let _ = run_cmd(ww, mut psw, swim, vars, dt, .None)
+    }
+    assert psw.origin[2] > 65.0
+    assert psw.waterlevel == 3
+    assert psw.velocity[2] > 0.0
+
+    // Dry room: check_water_transition Spawned then Leave/Enter events.
+    let wd = pt_room_world()?
+    let psd = PlayerState.new([64.0, 64.0, 24.0])
+    assert check_water_transition(wd, mut psd) is .Some(WaterEvent.Spawned)
+    assert psd.watertype == CONTENTS_EMPTY
+    assert check_water_transition(wd, mut psd) is .None
+}
+
+test "phys move: clip_velocity and free fall gravity exact numbers" {
+    // clip_velocity floor/wall flags and stop epsilon
+    let (blocked, out) = clip_velocity([100.0, -50.0, -200.0], [0.0, 0.0, 1.0], 1.0)
+    assert blocked == 1
+    assert out[0] == 100.0 && out[1] == -50.0 && out[2] == 0.0
+    let (blocked2, out2) = clip_velocity([100.0, -50.0, -200.0], [1.0, 0.0, 0.0], 1.0)
+    assert blocked2 == 2
+    assert out2[0] == 0.0 && out2[1] == -50.0 && out2[2] == -200.0
+    // 0.05 component is inside STOP_EPSILON and snaps to 0
+    let (_, out3) = clip_velocity([0.05, 1.0, 0.0], [1.0, 0.0, 0.0], 1.0)
+    assert out3[0] == 0.0 && out3[1] == 1.0
+
+    // add_gravity: velocity[2] -= 800 * dt
+    let ps = PlayerState.new([0.0, 0.0, 0.0])
+    add_gravity(mut ps, MoveVars.defaults(), 1.0 / 30.0)
+    assert pt_near(ps.velocity[2], -800.0 / 30.0, 0.0001)
+
+    // check_velocity clamps at maxvelocity 2000 and zeroes NaN.
+    let ps2 = PlayerState.new([0.0, 0.0, 0.0])
+    ps2.velocity = [5000.0, -3000.0, std.f32.NAN]
+    check_velocity(mut ps2, MoveVars.defaults())
+    assert ps2.velocity[0] == 2000.0 && ps2.velocity[1] == -2000.0
+    assert ps2.velocity[2] == 0.0
+
+    // AngleVectors yaw 90: forward = (0,1,0).
+    let (fwd, _r, _u) = angle_vectors([0.0, 90.0, 0.0])
+    assert pt_near(fwd[0], 0.0, 0.0001)
+    assert pt_near(fwd[1], 1.0, 0.0001)
+    assert pt_near(fwd[2], 0.0, 0.0001)
+}

@@ -636,3 +636,296 @@ test "load_palette and load_bsp_file through Fs" {
         assert wrong_size
     }
 }
+
+//=============================================================================
+// Part 1 (phys lane): nodes, leafs, clipnodes, submodels, marksurfaces.
+// Built on bt_minimal() (1 face, 1 plane at z=0): extra lumps are appended
+// after the existing data and the header entries patched in.
+//=============================================================================
+
+priv fn bt_append_lump(move raw: Vec<u8>, lump: u64, data: Vec<u8>) -> Vec<u8> {
+    let ofs = raw.len().to_u32()
+    let start = raw.len()
+    for b in data {
+        raw.push(b)
+    }
+    let len = (raw.len() - start).to_u32()
+    raw.put_u32_le(4 + lump * 8, ofs)
+    raw.put_u32_le(8 + lump * 8, len)
+    raw
+}
+
+priv fn bt_push_i16(mut b: std.bytes.Bytes, v: i16) {
+    b.push_u16_le(v.to_u16())
+}
+
+priv fn bt_push_u16v(mut b: std.bytes.Bytes, vs: [i16; 3]) {
+    for v in vs {
+        bt_push_i16(mut b, v)
+    }
+}
+
+priv fn bt_phys_bsp() -> Vec<u8> {
+    let raw = bt_minimal()
+
+    // LUMP_VISIBILITY: 1 byte so leaf1.visofs = 0 is in range.
+    raw = bt_append_lump(move raw, LUMP_VISIBILITY, [0x7f])
+
+    // LUMP_MARKSURFACES: [0] -> face 0.
+    let m = std.bytes.Bytes.new()
+    m.push_u16_le(0)
+    raw = bt_append_lump(move raw, LUMP_MARKSURFACES, m.into_vec())
+
+    // LUMP_LEAFS: leaf0 solid (contents -2, visofs -1), leaf1 empty with
+    // ambient levels [1,2,3,4] and marksurface range 0..1.
+    let lb = std.bytes.Bytes.new()
+    // leaf 0
+    lb.push_u32_le((-2i32).to_u32())
+    lb.push_u32_le((-1i32).to_u32())
+    bt_push_u16v(mut lb, [-8, -8, -8])
+    bt_push_u16v(mut lb, [8, 8, 8])
+    lb.push_u16_le(0)
+    lb.push_u16_le(0)
+    lb.push_bytes([0, 0, 0, 0])
+    // leaf 1
+    lb.push_u32_le((-1i32).to_u32())
+    lb.push_u32_le(0)
+    bt_push_u16v(mut lb, [-4, -6, -8])
+    bt_push_u16v(mut lb, [4, 6, 8])
+    lb.push_u16_le(0)
+    lb.push_u16_le(1)
+    lb.push_bytes([1, 2, 3, 4])
+    raw = bt_append_lump(move raw, LUMP_LEAFS, lb.into_vec())
+
+    // LUMP_NODES: 1 node, plane 0, child0 = leaf1 (-2), child1 = leaf0 (-1).
+    let nb = std.bytes.Bytes.new()
+    nb.push_u32_le(0)
+    bt_push_i16(mut nb, -2)
+    bt_push_i16(mut nb, -1)
+    bt_push_u16v(mut nb, [-16, -16, -16])
+    bt_push_u16v(mut nb, [16, 16, 16])
+    nb.push_u16_le(0)
+    nb.push_u16_le(1)
+    raw = bt_append_lump(move raw, LUMP_NODES, nb.into_vec())
+
+    // LUMP_CLIPNODES: 2 nodes (plane 0): [0] -> empty/solid, [1] -> node0/solid.
+    let cb = std.bytes.Bytes.new()
+    cb.push_u32_le(0)
+    bt_push_i16(mut cb, -1)
+    bt_push_i16(mut cb, -2)
+    cb.push_u32_le(0)
+    bt_push_i16(mut cb, 1)
+    bt_push_i16(mut cb, -2)
+    raw = bt_append_lump(move raw, LUMP_CLIPNODES, cb.into_vec())
+
+    // LUMP_MODELS: 1 submodel with headnode [0, 0, 1, 0].
+    let mb = std.bytes.Bytes.new()
+    for v in [-8.0f32, -8.0, -8.0] { bt_push_f32(mut mb, v) }
+    for v in [8.0f32, 8.0, 8.0] { bt_push_f32(mut mb, v) }
+    for v in [1.0f32, 2.0, 3.0] { bt_push_f32(mut mb, v) }
+    mb.push_u32_le(0)
+    mb.push_u32_le(0)
+    mb.push_u32_le(1)
+    mb.push_u32_le(0)
+    mb.push_u32_le(1) // visleafs
+    mb.push_u32_le(0) // firstface
+    mb.push_u32_le(1) // numfaces
+    raw = bt_append_lump(move raw, LUMP_MODELS, mb.into_vec())
+
+    raw
+}
+
+test "bsp phys lumps: nodes, leafs, clipnodes, submodels, marksurfaces" {
+    let raw = bt_phys_bsp()
+    let bsp = Bsp.parse(std.bytes.Bytes.from_vec(move raw))?
+    assert bsp.planes.len() == 1
+    assert bsp.faces.len() == 1
+
+    assert bsp.marksurfaces.len() == 1
+    assert bsp.marksurfaces[0] == 0
+
+    assert bsp.leafs.len() == 2
+    let l0 = bsp.leafs[0]
+    assert l0.contents == CONTENTS_SOLID_TEST
+    assert l0.visofs == -1
+    assert l0.mins[0] == -8 && l0.mins[2] == -8
+    assert l0.maxs[1] == 8
+    assert l0.firstmarksurface == 0 && l0.nummarksurfaces == 0
+    assert l0.ambient_level[0] == 0 && l0.ambient_level[3] == 0
+    let l1 = bsp.leafs[1]
+    assert l1.contents == -1
+    assert l1.visofs == 0
+    assert l1.mins[0] == -4 && l1.mins[1] == -6 && l1.mins[2] == -8
+    assert l1.maxs[0] == 4 && l1.maxs[1] == 6 && l1.maxs[2] == 8
+    assert l1.firstmarksurface == 0 && l1.nummarksurfaces == 1
+    assert l1.ambient_level[0] == 1 && l1.ambient_level[1] == 2
+    assert l1.ambient_level[2] == 3 && l1.ambient_level[3] == 4
+
+    assert bsp.nodes.len() == 1
+    let n = bsp.nodes[0]
+    assert n.planenum == 0
+    assert n.children[0] == -2 && n.children[1] == -1
+    assert n.mins[0] == -16 && n.maxs[2] == 16
+    assert n.firstface == 0 && n.numfaces == 1
+
+    assert bsp.clipnodes.len() == 2
+    assert bsp.clipnodes[0].planenum == 0
+    assert bsp.clipnodes[0].children[0] == -1 && bsp.clipnodes[0].children[1] == -2
+    assert bsp.clipnodes[1].children[0] == 1 && bsp.clipnodes[1].children[1] == -2
+
+    assert bsp.submodels.len() == 1
+    let sm = bsp.submodels[0]
+    assert sm.mins[0] == -8.0 && sm.maxs[2] == 8.0
+    assert sm.origin[0] == 1.0 && sm.origin[1] == 2.0 && sm.origin[2] == 3.0
+    assert sm.headnode[0] == 0 && sm.headnode[1] == 0
+    assert sm.headnode[2] == 1 && sm.headnode[3] == 0
+    assert sm.visleafs == 1 && sm.firstface == 0 && sm.numfaces == 1
+}
+
+// Contents code used by the fixture (duplicated here as a literal so the
+// test file does not depend on phys.blood's constant names).
+const CONTENTS_SOLID_TEST: i32 = -2
+
+test "bsp phys lumps: malformed marksurface, leaf, node, clipnode, submodel" {
+    let base = bt_phys_bsp()
+    let ms_ofs = bt_lump_ofs(base, LUMP_MARKSURFACES)
+    let bad_ms = bt_patch_u16(base, ms_ofs, 9)
+    let r_ms = try {
+        Bsp.parse(std.bytes.Bytes.from_vec(move bad_ms))?
+        false
+    } catch {
+        BspError.BadMarksurface => true,
+        _ => ?,
+    }
+    assert r_ms
+
+    // leaf1.visofs = 5 while the visibility lump is 1 byte.
+    let base = bt_phys_bsp()
+    let lf_ofs = bt_lump_ofs(base, LUMP_LEAFS)
+    let bad_vis = bt_patch_u32(base, lf_ofs + 28 + 4, 5)
+    let r_vis = try {
+        Bsp.parse(std.bytes.Bytes.from_vec(move bad_vis))?
+        false
+    } catch {
+        BspError.BadLeaf => true,
+        _ => ?,
+    }
+    assert r_vis
+
+    // leaf1 nummarksurfaces = 2 with only 1 marksurface.
+    let base = bt_phys_bsp()
+    let lf_ofs = bt_lump_ofs(base, LUMP_LEAFS)
+    let bad_leaf_ms = bt_patch_u16(base, lf_ofs + 28 + 22, 2)
+    let r_lms = try {
+        Bsp.parse(std.bytes.Bytes.from_vec(move bad_leaf_ms))?
+        false
+    } catch {
+        BspError.BadLeaf => true,
+        _ => ?,
+    }
+    assert r_lms
+
+    // node planenum 5 (only 1 plane).
+    let base = bt_phys_bsp()
+    let nd_ofs = bt_lump_ofs(base, LUMP_NODES)
+    let bad_np = bt_patch_u32(base, nd_ofs, 5)
+    let r_np = try {
+        Bsp.parse(std.bytes.Bytes.from_vec(move bad_np))?
+        false
+    } catch {
+        BspError.BadNode => true,
+        _ => ?,
+    }
+    assert r_np
+
+    // node child0 = -3 -> leaf 2 (only 2 leafs).
+    let base = bt_phys_bsp()
+    let nd_ofs = bt_lump_ofs(base, LUMP_NODES)
+    let bad_nc = bt_patch_u16(base, nd_ofs + 4, (-3i16).to_u16())
+    let r_nc = try {
+        Bsp.parse(std.bytes.Bytes.from_vec(move bad_nc))?
+        false
+    } catch {
+        BspError.BadNode => true,
+        _ => ?,
+    }
+    assert r_nc
+
+    // node firstface 1 + numfaces 1 > 1 face.
+    let base = bt_phys_bsp()
+    let nd_ofs = bt_lump_ofs(base, LUMP_NODES)
+    let bad_nf = bt_patch_u16(base, nd_ofs + 20, 1)
+    let r_nf = try {
+        Bsp.parse(std.bytes.Bytes.from_vec(move bad_nf))?
+        false
+    } catch {
+        BspError.BadNode => true,
+        _ => ?,
+    }
+    assert r_nf
+
+    // clipnode planenum 4.
+    let base = bt_phys_bsp()
+    let cn_ofs = bt_lump_ofs(base, LUMP_CLIPNODES)
+    let bad_cp = bt_patch_u32(base, cn_ofs, 4)
+    let r_cp = try {
+        Bsp.parse(std.bytes.Bytes.from_vec(move bad_cp))?
+        false
+    } catch {
+        BspError.BadClipnode => true,
+        _ => ?,
+    }
+    assert r_cp
+
+    // clipnode 1 child0 = 5 (only 2 clipnodes).
+    let base = bt_phys_bsp()
+    let cn_ofs = bt_lump_ofs(base, LUMP_CLIPNODES)
+    let bad_cc = bt_patch_u16(base, cn_ofs + 8 + 4, 5)
+    let r_cc = try {
+        Bsp.parse(std.bytes.Bytes.from_vec(move bad_cc))?
+        false
+    } catch {
+        BspError.BadClipnode => true,
+        _ => ?,
+    }
+    assert r_cc
+
+    // submodel headnode[2] = 7 (only 2 clipnodes).
+    let base = bt_phys_bsp()
+    let sm_ofs = bt_lump_ofs(base, LUMP_MODELS)
+    let bad_h2 = bt_patch_u32(base, sm_ofs + 44, 7)
+    let r_h2 = try {
+        Bsp.parse(std.bytes.Bytes.from_vec(move bad_h2))?
+        false
+    } catch {
+        BspError.BadSubmodel => true,
+        _ => ?,
+    }
+    assert r_h2
+
+    // submodel headnode[0] = 3 (only 1 node).
+    let base = bt_phys_bsp()
+    let sm_ofs = bt_lump_ofs(base, LUMP_MODELS)
+    let bad_h0 = bt_patch_u32(base, sm_ofs + 36, 3)
+    let r_h0 = try {
+        Bsp.parse(std.bytes.Bytes.from_vec(move bad_h0))?
+        false
+    } catch {
+        BspError.BadSubmodel => true,
+        _ => ?,
+    }
+    assert r_h0
+
+    // submodel firstface 1 + numfaces 1 > 1 face.
+    let base = bt_phys_bsp()
+    let sm_ofs = bt_lump_ofs(base, LUMP_MODELS)
+    let bad_sf = bt_patch_u32(base, sm_ofs + 56, 1)
+    let r_sf = try {
+        Bsp.parse(std.bytes.Bytes.from_vec(move bad_sf))?
+        false
+    } catch {
+        BspError.BadSubmodel => true,
+        _ => ?,
+    }
+    assert r_sf
+}

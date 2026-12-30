@@ -19,9 +19,11 @@
 // gl_model.c). Covers the world-rendering half of Mod_LoadBrushModel:
 // Mod_LoadVertexes, Mod_LoadEdges, Mod_LoadSurfedges, Mod_LoadTextures,
 // Mod_LoadLighting, Mod_LoadPlanes, Mod_LoadTexinfo, Mod_LoadFaces,
-// Mod_LoadEntities, plus host_basepal's gfx/palette.lmp load. Nodes, leafs,
-// marksurfaces, clipnodes, visibility and submodels are not parsed here
-// (not needed to draw world faces; say so in the driver/report).
+// Mod_LoadEntities, plus host_basepal's gfx/palette.lmp load.
+// Added for q1fs.phys: Mod_LoadNodes, Mod_LoadLeafs, Mod_LoadClipnodes,
+// Mod_LoadSubmodels and Mod_LoadMarksurfaces. Visibility data
+// (Mod_LoadVisibility/DecompressVis) is still not parsed; only visofs and the
+// visibility lump length are recorded/validated.
 // Raw pointers/hunk offsets become owned Vecs; Sys_Error becomes BspError.
 
 namespace q1fs
@@ -38,6 +40,12 @@ pub const FACE_SIZE: u64 = 20
 pub const PLANE_SIZE: u64 = 20
 pub const VERTEX_SIZE: u64 = 12
 pub const EDGE_SIZE: u64 = 4
+pub const NODE_SIZE: u64 = 24
+pub const LEAF_SIZE: u64 = 28
+pub const CLIPNODE_SIZE: u64 = 8
+pub const MODEL_SIZE: u64 = 64
+pub const MARKSURFACE_SIZE: u64 = 2
+pub const MAX_MAP_HULLS: u64 = 4
 pub const MAX_MAP_MIPTEX: u64 = 0x200000
 pub const PALETTE_SIZE: u64 = 768
 
@@ -92,6 +100,11 @@ pub enum BspError {
     BadVertex
     BadSurfaceExtents
     BadLighting
+    BadNode
+    BadLeaf
+    BadClipnode
+    BadSubmodel
+    BadMarksurface
     FileNotFound
 }
 
@@ -170,7 +183,51 @@ pub struct Face {
     pub lightmap_len: u64
 }
 
-/// BSP29 world model data needed to draw world faces.
+/// dnode_t. `children` is raw as on disk: >= 0 is a node index, < 0 is a
+/// leaf index encoded as -(leaf + 1) (mleaf_t contents for hull 0).
+@derive(Copy, Eq, Show)
+pub struct BspNode {
+    pub planenum: u64
+    pub children: [i16; 2]
+    pub mins: [i16; 3]
+    pub maxs: [i16; 3]
+    pub firstface: u16
+    pub numfaces: u16
+}
+
+/// dleaf_t. Index 0 is the shared CONTENTS_SOLID leaf.
+@derive(Copy, Eq, Show)
+pub struct BspLeaf {
+    pub contents: i32
+    pub visofs: i32
+    pub mins: [i16; 3]
+    pub maxs: [i16; 3]
+    pub firstmarksurface: u16
+    pub nummarksurfaces: u16
+    pub ambient_level: [u8; 4]
+}
+
+/// dclipnode_t. Negative `children` are contents codes (hulls 1-3).
+@derive(Copy, Eq, Show)
+pub struct BspClipnode {
+    pub planenum: u64
+    pub children: [i16; 2]
+}
+
+/// dmodel_t.bm (brush submodel). Submodel 0 is the world model; headnode[j]
+/// is the root clipnode of hull j (nodes for hull 0, clipnodes for 1-3).
+@derive(Copy, Eq, Show)
+pub struct BspSubmodel {
+    pub mins: [f32; 3]
+    pub maxs: [f32; 3]
+    pub origin: [f32; 3]
+    pub headnode: [i32; 4]
+    pub visleafs: i32
+    pub firstface: i32
+    pub numfaces: i32
+}
+
+/// BSP29 world model data needed to draw world faces and clip movement.
 pub struct Bsp {
     pub version: i32
     pub lumps: [BspLump; 15]
@@ -184,6 +241,11 @@ pub struct Bsp {
     pub anim: Vec<AnimLink>
     pub lightdata: Vec<u8>
     pub entities: str
+    pub nodes: Vec<BspNode>
+    pub leafs: Vec<BspLeaf>
+    pub clipnodes: Vec<BspClipnode>
+    pub submodels: Vec<BspSubmodel>
+    pub marksurfaces: Vec<u16>
 }
 
 /// 768-byte RGB palette from WinQuake's host_basepal (gfx/palette.lmp).
@@ -860,6 +922,222 @@ priv fn mod_load_entities(raw: [u8], lump: BspLump) -> str {
 }
 
 //=============================================================================
+// Mod_LoadMarksurfaces / Mod_LoadLeafs / Mod_LoadNodes / Mod_LoadClipnodes /
+// Mod_LoadSubmodels (model.c)
+//=============================================================================
+
+priv fn mod_load_marksurfaces(raw: [u8], lump: BspLump, numfaces: u64) -> Vec<u16> fails { BspError } {
+    let s = bsp_lump_slice(raw, lump)
+    if s.len() % MARKSURFACE_SIZE != 0 {
+        fail BspError.BadLumpSize
+    }
+    let count = s.len() / MARKSURFACE_SIZE
+    let out: Vec<u16> = Vec.with_capacity(count)
+    for i in 0..count {
+        let j = bsp_read_u16_le(s, i * MARKSURFACE_SIZE)
+        // C: j = LittleShort(in[i]); if (j >= loadmodel->numsurfaces) Sys_Error.
+        if j.to_u64() >= numfaces {
+            fail BspError.BadMarksurface
+        }
+        out.push(j)
+    }
+    out
+}
+
+priv fn mod_load_leafs(raw: [u8], lump: BspLump, num_marksurfaces: u64, vis_len: u64) -> Vec<BspLeaf> fails { BspError } {
+    let s = bsp_lump_slice(raw, lump)
+    if s.len() % LEAF_SIZE != 0 {
+        fail BspError.BadLumpSize
+    }
+    let count = s.len() / LEAF_SIZE
+    let out: Vec<BspLeaf> = Vec.with_capacity(count)
+    for i in 0..count {
+        let at = i * LEAF_SIZE
+        let contents = bsp_read_i32_le(s, at)
+        let visofs = bsp_read_i32_le(s, at + 4)
+        let mins = [
+            bsp_read_i16_le(s, at + 8),
+            bsp_read_i16_le(s, at + 10),
+            bsp_read_i16_le(s, at + 12),
+        ]
+        let maxs = [
+            bsp_read_i16_le(s, at + 14),
+            bsp_read_i16_le(s, at + 16),
+            bsp_read_i16_le(s, at + 18),
+        ]
+        let firstmarksurface = bsp_read_u16_le(s, at + 20)
+        let nummarksurfaces = bsp_read_u16_le(s, at + 22)
+        let ambient_level = [s[at + 24], s[at + 25], s[at + 26], s[at + 27]]
+        if visofs != -1 {
+            if visofs < 0 || visofs.to_u64() >= vis_len {
+                fail BspError.BadLeaf
+            }
+        }
+        let fm = firstmarksurface.to_u64()
+        let nm = nummarksurfaces.to_u64()
+        if fm > num_marksurfaces || nm > num_marksurfaces - fm {
+            fail BspError.BadLeaf
+        }
+        out.push(BspLeaf {
+            contents,
+            visofs,
+            mins,
+            maxs,
+            firstmarksurface,
+            nummarksurfaces,
+            ambient_level,
+        })
+    }
+    out
+}
+
+priv fn mod_load_nodes(raw: [u8], lump: BspLump, num_planes: u64, num_leafs: u64, num_faces: u64) -> Vec<BspNode> fails { BspError } {
+    let s = bsp_lump_slice(raw, lump)
+    if s.len() % NODE_SIZE != 0 {
+        fail BspError.BadLumpSize
+    }
+    let count = s.len() / NODE_SIZE
+    let out: Vec<BspNode> = Vec.with_capacity(count)
+    for i in 0..count {
+        let at = i * NODE_SIZE
+        let planenum = bsp_read_i32_le(s, at)
+        if planenum < 0 || planenum.to_u64() >= num_planes {
+            fail BspError.BadNode
+        }
+        let children = [bsp_read_i16_le(s, at + 4), bsp_read_i16_le(s, at + 6)]
+        for c in children {
+            if c >= 0 {
+                if c.to_u64() >= count {
+                    fail BspError.BadNode
+                }
+            } else {
+                // -(leaf + 1); a negative child must name a real leaf.
+                let leaf = 0i64 - c.to_i64() - 1
+                if leaf < 0 || leaf.to_u64() >= num_leafs {
+                    fail BspError.BadNode
+                }
+            }
+        }
+        let mins = [
+            bsp_read_i16_le(s, at + 8),
+            bsp_read_i16_le(s, at + 10),
+            bsp_read_i16_le(s, at + 12),
+        ]
+        let maxs = [
+            bsp_read_i16_le(s, at + 14),
+            bsp_read_i16_le(s, at + 16),
+            bsp_read_i16_le(s, at + 18),
+        ]
+        let firstface = bsp_read_u16_le(s, at + 20)
+        let numfaces = bsp_read_u16_le(s, at + 22)
+        let ff = firstface.to_u64()
+        let nf = numfaces.to_u64()
+        if ff > num_faces || nf > num_faces - ff {
+            fail BspError.BadNode
+        }
+        out.push(BspNode {
+            planenum: planenum.to_u64(),
+            children,
+            mins,
+            maxs,
+            firstface,
+            numfaces,
+        })
+    }
+    out
+}
+
+priv fn mod_load_clipnodes(raw: [u8], lump: BspLump, num_planes: u64) -> Vec<BspClipnode> fails { BspError } {
+    let s = bsp_lump_slice(raw, lump)
+    if s.len() % CLIPNODE_SIZE != 0 {
+        fail BspError.BadLumpSize
+    }
+    let count = s.len() / CLIPNODE_SIZE
+    let out: Vec<BspClipnode> = Vec.with_capacity(count)
+    for i in 0..count {
+        let at = i * CLIPNODE_SIZE
+        let planenum = bsp_read_i32_le(s, at)
+        if planenum < 0 || planenum.to_u64() >= num_planes {
+            fail BspError.BadClipnode
+        }
+        let children = [bsp_read_i16_le(s, at + 4), bsp_read_i16_le(s, at + 6)]
+        for c in children {
+            if c >= 0 && c.to_u64() >= count {
+                fail BspError.BadClipnode
+            }
+        }
+        out.push(BspClipnode {
+            planenum: planenum.to_u64(),
+            children,
+        })
+    }
+    out
+}
+
+priv fn mod_load_submodels(raw: [u8], lump: BspLump, num_nodes: u64, num_clipnodes: u64, num_faces: u64) -> Vec<BspSubmodel> fails { BspError } {
+    let s = bsp_lump_slice(raw, lump)
+    if s.len() % MODEL_SIZE != 0 {
+        fail BspError.BadLumpSize
+    }
+    let count = s.len() / MODEL_SIZE
+    let out: Vec<BspSubmodel> = Vec.with_capacity(count)
+    for i in 0..count {
+        let at = i * MODEL_SIZE
+        let mins = [
+            bsp_read_f32(s, at),
+            bsp_read_f32(s, at + 4),
+            bsp_read_f32(s, at + 8),
+        ]
+        let maxs = [
+            bsp_read_f32(s, at + 12),
+            bsp_read_f32(s, at + 16),
+            bsp_read_f32(s, at + 20),
+        ]
+        let origin = [
+            bsp_read_f32(s, at + 24),
+            bsp_read_f32(s, at + 28),
+            bsp_read_f32(s, at + 32),
+        ]
+        let headnode = [
+            bsp_read_i32_le(s, at + 36),
+            bsp_read_i32_le(s, at + 40),
+            bsp_read_i32_le(s, at + 44),
+            bsp_read_i32_le(s, at + 48),
+        ]
+        let visleafs = bsp_read_i32_le(s, at + 52)
+        let firstface = bsp_read_i32_le(s, at + 56)
+        let numfaces = bsp_read_i32_le(s, at + 60)
+        // headnode[0] indexes nodes; headnode[1..3] index clipnodes.
+        if headnode[0] < 0 || headnode[0].to_u64() >= num_nodes {
+            fail BspError.BadSubmodel
+        }
+        for j in 1..4u64 {
+            if headnode[j] < 0 || headnode[j].to_u64() >= num_clipnodes {
+                fail BspError.BadSubmodel
+            }
+        }
+        if visleafs < 0 || firstface < 0 || numfaces < 0 {
+            fail BspError.BadSubmodel
+        }
+        let ff = firstface.to_u64()
+        let nf = numfaces.to_u64()
+        if ff > num_faces || nf > num_faces - ff {
+            fail BspError.BadSubmodel
+        }
+        out.push(BspSubmodel {
+            mins,
+            maxs,
+            origin,
+            headnode,
+            visleafs,
+            firstface,
+            numfaces,
+        })
+    }
+    out
+}
+
+//=============================================================================
 // Mod_LoadBrushModel entry point (subset) + FS helper
 //=============================================================================
 
@@ -910,6 +1188,22 @@ pub fn Bsp.parse(move data: std.bytes.Bytes) -> Bsp fails { BspError } {
         lightdata.view_of(),
     )?
     let entities = mod_load_entities(raw, lumps[LUMP_ENTITIES])
+    let marksurfaces = mod_load_marksurfaces(raw, lumps[LUMP_MARKSURFACES], faces.len())?
+    let leafs = mod_load_leafs(
+        raw,
+        lumps[LUMP_LEAFS],
+        marksurfaces.len(),
+        lumps[LUMP_VISIBILITY].filelen.to_u64(),
+    )?
+    let nodes = mod_load_nodes(raw, lumps[LUMP_NODES], planes.len(), leafs.len(), faces.len())?
+    let clipnodes = mod_load_clipnodes(raw, lumps[LUMP_CLIPNODES], planes.len())?
+    let submodels = mod_load_submodels(
+        raw,
+        lumps[LUMP_MODELS],
+        nodes.len(),
+        clipnodes.len(),
+        faces.len(),
+    )?
 
     Bsp {
         version,
@@ -924,6 +1218,11 @@ pub fn Bsp.parse(move data: std.bytes.Bytes) -> Bsp fails { BspError } {
         anim,
         lightdata,
         entities,
+        nodes,
+        leafs,
+        clipnodes,
+        submodels,
+        marksurfaces,
     }
 }
 
