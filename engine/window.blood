@@ -33,9 +33,39 @@ namespace bqengine
     bytes: [u8; 56]
 }
 
+/// `SDL_AudioSpec` (SDL_audio.h): int freq; Uint16 format; Uint8 channels,
+/// silence; Uint16 samples, padding; Uint32 size; callback, userdata pointers
+/// (natural alignment puts the pointers at offsets 16 and 24; size 32).
+@derive(Copy) @repr(C) struct SdlAudioSpec {
+    freq: i32
+    format: u16
+    channels: u8
+    silence: u8
+    samples: u16
+    padding: u16
+    size: u32
+    callback: u64
+    userdata: u64
+}
+
+/// Acquired SDL audio device state (device = 0 when unavailable/muted).
+@derive(Copy) struct AudioDevice {
+    device: u32
+    freq: i32
+    channels: i32
+    format: i32
+    samples: i32
+}
+
+/// `AUDIO_S16SYS` on little-endian x86 (SDL_audio.h).
+pub const AUDIO_S16SYS: u16 = 0x8010
+/// `SDL_INIT_AUDIO` (SDL_init.h): audio is a subsystem opened on demand.
+pub const SDL_INIT_AUDIO: u32 = 0x10
+
 /// SDL2 symbols used by the window, input and timing; linked via `-lSDL2`.
 pub extern service Sdl {
     fn init(flags: u32) -> i32 = "SDL_Init"
+    fn init_subsystem(flags: u32) -> i32 = "SDL_InitSubSystem"
     fn quit() = "SDL_Quit"
     fn get_error() -> Option<std.ffi.CStr> = "SDL_GetError"
     fn gl_set_attribute(attr: i32, value: i32) -> i32 = "SDL_GL_SetAttribute"
@@ -53,6 +83,13 @@ pub extern service Sdl {
     fn gl_get_drawable_size(window: SdlWindow, @ptr mut w: [i32], @ptr mut h: [i32]) = "SDL_GL_GetDrawableSize"
     fn get_window_size(window: SdlWindow, @ptr mut w: [i32], @ptr mut h: [i32]) = "SDL_GetWindowSize"
     fn set_window_size(window: SdlWindow, w: i32, h: i32) = "SDL_SetWindowSize"
+    // audio (SDL_audio.h): queued audio, NULL callback; no SDL_AudioSpec callback
+    fn open_audio_device(device: Option<std.ffi.Ptr<()>>, iscapture: i32, desired: SdlAudioSpec, mut obtained: SdlAudioSpec, allowed_changes: i32) -> u32 = "SDL_OpenAudioDevice"
+    fn pause_audio_device(dev: u32, pause_on: i32) = "SDL_PauseAudioDevice"
+    fn close_audio_device(dev: u32) = "SDL_CloseAudioDevice"
+    fn queue_audio(dev: u32, @ptr data: [i16], num_bytes: u32) -> i32 = "SDL_QueueAudio"
+    fn get_queued_audio_size(dev: u32) -> u32 = "SDL_GetQueuedAudioSize"
+    fn clear_queued_audio(dev: u32) = "SDL_ClearQueuedAudio"
 }
 
 /// Window size for the run (4:3; the projection aspect follows these).
@@ -63,7 +100,7 @@ pub const HEIGHT: i32 = 768
 pub const DEFAULT_FRAMES: u64 = 0
 
 /// Usage text printed for `--help` or a missing id1 target.
-pub const USAGE: str = "usage: bqengine <id1-dir|pak> [--map e1m1] [--frames N] [--novsync] [--fullscreen] [--play-input \"walk=N,jump=N,fire=N\"]\n       bqengine <id1-dir|pak> --freefly [--map e1m1] [--spawn x,y,z,yaw] [--frames N] [--novsync] [--fullscreen]\n       bqengine [--demo-3d | --demo-triangle] [--frames N] [--novsync] [--fullscreen] [--demo-grid N]\n  <id1-dir|pak> plays Quake (QuakeC game + player) by default\n  --freefly    noclip world viewer instead of playing (no weapons, no game logic)\n  --play       explicit form of the default playable mode\n  --fullscreen start in fullscreen desktop (F11 or Alt+Enter toggles, resizable window)\n  --play-input scripted input for automated checks, fixed order: walk frames (forwardmove=200),\n               jump frames (jump button), fire frames (attack button); e.g. \"walk=120,jump=8,fire=20\"\n  --menu-at N  debug: open the pause menu at frame N (play mode)\n  --toggle-fullscreen-after N  debug: toggle fullscreen once at frame N and print sizes (play mode)\n  --frames N   quit after N frames (default: run until window close / menu Quit)\n  play controls: WASD move, mouse look, Space jump, LMB fire/use, 1..8 impulse, Shift run\n               Esc pause menu, F11 / Alt+Enter fullscreen\n  free-fly controls: WASD move, mouse look, Space/Ctrl up/down, Shift fast, Esc quit, F11 / Alt+Enter fullscreen\n"
+pub const USAGE: str = "usage: bqengine <id1-dir|pak> [--map e1m1] [--frames N] [--novsync] [--fullscreen] [--play-input \"walk=N,jump=N,fire=N\"]\n       bqengine <id1-dir|pak> --freefly [--map e1m1] [--spawn x,y,z,yaw] [--frames N] [--novsync] [--fullscreen]\n       bqengine [--demo-3d | --demo-triangle] [--frames N] [--novsync] [--fullscreen] [--demo-grid N]\n  <id1-dir|pak> plays Quake (QuakeC game + player) by default\n  --freefly    noclip world viewer instead of playing (no weapons, no game logic)\n  --play       explicit form of the default playable mode\n  --fullscreen start in fullscreen desktop (F11 or Alt+Enter toggles, resizable window)\n  --play-look \"pitch,yaw\"  start play looking at these Quake view angles (degrees, pitch negative = up)\n  --main-menu  start at the main menu even with --frames/--play-input (New Game -> skill)\n  --mute       disable audio (events are not processed)\n  --changelevel-to MAP --changelevel-after N  debug: changelevel to MAP at frame N\n  --play-input scripted input for automated checks, fixed order: walk frames (forwardmove=200),\n               jump frames (jump button), fire frames (attack button); e.g. \"walk=120,jump=8,fire=20\"\n  --menu-at N  debug: open the pause menu at frame N (play mode)\n  --toggle-fullscreen-after N  debug: toggle fullscreen once at frame N and print sizes (play mode)\n  --frames N   quit after N frames (default: run until window close / menu Quit)\n  play controls: WASD move, mouse look, Space jump, LMB fire/use, 1..8 impulse, Shift run\n               Esc pause menu, F11 / Alt+Enter fullscreen\n  free-fly controls: WASD move, mouse look, Space/Ctrl up/down, Shift fast, Esc quit, F11 / Alt+Enter fullscreen\n"
 
 // SDL2 constants (SDL_init.h / SDL_video.h / SDL_events.h / SDL_keycode.h / SDL_scancode.h).
 priv const SDL_INIT_VIDEO: u32 = 0x20
@@ -118,8 +155,13 @@ pub struct Options {
     pub play: bool = false
     pub play_input: str = ""
     pub fullscreen: bool = false
+    pub look: str = ""
     pub menu_at: u64 = 0
     pub toggle_fs_after: u64 = 0
+    pub mute: bool = false
+    pub main_menu: bool = false
+    pub changelevel_to: str = ""
+    pub changelevel_after: u64 = 0
     pub help: bool = false
 }
 
@@ -169,6 +211,21 @@ pub fn parse_options(args: [str]) -> Options {
         } else if a == "--fullscreen" {
             opts.fullscreen = true
             i += 1
+        } else if a == "--play-look" && i + 1 < args.len() {
+            opts.look = args[i + 1].clone()
+            i += 2
+        } else if a == "--mute" {
+            opts.mute = true
+            i += 1
+        } else if a == "--main-menu" {
+            opts.main_menu = true
+            i += 1
+        } else if a == "--changelevel-to" && i + 1 < args.len() {
+            opts.changelevel_to = args[i + 1].clone()
+            i += 2
+        } else if a == "--changelevel-after" && i + 1 < args.len() {
+            opts.changelevel_after = std.num.parse_u64(args[i + 1]) ?? 0
+            i += 2
         } else if a == "--menu-at" && i + 1 < args.len() {
             opts.menu_at = std.num.parse_u64(args[i + 1]) ?? 0
             i += 2
@@ -737,4 +794,9 @@ test "options_args" {
     let f2: Vec<str> = ["id1", "--fullscreen", "--menu-at", "30", "--toggle-fullscreen-after", "90"]
     let of2 = parse_options(f2.view_of())
     assert of2.fullscreen && of2.menu_at == 30 && of2.toggle_fs_after == 90 && of2.mode is .Play
+    let f3: Vec<str> = ["id1", "--play-look", "-55,90"]
+    assert parse_options(f3.view_of()).look == "-55,90"
+    let f4: Vec<str> = ["id1", "--mute", "--main-menu", "--changelevel-to", "e1m2", "--changelevel-after", "90"]
+    let of4 = parse_options(f4.view_of())
+    assert of4.mute && of4.main_menu && of4.changelevel_to == "e1m2" && of4.changelevel_after == 90
 }

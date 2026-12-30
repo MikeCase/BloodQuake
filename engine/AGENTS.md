@@ -313,3 +313,136 @@ Run `blood check` and `blood test` after edits (both auto-sync disk).
   In a mirror with game calling `set_palette`, e1m1 snapshot = brush 29 / bsp 20 / alias 29 /
   placeholder 0 and all 20 draw (warnings 0, glGetError 0); real repo game has not wired set_palette
   yet, so they stay placeholders until the game lane adds it.
+
+## Scars (blood 0.0.23, R5 fix: viewmodel rigidly attached to camera)
+
+- Bug: `draw_viewmodel` passed raw `snap.view.angles` (Quake pitch q, positive = looking down) to
+  `mdl_mesh(mdl, frame, view.origin, view.angles)`. `mdl_mesh` -> `rotation_apply(A)` computes
+  `Rz(yaw) * Ry(-pitch) * Rx(roll)` (entity_models.blood:199), so the viewmodel got `Rz(y) * Ry(-q)`.
+  The camera uses `Camera.pitch = -q` (positive up) and `look_at_matrix` rows `r, u, -f` with
+  `f = (cos c cos y, cos c sin y, sin c)` (render.blood:131-191); the world rotation that keeps the
+  model fixed in camera space is `Rz(y) * Ry(-camera_pitch) = Rz(y) * Ry(q)` — the opposite pitch sign
+  from what was passed. Quake does this via `CalcGunAngle`: `viewent.angles[PITCH] =
+  -(viewangles[PITCH] + pitch)` (view.c:750-751) before `R_RotateForEntity` does
+  `glRotatef(-angles[0], 0, 1, 0)` (gl_rmain.c:126-128); the viewent pitch negation is exactly what
+  makes the gun rigid. Net effect was the weapon pitching the wrong way relative to the camera
+  ("pivots around the gun vertically").
+- Fix: `pub fn viewmodel_angles(view: ViewState) -> [f32; 3]` = `[-view.angles[0], view.angles[1], 0.0]`
+  in play.blood; `draw_viewmodel` calls `mdl_mesh(mdl, vm.frame, view.origin, viewmodel_angles(view))`.
+  Roll is zeroed because the engine camera ignores roll (snapshot roll is not applied to the camera).
+  Depth-range 0..0.3 hack unchanged. Model +X maps to camera forward, +Z to camera up, +Y to -right,
+  so `view_matrix * R_viewmodel` is constant for every look direction.
+- Test `bqengine.viewmodel_attach` checks that identity for (pitch, yaw) cases (0/90, -55/90, 55/90,
+  -80/200, 30/-40) via `camera_forward/right/up` vs `rotation_apply(viewmodel_angles(v), basis)`, plus
+  that the old raw-angles pitch gives the negated forward z. `bqengine.play_look_parse` covers the new
+  flag parser.
+- Debug flag `--play-look "pitch,yaw"` (Quake degrees, pitch negative = up; e.g. `"-55,90"`): seeds
+  `start_view` (also used by menu Restart Map), prints `play-look: pitch=.. yaw=.. (Quake degrees)`.
+  Malformed value prints a warning and keeps spawn facing. `print_play_look` uses `try { parse_f64()? }
+  catch { std.Malformed { .. } => .None }`.
+- Verified on Xvfb :99 (deterministic; e1m1, 1024x768): `/tmp/opencode/bq_vm_up.png` (pitch -55, ceiling),
+  `/tmp/opencode/bq_vm_flat.png` (0, corridor), `/tmp/opencode/bq_vm_down.png` (pitch +55, floor): the
+  world tilts (559k-597k of 786k px differ) while the gun silhouette (barrel tip at y~608 down to the
+  bottom) is exact-pixel-identical across all three (15,490 identical px in the gun box; pitch shots
+  match exactly because `alias_shade` depends only on yaw). Yaw 90 vs 180: gun box luminance correlation
+  0.947 at shift (0,0) vs 0.145 for unrelated content (residual is by-design yaw-dependent shading, not
+  motion). `--frames 60 --play-input "walk=20"` on DISPLAY=:0 still plays (view moved, glGetError 0).
+
+## Scars (blood 0.0.23, R5 engine lane: sound, HUD, main menu/skill, changelevel)
+
+- Files: `sound.blood` (SDL queued audio + software mixer, WAV decode, spatial gain/pan, tests),
+  `hud.blood` (gfx.wad QPIC/conchars loading, crosshair + sbar drawing, tests), `menu.blood` rewritten
+  as generic `draw_menu(font_tex, kind, selected, sw, sh, mesh)` with `MENU_PAUSE=0/MENU_MAIN=1/
+  MENU_SKILL=2`, `menu_count/menu_label/menu_subtitle/menu_move`, `SKILL_COUNT=4`; `play.blood` screen
+  state machine + audio feed + HUD + changelevel + sprite frames; `window.blood` audio FFI + options.
+- Audio FFI lives in the `Sdl` service in `window.blood`: `SdlAudioSpec` `@repr(C)` (`freq i32, format
+  u16, channels u8, silence u8, samples u16, padding u16, size u32, callback u64, userdata u64` — 32
+  bytes; format is `AUDIO_S16SYS = 0x8010`, obtained `format=32784`), `AudioDevice { device u32, freq,
+  channels, format, samples i32 }`; externs `open_audio_device(device Option<Ptr<()>>, iscapture,
+  desired, mut obtained, allowed) -> u32`, `pause_audio_device(dev, pause_on)`,
+  `close_audio_device(dev)`, `queue_audio(dev, @ptr data [i16], num_bytes)`, `get_queued_audio_size`,
+  `clear_queued_audio`, `init_subsystem(flags)`, const `SDL_INIT_AUDIO=0x10`.
+  **`SDL_Init` in window.blood only inits VIDEO (0x20)** — `audio_open()` must call
+  `Sdl.init_subsystem(SDL_INIT_AUDIO)` first or `SDL_OpenAudioDevice` fails with "Audio subsystem is
+  not initialized" (device 0 -> `audio: unavailable (...)` and queueing stays off). Open with NULL
+  callback (`callback: 0`) for SDL_QueueAudio mode, desired 44100/S16SYS/stereo/1024 samples, allowed
+  changes 0; `SDL_PauseAudioDevice(dev, 0)` unpauses; `audio_ready()` requires format == 0x8010 and
+  channels == 2 (else prints `audio: opened but unsupported format ...; queueing disabled` and mixes
+  for nothing). `--mute` skips `SDL_OpenAudioDevice`, skips event processing and prints
+  `audio: muted (--mute)`. Summary line:
+  `sound: events=N started=N voices_active=N decoded=N failed=N decoded_bytes=N mixed_frames=N
+  queued_bytes=N audio=on|muted|unavailable|format-mismatch`.
+- Mixer (`SoundMixer`): 24 voices (`SOUND_MAX_VOICES`), decoded clip cache parallel to
+  `game.srv.sound_data` (reset when length mismatches / on restart/new game/changelevel; entries 0
+  undecoded, 1 ok, 2 failed), lazy decode on first event; one-shot voices replaced when same
+  nonzero `ent`+`channel`; ambient events (`ev.ambient`) become looping voices keyed by sound index
+  (duplicates ignored, not panned, gain = volume); round-robin voice steal. Mix 1 frame = dt * device
+  freq (`mix_frac` accumulator, clamp `SOUND_MAX_FRAMES_PER_TICK=4096`), only when
+  `SDL_GetQueuedAudioSize <= freq*4*150/1000` (~150 ms), queue via `SDL_QueueAudio`; silence is mixed
+  when nothing is active so the device keeps cadence. Spatial math: range = attenuation * 1000,
+  `falloff = clamp(1 - dist/range, 0, 1)`, `gain = volume * falloff^2`; attenuation <= 0 => volume
+  both channels; pan = dot(dir, listener_right) with right = (sin yaw, -cos yaw, 0) from snapshot
+  view yaw (Quake degrees); equal-power split. Tests: `wav_decode` (8-bit mono 22050 -> stereo S16 at
+  44100 resample, 16-bit stereo passthrough, malformed, 24-bit reject), `sound_gains_pan_falloff`,
+  `mixer_voices` (counters, one-shot ends after clip, ambient loops + dedupe, bad sound index).
+- WAV decode (`decode_wav(bytes, out_freq)`): RIFF/WAVE check, iterate chunks from offset 12
+  (word-aligned step = size + size&1), finds `fmt ` (tag 1 PCM only, channels, rate, bits 8/16) and
+  first `data`; linear interpolation resample `out_frames = round(src * out_freq / rate)`; 8-bit
+  `(b - 128) * 256`; mono duplicated; anything malformed -> `SoundClip { frames: 0, data: [] }`
+  (never traps). Real e1m1 sounds decode: 7 clips, 844,176 bytes, 0 failures on the scripted run.
+- gfx.wad QPIC layout: `u32 width @0, u32 height @4`, then `w*h` palette indices (no size field, no
+  padding); transparency = index 255 (num_*/anum_* 24x24 have 307 transparent px each; sbar 320x24,
+  face1..5 24x24 have none); `conchars` is raw 128x128 with index 0 transparent (8813 px). `hud_lump`
+  scans `wad.lumps()` with `q1fs.cleanup_name(name)` (lump names are uppercase; do NOT rely on
+  `get_lump_name` error arms). `load_hud(fs, palette)` returns `Hud { font_tex, sbar_tex,
+  num_tex [u32;10], anum_tex [u32;10], face_tex [u32;5], loaded }`; missing gfx.wad -> `loaded=false`
+  and all texture 0 (HUD draws nothing, fine). `hud_texture_ids` lists them for cleanup at loop exit.
+- HUD draw (`draw_hud(hud, health, armor, ammo, sw, sh)`): own `begin_2d_overlay`/`end_2d_overlay`;
+  crosshair = 4 white alpha-0.7 solid quads around the centre (gap `0.7*th`, arm `max(0.009*sh, 4px)`,
+  thickness `max(0.0026*sh, 1.5px)`); sbar scaled by `scale = sw / 320` pinned to screen bottom
+  (`bar_y = sh - 24*scale`); face at native x=112 chosen by `hud_face_tier(health)` (>80:0, >60:1,
+  >40:2, >20:3 else 4 -> face1..5); digits are 24x24 sprites right-aligned in 3-digit fields:
+  health x=136 (anum red when <=25), armor x=24 (drawn only when armor > 0), ammo x=248 (anum red
+  when <=10), no leading zeros, clamp 0..999. Quake sbar.c reference. Test `hud_math` covers tiers.
+- Fixed-size arrays have NO `.view_of()`: helpers taking `[u32; 10]`/`[u32; 5]` take the fixed array
+  type directly (`count_nonzero10/5` in play.blood). `.len()` on `Vec`/`str` already returns u64 (don't
+  `.to_u64()` it). `let x = ...` locals mutate without `let mut`; `for v in mut m.voices { v.field = }`
+  iterates elements directly (indexed `m.voices[i].f =` trips `indexed_for_mut` advice).
+- Menus: `menu_count/menu_label`: PAUSE 5 (Resume, Restart Map, Main Menu, Fullscreen, Quit), MAIN 3
+  (New Game, Fullscreen, Quit), SKILL 4 (Easy, Medium, Hard, Nightmare -> skill 0..3). Screen ids
+  reuse the menu kind (`MENU_PAUSE=0, MENU_MAIN=1, MENU_SKILL=2`) plus `SCREEN_GAME=4`; `menu_open_text`
+  prints `menu=closed|pause|main|skill`. Deferred actions in `run_play` after the SDL loop:
+  `ACT_RESUME/RESTART/FULLSCREEN/QUIT/MAIN_MENU/BACK_MAIN/NEW_GAME/START_SKILL`; `menu_enter(kind,
+  sel)` maps Enter; Up/Down wrap via `menu_move`; Esc: pause->resume, skill->main, main->no-op.
+  Interactive default (`frames==0 && play_input=="" && menu_at==0`) or `--main-menu` starts in
+  MENU_MAIN (prints `menu: starting at main menu (...)`), relative mouse off; New Game -> skill
+  submenu (selection preselects Medium=1) -> `bqgame.load_game_skill(target, level, skill)`;
+  prints `play: new game skill=<n> (<level>)`. Scripted runs (`--play-input`, `--frames`,
+  `--menu-at`) still start in-game with no menu. New flags: `--main-menu`, `--mute`,
+  `--changelevel-to MAP --changelevel-after N` (debug). Screenshots: `/tmp/opencode/bq_mainmenu.png`
+  (`--frames 400 --main-menu`), `/tmp/opencode/bq_skill.png` (Return from main menu),
+  `/tmp/opencode/bq_pause.png`, `/tmp/opencode/bq_hud.png` (scripted 400 frames).
+- Changelevel: after `game.step`, `game.srv.take_pending_changelevel() -> Option<str>` (game's
+  `HostOps.changelevel` stores the chosen map; `qc` `changelevel` builtin calls it) or the debug hook
+  when `presented >= changelevel_after`; engine then frees play+scene GL textures
+  (`clear_play_textures(mut pr)` + scene.texture_ids), `load_play_geometry(target, map_file_for(
+  level_name_for(next)))`, `bqgame.load_game_skill(target, next_level, cur_skill)` (same skill),
+  fresh `Snapshot`, `mixer.reset(sound_data.len())`, `log_seen = 0`, `view_angles = start_view` (new
+  map spawn / `--play-look`), prints `play: changelevel -> <next_level>`. Verified with
+  `--frames 200 --changelevel-to e1m2 --changelevel-after 90`: e1m2 loads (snapshot 101 = brush 34 /
+  bsp 38 / alias 29), player log repeats, ambient loop voice active, glGetError 0.
+- Sprite frames: `sprite_frame_index(spr, re.frame) = re.frame % q1fs.Spr.frame_count(spr)` (single
+  frame indexing, image 0 of the frame; group entries not flattened). `sprite_tex` cache key is now
+  `"s<id>#<fi>"`; billboard rect/origin use the same frame index.
+- Verification (real repo, game lane's contract landed: `SoundEvent`, `srv.sounds`/`sound_data`,
+  `load_game_skill`, `take_pending_changelevel`, Snapshot armor/items/weaponframe, BspModel pickups
+  wired -> snapshot brush 29 / bsp 20 / alias 29 / placeholder 0): `--frames 400 --play-input
+  "walk=120,jump=8,fire=20"` -> `audio: opened freq=44100 channels=2 format=32784 samples=1024`,
+  `sound: events=8 started=7 voices_active=0 decoded=7 failed=0 decoded_bytes=844176
+  mixed_frames=147338 queued_bytes=589352 audio=on`, ammo 25->24, glGetError 0, 118 fps.
+  `--menu-at 30 --toggle-fullscreen-after 60` -> pause menu + 1024x768->1920x1080 still work; `--mute`
+  -> events 0, audio=muted; `--freefly`/`--demo-triangle` unchanged. Workspace: check ok, lint 0,
+  tests 166/166. Menu navigation driven with `python3-Xlib` XTest (`/tmp/opencode/bqkey.py`:
+  set_input_focus on the xwininfo window then fake_input KeyPress/KeyRelease; keys "Return", "Down",
+  "Escape"): default interactive run -> main menu -> Return -> skill -> Return -> `play: new game
+  skill=1` -> Esc -> pause -> Down Down Return -> main menu -> Down Down -> Quit, exit 0.

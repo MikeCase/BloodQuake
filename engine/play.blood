@@ -34,12 +34,59 @@ priv const PLAY_MAX_PITCH: f32 = 89.0
 priv const PLAY_DIGIT_1: u32 = 30
 priv const PLAY_DIGIT_8: u32 = 37
 
-// Deferred pause-menu actions (resolved after the SDL event loop).
+// Deferred menu actions (resolved after the SDL event loop).
 priv const ACT_NONE: u8 = 0
 priv const ACT_RESUME: u8 = 1
 priv const ACT_RESTART: u8 = 2
 priv const ACT_FULLSCREEN: u8 = 3
 priv const ACT_QUIT: u8 = 4
+priv const ACT_MAIN_MENU: u8 = 5
+priv const ACT_BACK_MAIN: u8 = 6
+priv const ACT_NEW_GAME: u8 = 7
+priv const ACT_START_SKILL: u8 = 8
+
+// Screen ids: MENU_PAUSE / MENU_MAIN / MENU_SKILL (0..2, doubles as the
+// draw_menu kind), and SCREEN_GAME for active play.
+priv const SCREEN_GAME: u8 = 4
+
+/// Enter action for menu `kind` item `sel`.
+priv fn menu_enter(kind: u8, sel: u64) -> u8 {
+    if kind == MENU_PAUSE {
+        if sel == 0 {
+            ACT_RESUME
+        } else if sel == 1 {
+            ACT_RESTART
+        } else if sel == 2 {
+            ACT_MAIN_MENU
+        } else if sel == 3 {
+            ACT_FULLSCREEN
+        } else {
+            ACT_QUIT
+        }
+    } else if kind == MENU_MAIN {
+        if sel == 0 {
+            ACT_NEW_GAME
+        } else if sel == 1 {
+            ACT_FULLSCREEN
+        } else {
+            ACT_QUIT
+        }
+    } else {
+        ACT_START_SKILL
+    }
+}
+
+/// Start view angles for a map spawn: spawn facing (Quake degrees), or the
+/// `--play-look "pitch,yaw"` override when given.
+priv fn view_from_spawn(sp: Spawn, look: Option<(f32, f32)>) -> [f32; 3] {
+    match look {
+        .Some(lk) => [lk.0, lk.1, 0.0]
+        .None => {
+            let yaw_deg = sp.yaw * 180.0 / std.f32.PI
+            [0.0, yaw_deg, 0.0]
+        }
+    }
+}
 
 /// Scripted input phases for `--play-input "walk=N,jump=N,fire=N"`, executed
 /// in that fixed order from frame 0: N frames `forwardmove=200`, then N frames
@@ -72,6 +119,42 @@ pub fn parse_play_input(s: str) -> PlayScript {
         }
     }
     sc
+}
+
+/// Quake entity angles `(pitch, yaw, roll)` for the first-person viewmodel so
+/// it is rigidly attached to the camera. GLQuake's `CalcGunAngle` sets
+/// `viewent.angles[PITCH] = -(viewangles[PITCH] + pitch)` (view.c:750-751)
+/// because `R_RotateForEntity` rotates pitch as `Ry(-angles[0])`; our
+/// `rotation_apply`/`mdl_mesh` uses the same `Rz(yaw) * Ry(-pitch) * Rx(roll)`,
+/// so the alias pitch must be the CAMERA pitch (`-quake_pitch`, the same sign
+/// flip as `Camera.at(..., -view.angles[0] * DEG_TO_RAD)`). With that,
+/// `view_matrix * R_viewmodel` is constant: model +X -> camera forward, +Z ->
+/// camera up, +Y -> camera left. Roll is 0 because the engine camera has no
+/// roll (snapshot roll is ignored by the camera).
+pub fn viewmodel_angles(view: ViewState) -> [f32; 3] {
+    [-view.angles[0], view.angles[1], 0.0]
+}
+
+/// Parse `--play-look "pitch,yaw"`: Quake view angles in degrees (pitch
+/// negative = looking up), e.g. `"-55,90"`. Returns .None if malformed.
+pub fn parse_play_look(s: str) -> Option<(f32, f32)> {
+    let parts = s.split(",")
+    if parts.len() < 2 {
+        return .None
+    }
+    let p_opt: Option<f32> = try { .Some(std.num.parse_f64(parts[0].trim())?.to_f32()) } catch {
+        std.Malformed { .. } => .None
+    }
+    let y_opt: Option<f32> = try { .Some(std.num.parse_f64(parts[1].trim())?.to_f32()) } catch {
+        std.Malformed { .. } => .None
+    }
+    let .Some(p) = p_opt else {
+        return .None
+    }
+    let .Some(y) = y_opt else {
+        return .None
+    }
+    .Some((p, y))
 }
 
 /// Keys / buttons held between SDL events during play.
@@ -171,11 +254,25 @@ priv fn alias_tex(mut pr: PlayRender, store: q1fs.ModelStore, id: q1fs.ModelId, 
     tex
 }
 
-/// Upload (or reuse) the RGBA texture for sprite `id` (frame 0, image 0).
-/// Cache key `"s<id>"`.
-priv fn sprite_tex(mut pr: PlayRender, store: q1fs.ModelStore, id: q1fs.ModelId) -> u32 needs { Gl } {
+/// Sprite frame index for an entity snapshot `frame`: wraps over the sprite's
+/// top-level frames (`frame % numframes`); image 0 of that frame is used
+/// (single-frame sprites and the first image of a grouped entry).
+pub fn sprite_frame_index(spr: q1fs.Spr, frame: u32) -> u64 {
+    let n = q1fs.Spr.frame_count(spr)
+    if n == 0 {
+        0
+    } else {
+        frame.to_u64() % n
+    }
+}
+
+/// Upload (or reuse) the RGBA texture for sprite `id`, frame `fi` (image 0).
+/// Cache key `"s<id>#<fi>"`.
+priv fn sprite_tex(mut pr: PlayRender, store: q1fs.ModelStore, id: q1fs.ModelId, fi: u64) -> u32 needs { Gl } {
     let key = "s"
     key.push(std.text.show(id.to_u64()))
+    key.push("#")
+    key.push(std.text.show(fi))
     let cached = pr.tex_cache.lookup(key)
     if cached is .Some(tex) {
         return tex
@@ -184,11 +281,11 @@ priv fn sprite_tex(mut pr: PlayRender, store: q1fs.ModelStore, id: q1fs.ModelId)
         pr.warnings += 1
         return 0
     }
-    let .Some(pixels) = q1fs.Spr.image_pixels(spr, 0, 0) else {
+    let .Some(pixels) = q1fs.Spr.image_pixels(spr, fi, 0) else {
         pr.warnings += 1
         return 0
     }
-    let .Some(dims) = q1fs.Spr.image_dims(spr, 0, 0) else {
+    let .Some(dims) = q1fs.Spr.image_dims(spr, fi, 0) else {
         pr.warnings += 1
         return 0
     }
@@ -347,16 +444,17 @@ priv fn draw_snapshot_entities(mut pr: PlayRender, store: q1fs.ModelStore, brush
                 pr.entity_alias += 1
             }
             .Sprite { .. } => {
-                let tex = sprite_tex(mut pr, store, id)
-                if tex == 0 {
-                    continue
-                }
-                let .Some(spr) = store.sprite(id) else {
+                let .Some(spr0) = store.sprite(id) else {
                     pr.warnings += 1
                     continue
                 }
-                let dims = q1fs.Spr.image_dims(spr, 0, 0)
-                let org = q1fs.Spr.image_origin(spr, 0, 0)
+                let fi = sprite_frame_index(spr0, re.frame)
+                let tex = sprite_tex(mut pr, store, id, fi)
+                if tex == 0 {
+                    continue
+                }
+                let dims = q1fs.Spr.image_dims(spr0, fi, 0)
+                let org = q1fs.Spr.image_origin(spr0, fi, 0)
                 let .Some(d) = dims else {
                     pr.warnings += 1
                     continue
@@ -407,10 +505,28 @@ priv fn draw_viewmodel(mut pr: PlayRender, store: q1fs.ModelStore, view: ViewSta
     if tex == 0 {
         return
     }
-    let mesh = mdl_mesh(mdl, vm.frame.to_i64(), view.origin, view.angles)
+    // Rigidly attached to the camera: viewent origin = eye, and the alias
+    // angles are the view angles with the pitch negated (GLQuake CalcGunAngle;
+    // see viewmodel_angles), so the weapon keeps its screen position at any
+    // look direction instead of pivoting the wrong way.
+    let vm_angles = viewmodel_angles(view)
+    let mesh = mdl_mesh(mdl, vm.frame.to_i64(), view.origin, vm_angles)
     Gl.depth_range(0.0, 0.3)
     draw_textured_mesh(tex, mesh.view_of())
     Gl.depth_range(0.0, 1.0)
+}
+
+/// Free every GL texture the play renderer uploaded (alias skins, sprite
+/// frames, standalone BSP model textures) and reset its caches. Called when a
+/// new game / restart / changelevel replaces the game's ModelStore.
+priv fn clear_play_textures(mut pr: PlayRender) needs { Gl } {
+    for ti in 0..pr.texture_ids.len() {
+        delete_texture(pr.texture_ids[ti])
+    }
+    pr.texture_ids.clear()
+    pr.tex_cache = Map.new<str, u32>()
+    pr.bsp_ids.clear()
+    pr.bsp_batches.clear()
 }
 
 /// Append any new `game.srv.log` lines to `out`; returns the new seen count.
@@ -434,25 +550,27 @@ priv fn grab_mouse() needs { Sdl } {
     }
 }
 
-priv fn menu_bool_text(b: bool) -> str {
-    if b {
-        "open"
-    } else {
+priv fn menu_open_text(screen: u8) -> str {
+    if screen == SCREEN_GAME {
         "closed"
+    } else if screen == MENU_PAUSE {
+        "pause"
+    } else if screen == MENU_MAIN {
+        "main"
+    } else {
+        "skill"
     }
 }
 
-/// Run the playable loop (`--play`). Loads map geometry + boots the game,
-/// loads the gfx.wad conchars font for the pause menu, prints startup stats,
-/// then per frame: handle SDL events (WASD/mouse/Space/LMB/1..8, F11/Alt+Enter
-/// fullscreen, Esc pause menu), unless the menu is open build Cmd from input
-/// and `game.step` + `game.fill_snapshot`, then draw world + snapshot entities
-/// + viewmodel (+ pause menu overlay) at the current drawable size, swap.
-///
-/// Pause menu (Esc while playing): relative mouse off, game frozen, overlay with
-/// Resume / Restart Map / Fullscreen / Quit (Up/Down + Enter, or Esc to resume).
-/// `--menu-at N` opens it at frame N and `--toggle-fullscreen-after N` toggles
-/// fullscreen once at frame N (printing sizes) for automated verification.
+/// Run the playable loop (`--play`). Loads map geometry, the HUD/font assets
+/// and boots the game (skill 1) via `bqgame.load_game_skill`; opens SDL queued
+/// audio and a software mixer. Screens: SCREEN_GAME (play, HUD, audio, game
+/// step) plus MENU_PAUSE (Esc), MENU_MAIN (startup main menu) and MENU_SKILL
+/// (New Game skill pick), all drawn with the conchars font over the frozen
+/// scene. Per playing frame: input -> Cmd -> `Game.step` -> snapshot -> sound
+/// events -> render world/entities/viewmodel/HUD; a pending changelevel (or
+/// the `--changelevel-after/--changelevel-to` debug hook) reloads geometry +
+/// game at the new map.
 pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> LoopStats needs { Sdl, Gl, std.sys.Fs, std.sys.Stdio } fails { q1fs.FsError, q1fs.HunkError, q1fs.BspError, q1fs.PaletteError, q1fs.WadError, q1qc.ProgsError, q1qc.VmError, std.sys.IoError, bqgame.FieldsError, bqgame.LoadError, SceneError } {
     let level = bqgame.level_name_for(opts.map)
     let map_file = bqgame.map_file_for(level)
@@ -461,11 +579,30 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
     let scene = geom.0
     let wstats = geom.1
     let palette = geom.2
-    let game = bqgame.load_game(opts.target, level)?
+    let cur_skill: i32 = 1
+    let game = bqgame.load_game_skill(opts.target, level, cur_skill)?
     let script = parse_play_input(opts.play_input)
 
-    // Pause-menu font: Quake conchars from gfx.wad (128x128 RGBA, index 0 clear).
-    let font_tex = load_conchars(game.srv.fs, palette)?
+    let look_override: Option<(f32, f32)> = if opts.look.len() > 0 {
+        match parse_play_look(opts.look) {
+            .Some(lk) => {
+                out.push_str("play-look: pitch=${lk.0} yaw=${lk.1} (Quake degrees)\n")
+                .Some(lk)
+            }
+            .None => {
+                out.push_str("warning: malformed --play-look (want \"pitch,yaw\" degrees), using spawn facing\n")
+                .None
+            }
+        }
+    } else {
+        .None
+    }
+    let start_view: [f32; 3] = view_from_spawn(scene.spawn, look_override)
+
+    // HUD + menu font from gfx.wad (conchars, sbar, num_*, anum_*, face1..5).
+    let hud = load_hud(game.srv.fs, palette)?
+    let hud_ids: Vec<u32> = []
+    hud_texture_ids(hud, mut hud_ids)
 
     let pr = PlayRender {
         palette
@@ -481,9 +618,31 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
         entity_sprite: 0
         entity_placeholder: 0
     }
-    if font_tex != 0 {
-        pr.texture_ids.push(font_tex)
+
+    // Audio: SDL queued device + software mixer (disabled by --mute or when no
+    // device opens; events are still processed/decoded unless muted).
+    let audio: AudioDevice = if opts.mute {
+        AudioDevice { device: 0, freq: 0, channels: 0, format: 0, samples: 0 }
+    } else {
+        audio_open()
     }
+    defer audio_close(audio)
+    let audio_on = audio_ready(audio)
+    if opts.mute {
+        out.push_str("audio: muted (--mute)\n")
+    } else if audio.device == 0 {
+        out.push_str("audio: unavailable (SDL_OpenAudioDevice failed: ")
+        out.push_str(sdl_error())
+        out.push_str(")\n")
+    } else if !audio_on {
+        out.push_str("audio: opened but unsupported format (freq=${audio.freq} channels=${audio.channels} format=${audio.format}); queueing disabled\n")
+    } else {
+        out.push_str("audio: opened freq=${audio.freq} channels=${audio.channels} format=${audio.format} samples=${audio.samples}\n")
+    }
+    let mixer = SoundMixer.new(if audio_on { audio.freq.to_u32() } else { AUDIO_FREQ.to_u32() })
+    let mix_buf: Vec<i16> = Vec.with_capacity(SOUND_MAX_FRAMES_PER_TICK * 2)
+    let mix_frac: f32 = 0.0
+    let queued_bytes: u64 = 0
 
     let snap = Snapshot.empty()
     game.fill_snapshot(mut snap)
@@ -497,65 +656,88 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
     out.push_str("snapshot: entities=${snap.entities.len()} brush=$start_brush bsp=$start_bsp alias=$start_alias sprite=$start_sprite placeholder=$start_ph\n")
     append_viewmodel_line(mut out, game.srv.models, snap.viewmodel)
     out.push_str("font: conchars=")
-    if font_tex != 0 {
+    if hud.font_tex != 0 {
         out.push_str("ok (128x128 RGBA from gfx.wad)\n")
     } else {
         out.push_str("missing (gfx.wad/conchars not found; menu text disabled)\n")
     }
+    out.push_str("hud: sbar=")
+    if hud.sbar_tex != 0 {
+        out.push_str("ok")
+    } else {
+        out.push_str("missing")
+    }
+    out.push_str(" nums=")
+    out.push_u64(count_nonzero10(hud.num_tex))
+    out.push_str(" anums=")
+    out.push_u64(count_nonzero10(hud.anum_tex))
+    out.push_str(" faces=")
+    out.push_u64(count_nonzero5(hud.face_tex))
+    out.push_byte('\n')
     out.push_str("play view start: x=${snap.view.origin[0]} y=${snap.view.origin[1]} z=${snap.view.origin[2]} angles=(${snap.view.angles[0]}, ${snap.view.angles[1]}, ${snap.view.angles[2]})\n")
     if opts.play_input.len() > 0 {
         out.push_str("play-input: walk=${script.walk} jump=${script.jump} fire=${script.fire}\n")
     }
     if opts.menu_at > 0 {
-        out.push_str("debug: menu opens at frame ${opts.menu_at}\n")
+        out.push_str("debug: pause menu opens at frame ${opts.menu_at}\n")
     }
     if opts.toggle_fs_after > 0 {
         out.push_str("debug: fullscreen toggles at frame ${opts.toggle_fs_after}\n")
+    }
+    if opts.changelevel_to.len() > 0 {
+        out.push_str("debug: changelevel to ${opts.changelevel_to} after frame ${opts.changelevel_after}\n")
     }
 
     let log_seen: u64 = 0
     log_seen = drain_logs(mut out, log_seen, game.srv.log.view_of())
 
+    // Screen state: SCREEN_GAME, or a MENU_* kind (pause / main / skill).
+    // Interactive runs start at the main menu; scripted/--frames runs start in
+    // game unless --main-menu forces the menu.
+    let start_in_menu = opts.main_menu || (opts.frames == 0 && opts.play_input.len() == 0 && opts.menu_at == 0)
+    let screen: u8 = if start_in_menu { MENU_MAIN } else { SCREEN_GAME }
+    let menu_sel: u64 = 0
+    let menu_mesh = Vec.with_capacity(4096)
+    if start_in_menu {
+        out.push_str("menu: starting at main menu (Enter New Game, Up/Down, Esc)\n")
+    }
+
     // Camera/mouse-look state. view_angles is what we send in Cmd (Quake
-    // pitch, yaw, roll degrees; pitch negative = looking up). Boot snapshot
-    // view angles are v_angle = 0 (PutClientInServer only sets `angles`), so
-    // start from the map's info_player_start facing; the game's first step
-    // copies Cmd.view_angles into v_angle.
-    let spawn_yaw_deg = scene.spawn.yaw * 180.0 / std.f32.PI
-    let view_angles: [f32; 3] = [0.0, spawn_yaw_deg, 0.0]
+    // pitch, yaw, roll degrees; pitch negative = looking up); Restart / New
+    // Game / changelevel reset it to the map's start view.
+    let view_angles: [f32; 3] = start_view
     let keys = PlayKeys {}
     let pending_impulse: u8 = 0
     let mouse_dx: f32 = 0.0
     let mouse_dy: f32 = 0.0
     let presented: u64 = 0
     let start_ms = Sdl.get_ticks64()
-    let relative_mouse = Sdl.set_relative_mouse_mode(1)
-    defer Sdl.set_relative_mouse_mode(0)
-    let drain = SdlEvent { bytes: [0; 56] }
-    while Sdl.poll_event(mut drain) != 0 {
+    let relative_mouse: i32 = 0
+    if screen == SCREEN_GAME {
+        relative_mouse = Sdl.set_relative_mouse_mode(1)
+        let drain = SdlEvent { bytes: [0; 56] }
+        while Sdl.poll_event(mut drain) != 0 {
+        }
     }
+    defer Sdl.set_relative_mouse_mode(0)
     let last_ms = Sdl.get_ticks64()
     let running = true
     let first_frame = true
 
-    // Pause menu / fullscreen state.
-    let menu_open = false
-    let menu_sel: u64 = 0
-    let menu_mesh = Vec.with_capacity(4096)
     let fs_toggled = false
     let fs_before_w: i32 = 0
     let fs_before_h: i32 = 0
     let fs_report_in: u64 = 0
+    let forced_change_done = false
 
     while running && !frame_done(presented, opts.frames) {
         mouse_dx = 0.0
         mouse_dy = 0.0
         let pending: u8 = ACT_NONE
 
-        // Debug hook: open the pause menu at frame N (stays open until a key
-        // closes it; automated screenshots use --frames to stop).
-        if opts.menu_at > 0 && presented == opts.menu_at && !menu_open {
-            menu_open = true
+        // Debug hook: open the pause menu at frame N while playing.
+        if opts.menu_at > 0 && presented == opts.menu_at && screen == SCREEN_GAME {
+            screen = MENU_PAUSE
             menu_sel = 0
             keys = PlayKeys {}
             pending_impulse = 0
@@ -572,30 +754,12 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
                 let repeat = event.bytes[13] != 0
                 let sc = event_u32(event, 16)
                 if event_is_fullscreen_toggle(kind, event) {
-                    // F11 / Alt+Enter toggles fullscreen in both states.
+                    // F11 / Alt+Enter toggles fullscreen in every screen.
                     pending = ACT_FULLSCREEN
-                } else if menu_open {
-                    if down && !repeat && sc == SDL_SCANCODE_ESCAPE {
-                        pending = ACT_RESUME
-                    } else if down && !repeat && sc == SDL_SCANCODE_UP {
-                        menu_sel = menu_move(menu_sel, -1)
-                    } else if down && !repeat && sc == SDL_SCANCODE_DOWN {
-                        menu_sel = menu_move(menu_sel, 1)
-                    } else if down && !repeat && (sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER) {
-                        if menu_sel == 0 {
-                            pending = ACT_RESUME
-                        } else if menu_sel == 1 {
-                            pending = ACT_RESTART
-                        } else if menu_sel == 2 {
-                            pending = ACT_FULLSCREEN
-                        } else {
-                            pending = ACT_QUIT
-                        }
-                    }
-                } else {
+                } else if screen == SCREEN_GAME {
                     // Playing: Esc pauses instead of quitting.
                     if down && !repeat && sc == SDL_SCANCODE_ESCAPE {
-                        menu_open = true
+                        screen = MENU_PAUSE
                         menu_sel = 0
                         keys = PlayKeys {}
                         pending_impulse = 0
@@ -615,42 +779,88 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
                     } else if down && !repeat && sc >= PLAY_DIGIT_1 && sc <= PLAY_DIGIT_8 {
                         pending_impulse = (sc - (PLAY_DIGIT_1 - 1)).to_u8()
                     }
+                } else {
+                    // Menu screen (pause / main / skill): Up/Down/Enter/Esc.
+                    let count = menu_count(screen)
+                    if down && !repeat && sc == SDL_SCANCODE_UP {
+                        menu_sel = menu_move(menu_sel, -1, count)
+                    } else if down && !repeat && sc == SDL_SCANCODE_DOWN {
+                        menu_sel = menu_move(menu_sel, 1, count)
+                    } else if down && !repeat && sc == SDL_SCANCODE_ESCAPE {
+                        if screen == MENU_PAUSE {
+                            pending = ACT_RESUME
+                        } else if screen == MENU_SKILL {
+                            pending = ACT_BACK_MAIN
+                        }
+                    } else if down && !repeat && (sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER) {
+                        pending = menu_enter(screen, menu_sel)
+                    }
                 }
             } else if kind == SDL_MOUSEBUTTONDOWN || kind == SDL_MOUSEBUTTONUP {
                 // SDL_MouseButtonEvent: button at byte 16 (SDL_BUTTON_LEFT = 1).
-                if !menu_open && event.bytes[16] == 1 {
+                if screen == SCREEN_GAME && event.bytes[16] == 1 {
                     keys.attack = kind == SDL_MOUSEBUTTONDOWN
                 }
             } else if kind == SDL_MOUSEMOTION {
                 // SDL_MouseMotionEvent: xrel at byte 28, yrel at byte 32 (Sint32).
-                // Ignore the startup warp and everything while the menu is open.
-                if !first_frame && !menu_open {
+                // Ignore the startup warp, menus, non-playing screens.
+                if !first_frame && screen == SCREEN_GAME {
                     mouse_dx += event_u32(event, 28).to_i32().to_f32()
                     mouse_dy += event_u32(event, 32).to_i32().to_f32()
                 }
             }
         }
 
-        // Resolve a deferred pause-menu / fullscreen action.
+        // Resolve a deferred menu action.
         if pending == ACT_RESUME {
-            menu_open = false
+            screen = SCREEN_GAME
             keys = PlayKeys {}
             grab_mouse()
             first_frame = true
             last_ms = Sdl.get_ticks64()
-        } else if pending == ACT_RESTART {
-            menu_open = false
+        } else if pending == ACT_BACK_MAIN {
+            screen = MENU_MAIN
             menu_sel = 0
-            game = bqgame.load_game(opts.target, level)?
+        } else if pending == ACT_MAIN_MENU {
+            screen = MENU_MAIN
+            menu_sel = 0
+            keys = PlayKeys {}
+            pending_impulse = 0
+            Sdl.set_relative_mouse_mode(0)
+        } else if pending == ACT_NEW_GAME {
+            screen = MENU_SKILL
+            menu_sel = 1
+        } else if pending == ACT_START_SKILL {
+            cur_skill = menu_sel.to_i32()
+            clear_play_textures(mut pr)
+            game = bqgame.load_game_skill(opts.target, level, cur_skill)?
             snap = Snapshot.empty()
             game.fill_snapshot(mut snap)
+            mixer.reset(game.srv.sound_data.len())
             log_seen = 0
-            view_angles = [0.0, spawn_yaw_deg, 0.0]
+            view_angles = start_view
             keys = PlayKeys {}
             pending_impulse = 0
             last_ms = Sdl.get_ticks64()
             grab_mouse()
             first_frame = true
+            screen = SCREEN_GAME
+            out.push_str("play: new game skill=${cur_skill} ($level)\n")
+        } else if pending == ACT_RESTART {
+            clear_play_textures(mut pr)
+            game = bqgame.load_game_skill(opts.target, level, cur_skill)?
+            snap = Snapshot.empty()
+            game.fill_snapshot(mut snap)
+            mixer.reset(game.srv.sound_data.len())
+            log_seen = 0
+            view_angles = start_view
+            keys = PlayKeys {}
+            pending_impulse = 0
+            last_ms = Sdl.get_ticks64()
+            grab_mouse()
+            first_frame = true
+            screen = SCREEN_GAME
+            menu_sel = 0
             out.push_str("play: map restarted ($level)\n")
         } else if pending == ACT_FULLSCREEN {
             toggle_fullscreen(window)
@@ -683,7 +893,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
         let dt = std.f32.clamp(raw_dt, 0.001, 0.1)
         last_ms = now_ms
 
-        if !menu_open {
+        if screen == SCREEN_GAME {
             // Mouse look in Quake convention: mouse up (dy < 0) looks up
             // (pitch decreases); mouse right (dx > 0) turns right (yaw decreases).
             view_angles[0] = std.f32.clamp(view_angles[0] + mouse_dy * PLAY_LOOK_DEG_PER_PX, -PLAY_MAX_PITCH, PLAY_MAX_PITCH)
@@ -694,6 +904,62 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
             game.step(dt, cmd)
             game.fill_snapshot(mut snap)
             log_seen = drain_logs(mut out, log_seen, game.srv.log.view_of())
+
+            // Sound: this frame's events -> voices -> mixed chunk -> SDL queue.
+            if !opts.mute {
+                mixer.play_events(game.srv.sounds.view_of(), game.srv.sound_data.view_of(), snap.view.origin, snap.view.angles[1])
+                if audio_on {
+                    let queued = Sdl.get_queued_audio_size(audio.device).to_u64()
+                    let limit = audio.freq.to_u64() * 4 * SOUND_MAX_QUEUE_MS / 1000
+                    if queued <= limit {
+                        mix_frac += dt * audio.freq.to_f32()
+                        let nf = mix_frac.to_u64()
+                        mix_frac -= nf.to_f32()
+                        let n = if nf > SOUND_MAX_FRAMES_PER_TICK { SOUND_MAX_FRAMES_PER_TICK } else { nf }
+                        if n > 0 {
+                            mixer.mix(n, mut mix_buf)
+                            let nbytes = (mix_buf.len() * 2).to_u32()
+                            let rc = Sdl.queue_audio(audio.device, mix_buf.view_of(), nbytes)
+                            if rc == 0 {
+                                queued_bytes += nbytes.to_u64()
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Map change: QC changelevel, or the debug --changelevel-after/to hook.
+            let forced = opts.changelevel_to.len() > 0 && !forced_change_done && presented >= opts.changelevel_after
+            let next_map: Option<str> = match game.srv.take_pending_changelevel() {
+                .Some(m) => .Some(m)
+                .None => if forced { .Some(opts.changelevel_to.clone()) } else { .None }
+            }
+            match next_map {
+                .Some(next_raw) => {
+                    forced_change_done = true
+                    let next_level = bqgame.level_name_for(next_raw)
+                    let next_file = bqgame.map_file_for(next_level)
+                    clear_play_textures(mut pr)
+                    for ti in 0..scene.texture_ids.len() {
+                        delete_texture(scene.texture_ids[ti])
+                    }
+                    let geom2 = load_play_geometry(opts.target, next_file)?
+                    scene = geom2.0
+                    level = next_level.clone()
+                    game = bqgame.load_game_skill(opts.target, next_level, cur_skill)?
+                    snap = Snapshot.empty()
+                    game.fill_snapshot(mut snap)
+                    mixer.reset(game.srv.sound_data.len())
+                    log_seen = 0
+                    start_view = view_from_spawn(scene.spawn, look_override)
+                    view_angles = start_view
+                    keys = PlayKeys {}
+                    pending_impulse = 0
+                    last_ms = Sdl.get_ticks64()
+                    out.push_str("play: changelevel -> $next_level\n")
+                }
+                .None => {}
+            }
         }
 
         let (screen_w, screen_h) = window_drawable_size(window)
@@ -709,8 +975,11 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
         }
         draw_snapshot_entities(mut pr, game.srv.models, scene.brush_meshes.view_of(), snap.entities.view_of(), camera)
         draw_viewmodel(mut pr, game.srv.models, snap.view, snap.viewmodel)
-        if menu_open {
-            draw_pause_menu(font_tex, menu_sel, screen_w, screen_h, mut menu_mesh)
+        if screen == SCREEN_GAME || screen == MENU_PAUSE {
+            draw_hud(hud, snap.health, snap.armor, snap.currentammo, screen_w, screen_h)
+        }
+        if screen != SCREEN_GAME {
+            draw_menu(hud.font_tex, screen, menu_sel, screen_w, screen_h, mut menu_mesh)
         }
         Sdl.gl_swap_window(window)
         presented += 1
@@ -719,11 +988,21 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
 
     let (end_brush, end_bsp, end_alias, end_sprite, end_ph) = snapshot_counts(game.srv.models, snap.entities.view_of())
     let (de_w, de_h) = window_drawable_size(window)
-    out.push_str("play window end: drawable=${de_w}x${de_h} fullscreen=${fullscreen_text(window_is_fullscreen(window))} menu=${menu_bool_text(menu_open)}\n")
+    out.push_str("play window end: drawable=${de_w}x${de_h} fullscreen=${fullscreen_text(window_is_fullscreen(window))} menu=${menu_open_text(screen)}\n")
     out.push_str("play view end: x=${snap.view.origin[0]} y=${snap.view.origin[1]} z=${snap.view.origin[2]} angles=(${snap.view.angles[0]}, ${snap.view.angles[1]}, ${snap.view.angles[2]})\n")
-    out.push_str("play end: health=${snap.health} ammo=${snap.currentammo} weapon=${snap.weapon} time=${snap.time} faulted=${faulted_text(game.srv.faulted)}\n")
+    out.push_str("play end: health=${snap.health} armor=${snap.armor} ammo=${snap.currentammo} weapon=${snap.weapon} time=${snap.time} faulted=${faulted_text(game.srv.faulted)}\n")
     out.push_str("play snapshot end: entities=${snap.entities.len()} brush=$end_brush bsp=$end_bsp alias=$end_alias sprite=$end_sprite placeholder=$end_ph\n")
     out.push_str("play drawn: last-frame brush=${pr.entity_brush} bsp=${pr.entity_bsp} alias=${pr.entity_alias} sprite=${pr.entity_sprite} placeholder=${pr.entity_placeholder} warnings=${pr.warnings}\n")
+    let audio_label = if opts.mute {
+        "muted"
+    } else if audio_on {
+        "on"
+    } else if audio.device != 0 {
+        "format-mismatch"
+    } else {
+        "unavailable"
+    }
+    out.push_str("sound: events=${mixer.events} started=${mixer.started} voices_active=${mixer.voices_active} decoded=${mixer.decoded_ok} failed=${mixer.decoded_fail} decoded_bytes=${mixer.decoded_bytes} mixed_frames=${mixer.mixed_frames} queued_bytes=$queued_bytes audio=$audio_label\n")
 
     let tex_count = scene.texture_ids.len()
     for ti in 0..tex_count {
@@ -733,12 +1012,35 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
     for ti in 0..play_tex_count {
         delete_texture(pr.texture_ids[ti])
     }
+    for ti in 0..hud_ids.len() {
+        delete_texture(hud_ids[ti])
+    }
     LoopStats {
         presented
         elapsed_ms: Sdl.get_ticks64() - start_ms
         gl_error: Gl.get_error()
         relative_mouse
     }
+}
+
+priv fn count_nonzero10(xs: [u32; 10]) -> u64 {
+    let n: u64 = 0
+    for i in 0..10u64 {
+        if xs[i] != 0 {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn count_nonzero5(xs: [u32; 5]) -> u64 {
+    let n: u64 = 0
+    for i in 0..5u64 {
+        if xs[i] != 0 {
+            n += 1
+        }
+    }
+    n
 }
 
 priv fn faulted_text(f: bool) -> str {
@@ -782,4 +1084,46 @@ test "play_input_script" {
     let cmd_after = build_play_cmd(none, a, 200, view, 0)
     assert cmd_after.buttons == 0 && cmd_after.forwardmove == 0.0
     assert cmd_fire.view_angles[1] == 90.0
+}
+
+test "viewmodel_attach" {
+    // For any view direction the viewmodel's world rotation (built from
+    // viewmodel_angles via rotation_apply, exactly as mdl_mesh does) must map
+    // model +X to camera forward, +Z to camera up and +Y to -right. Then
+    // view_matrix * R is the same constant matrix for every look direction.
+    let cases: Vec<[f32; 3]> = [[0.0, 90.0, 0.0], [-55.0, 90.0, 0.0], [55.0, 90.0, 0.0], [-80.0, 200.0, 0.0], [30.0, -40.0, 0.0]]
+    for ci in 0..cases.len() {
+        let q = cases[ci]
+        let view = ViewState { origin: [10.0, 20.0, 30.0], angles: q }
+        let cam = Camera.at(0.0, 0.0, 0.0, q[1] * DEG_TO_RAD, -q[0] * DEG_TO_RAD)
+        let (fx, fy, fz) = camera_forward(cam)
+        let (rx, ry, rz) = camera_right(cam)
+        let (ux, uy, uz) = camera_up(cam)
+        let a = viewmodel_angles(view)
+        let (xx, xy, xz) = rotation_apply(a, 1.0, 0.0, 0.0)
+        let (yx, yy, yz) = rotation_apply(a, 0.0, 1.0, 0.0)
+        let (zx, zy, zz) = rotation_apply(a, 0.0, 0.0, 1.0)
+        assert near(xx, fx) && near(xy, fy) && near(xz, fz)
+        assert near(zx, ux) && near(zy, uy) && near(zz, uz)
+        assert near(yx, -rx) && near(yy, -ry) && near(yz, -rz)
+    }
+    // The old bug: passing raw view.angles at pitch -55 (looking up) tilted
+    // model +X the wrong way: its world z was the negative of the camera
+    // forward's z (Ry(-q) vs the required Ry(+q) = Ry(-camera_pitch)).
+    let q_up: [f32; 3] = [-55.0, 90.0, 0.0]
+    let cam_up = Camera.at(0.0, 0.0, 0.0, q_up[1] * DEG_TO_RAD, -q_up[0] * DEG_TO_RAD)
+    let (_, _, fz_up) = camera_forward(cam_up)
+    let (_, _, bug_z) = rotation_apply(q_up, 1.0, 0.0, 0.0)
+    let fixed = viewmodel_angles(ViewState { origin: [0.0, 0.0, 0.0], angles: q_up })
+    let (_, _, fix_z) = rotation_apply(fixed, 1.0, 0.0, 0.0)
+    assert fz_up > 0.0 && near(fix_z, fz_up) && near(bug_z, -fz_up)
+}
+
+test "play_look_parse" {
+    let a = parse_play_look("-55,90")
+    assert a is .Some(v) && v.0 == -55.0 && v.1 == 90.0
+    let b = parse_play_look("55, 90")
+    assert b is .Some(v) && v.0 == 55.0 && v.1 == 90.0
+    assert parse_play_look("garbage") is .None
+    assert parse_play_look("10") is .None
 }

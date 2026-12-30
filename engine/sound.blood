@@ -1,0 +1,616 @@
+// Copyright (C) 1996-1997 Id Software, Inc.
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License
+// as published by the Free Software Foundation; either version 2
+// of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+//
+// See the GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program; if not, write to the Free Software
+// Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+//
+// R5 sound: SDL2 queued audio (SDL_QueueAudio, no callback thread) + software
+// mixer in Blood. The game emits SoundEvents per frame (`game.srv.sounds`) with
+// raw WAV bytes in `game.srv.sound_data`; this module decodes them to stereo
+// S16 at the device rate, mixes up to SOUND_MAX_VOICES voices (one-shots with
+// distance/pan gain, looping ambient voices) and queues the chunk each tick.
+
+namespace bqengine
+
+/// Maximum simultaneous voices (one-shot + looping ambient).
+pub const SOUND_MAX_VOICES: u64 = 24
+/// Upper bound on output frames mixed per tick.
+pub const SOUND_MAX_FRAMES_PER_TICK: u64 = 4096
+/// Audio requested from SDL: S16 system-endian stereo at 44.1 kHz.
+pub const AUDIO_FREQ: i32 = 44100
+/// Quake unit range per attenuation unit (atten 1 => 1000 units, the engine's
+/// approximation of Quake's 1/atten falloff distance).
+pub const SOUND_RANGE_PER_ATTEN: f32 = 1000.0
+/// Don't queue more than this many milliseconds ahead of the device.
+pub const SOUND_MAX_QUEUE_MS: u64 = 150
+
+/// One decoded sample: stereo interleaved S16 at the mixer frequency.
+pub struct SoundClip {
+    pub frames: u64
+    pub data: Vec<i16>
+}
+
+/// One mixer voice.
+@derive(Copy) priv struct Voice {
+    clip: u64 = 0
+    pos: u64 = 0
+    gain_l: f32 = 0.0
+    gain_r: f32 = 0.0
+    playing: bool = false
+    looping: bool = false
+    ambient: bool = false
+    sound: u32 = 0
+    ent: u32 = 0
+    channel: u32 = 0
+}
+
+/// Software mixer state: decoded clip cache keyed by sound_precache index,
+/// fixed voice pool, counters for the run summary.
+pub struct SoundMixer {
+    pub freq: u32
+    clips: Vec<SoundClip>
+    decoded: Vec<u8>
+    voices: Vec<Voice>
+    steal: u64
+    pub events: u64
+    pub started: u64
+    pub decoded_ok: u64
+    pub decoded_fail: u64
+    pub decoded_bytes: u64
+    pub mixed_frames: u64
+    pub voices_active: u64
+}
+
+pub fn SoundMixer.new(freq: u32) -> SoundMixer {
+    let voices: Vec<Voice> = Vec.with_capacity(SOUND_MAX_VOICES)
+    for _ in 0..SOUND_MAX_VOICES {
+        voices.push(Voice {})
+    }
+    SoundMixer {
+        freq
+        clips: []
+        decoded: []
+        voices
+        steal: 0
+        events: 0
+        started: 0
+        decoded_ok: 0
+        decoded_fail: 0
+        decoded_bytes: 0
+        mixed_frames: 0
+        voices_active: 0
+    }
+}
+
+/// Forget decoded clips and stop all voices (new game / restart / map change).
+pub fn SoundMixer.reset(mut m: SoundMixer, sound_count: u64) {
+    m.clips.clear()
+    m.decoded.clear()
+    for _ in 0..sound_count {
+        m.clips.push(SoundClip { frames: 0, data: [] })
+        m.decoded.push(0)
+    }
+    for v in mut m.voices {
+        v.playing = false
+        v.pos = 0
+    }
+    m.steal = 0
+}
+
+/// Pick a free voice slot, else round-robin steal the next one.
+priv fn SoundMixer.alloc_voice(mut m: SoundMixer) -> u64 {
+    for vi in 0..m.voices.len() {
+        if !m.voices[vi].playing {
+            return vi
+        }
+    }
+    let s = m.steal % m.voices.len()
+    m.steal += 1
+    s
+}
+
+//=============================================================================
+// WAV decoding
+//=============================================================================
+
+priv fn snd_tag_eq(bytes: [u8], at: u64, tag: str) -> bool {
+    if at + 4 > bytes.len() || tag.len() != 4 {
+        return false
+    }
+    bytes[at] == tag.byte(0) && bytes[at + 1] == tag.byte(1) && bytes[at + 2] == tag.byte(2) && bytes[at + 3] == tag.byte(3)
+}
+
+priv fn snd_u16(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32() | (bytes[at + 1].to_u32() << 8)
+}
+
+priv fn snd_u32(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32() | (bytes[at + 1].to_u32() << 8) | (bytes[at + 2].to_u32() << 16) | (bytes[at + 3].to_u32() << 24)
+}
+
+/// One raw sample as an f32 in i16 range (-32768..32767).
+priv fn snd_sample(bytes: [u8], base: u64, bits: u32, channel: u32) -> f32 {
+    if bits == 8 {
+        let b = bytes[base + channel.to_u64()].to_f32()
+        (b - 128.0) * 256.0
+    } else {
+        let at = base + channel.to_u64() * 2
+        snd_u16(bytes, at).to_i16().to_f32()
+    }
+}
+
+/// Decode PCM WAV bytes to stereo interleaved S16 frames at `out_freq`
+/// (linear resampling; mono duplicated to both channels; 8-bit unsigned ->
+/// i16; 16-bit signed LE kept). Unknown chunks are skipped; format tag other
+/// than 1 (PCM), bits other than 8/16, or missing fmt/data yields an empty
+/// clip (`frames == 0`).
+pub fn decode_wav(bytes: [u8], out_freq: u32) -> SoundClip {
+    let empty = SoundClip { frames: 0, data: [] }
+    if bytes.len() < 12 || out_freq == 0 {
+        return empty
+    }
+    if !snd_tag_eq(bytes, 0, "RIFF") || !snd_tag_eq(bytes, 8, "WAVE") {
+        return empty
+    }
+    let fmt_tag: u32 = 0
+    let channels: u32 = 0
+    let rate: u32 = 0
+    let bits: u32 = 0
+    let data_off: u64 = 0
+    let data_len: u64 = 0
+    let have_data = false
+    let pos: u64 = 12
+    let len = bytes.len()
+    while pos + 8 <= len {
+        let size = snd_u32(bytes, pos + 4).to_u64()
+        let body = pos + 8
+        if snd_tag_eq(bytes, pos, "fmt ") && size >= 16 && body + 16 <= len {
+            fmt_tag = snd_u16(bytes, body)
+            channels = snd_u16(bytes, body + 2)
+            rate = snd_u32(bytes, body + 4)
+            bits = snd_u16(bytes, body + 14)
+        } else if snd_tag_eq(bytes, pos, "data") {
+            let avail = len - body
+            data_off = body
+            data_len = if size > avail { avail } else { size }
+            have_data = true
+        }
+        // Chunks are word-aligned (odd sizes carry one pad byte); guard overflow.
+        let step = size + (size & 1)
+        if step > len - pos {
+            break
+        }
+        pos += 8 + step
+    }
+    if !have_data || fmt_tag != 1 || data_len == 0 || channels == 0 || rate == 0 || (bits != 8 && bits != 16) {
+        return empty
+    }
+    let bps: u64 = if bits == 8 { 1 } else { 2 }
+    let frame_bytes = channels.to_u64() * bps
+    let src_frames = data_len / frame_bytes
+    if src_frames == 0 {
+        return empty
+    }
+    let out_frames = (src_frames * out_freq.to_u64() + rate.to_u64() / 2) / rate.to_u64()
+    if out_frames == 0 {
+        return empty
+    }
+    let data: Vec<i16> = Vec.with_capacity(out_frames * 2)
+    let ratio = rate.to_f64() / out_freq.to_f64()
+    let last = src_frames - 1
+    let oi: u64 = 0
+    while oi < out_frames {
+        let sp = oi.to_f64() * ratio
+        let i0 = sp.to_u64()
+        let i1 = if i0 >= last { last } else { i0 + 1 }
+        let frac = (sp - i0.to_f64()).to_f32()
+        for c in 0..2u64 {
+            let ch: u32 = if channels == 1 { 0 } else { c.to_u32() }
+            let a = snd_sample(bytes, data_off + i0 * frame_bytes, bits, ch)
+            let b = snd_sample(bytes, data_off + i1 * frame_bytes, bits, ch)
+            let v = a + (b - a) * frac
+            data.push(std.f32.clamp(v, -32768.0, 32767.0).to_i32_sat().to_i16())
+        }
+        oi += 1
+    }
+    SoundClip { frames: out_frames, data }
+}
+
+//=============================================================================
+// Spatialisation and event feeding
+//=============================================================================
+
+/// Gain pair (left, right) for a sound event heard from `listener` with Quake
+/// view yaw `yaw_deg`. Non-spatial (`attenuation <= 0`, or ambient events
+/// pass 0): gain = volume on both channels. Spatial: range = attenuation *
+/// SOUND_RANGE_PER_ATTEN, falloff = clamp(1 - dist/range, 0, 1), gain = volume
+/// * falloff^2; pan = clamp(dot(dir_to_sound, listener_right), -1, 1) with
+/// listener_right = (sin yaw, -cos yaw, 0); equal-power split
+/// l = gain * sqrt((1-pan)/2), r = gain * sqrt((1+pan)/2).
+pub fn sound_gains(volume: f32, attenuation: f32, origin: [f32; 3], listener: [f32; 3], yaw_deg: f32) -> (f32, f32) {
+    let vol = std.f32.clamp(volume, 0.0, 1.0)
+    if attenuation <= 0.0 {
+        return (vol, vol)
+    }
+    let dx = origin[0] - listener[0]
+    let dy = origin[1] - listener[1]
+    let dz = origin[2] - listener[2]
+    let dist = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+    let range = attenuation * SOUND_RANGE_PER_ATTEN
+    let falloff = std.f32.clamp(1.0 - dist / range, 0.0, 1.0)
+    let gain = vol * falloff * falloff
+    let pan: f32 = if dist > 0.001 {
+        let (sy, cy) = std.f32.sin_cos(yaw_deg * DEG_TO_RAD)
+        // listener right = (sin yaw, -cos yaw, 0)
+        let d = (dx * sy - dy * cy) / dist
+        std.f32.clamp(d, -1.0, 1.0)
+    } else {
+        0.0
+    }
+    let gl = gain * std.f32.sqrt((1.0 - pan) * 0.5)
+    let gr = gain * std.f32.sqrt((1.0 + pan) * 0.5)
+    (gl, gr)
+}
+
+/// Feed one frame of SoundEvents: decode clips lazily from `sound_data`
+/// (parallel to `sound_precache`), start one-shot voices (a new event on the
+/// same nonzero ent+channel replaces the old voice), and keep ambient events
+/// as looping voices keyed by sound index (an already-looping ambient sound is
+/// left alone).
+pub fn SoundMixer.play_events(mut m: SoundMixer, events: [SoundEvent], sound_data: [Vec<u8>], listener: [f32; 3], yaw_deg: f32) {
+    if m.clips.len() != sound_data.len() {
+        m.reset(sound_data.len())
+    }
+    for i in 0..events.len() {
+        let ev = events[i]
+        m.events += 1
+        let si = ev.sound.to_u64()
+        if si >= m.clips.len() {
+            m.decoded_fail += 1
+            continue
+        }
+        if m.decoded[si] == 0 {
+            let clip = decode_wav(sound_data[si].view_of(), m.freq)
+            if clip.frames == 0 {
+                m.decoded[si] = 2
+                m.decoded_fail += 1
+            } else {
+                m.decoded[si] = 1
+                m.decoded_ok += 1
+                m.decoded_bytes += clip.data.len() * 2
+                m.clips[si] = clip
+            }
+        }
+        if m.decoded[si] != 1 {
+            continue
+        }
+        if ev.ambient {
+            let already = false
+            for vi in 0..m.voices.len() {
+                if m.voices[vi].playing && m.voices[vi].ambient && m.voices[vi].sound == ev.sound {
+                    already = true
+                }
+            }
+            if already {
+                continue
+            }
+            let vol = std.f32.clamp(ev.volume, 0.0, 1.0)
+            let slot = m.alloc_voice()
+            m.voices[slot] = Voice {
+                clip: si
+                pos: 0
+                gain_l: vol
+                gain_r: vol
+                playing: true
+                looping: true
+                ambient: true
+                sound: ev.sound
+                ent: 0
+                channel: 0
+            }
+            m.started += 1
+            continue
+        }
+        if ev.channel != 0 && ev.ent != 0 {
+            for vi in 0..m.voices.len() {
+                if m.voices[vi].playing && !m.voices[vi].ambient && m.voices[vi].ent == ev.ent && m.voices[vi].channel == ev.channel {
+                    m.voices[vi].playing = false
+                }
+            }
+        }
+        let (gl, gr) = sound_gains(ev.volume, ev.attenuation, ev.origin, listener, yaw_deg)
+        if gl <= 0.0005 && gr <= 0.0005 {
+            continue
+        }
+        let slot = m.alloc_voice()
+        m.voices[slot] = Voice {
+            clip: si
+            pos: 0
+            gain_l: gl
+            gain_r: gr
+            playing: true
+            looping: false
+            ambient: false
+            sound: ev.sound
+            ent: ev.ent
+            channel: ev.channel
+        }
+        m.started += 1
+    }
+}
+
+/// Mix `frames` stereo S16 frames into `out` (overwritten, interleaved L,R),
+/// advancing every active voice; finished one-shots stop, looping voices wrap.
+/// Silence is emitted when no voice is active so the device keeps its cadence.
+pub fn SoundMixer.mix(mut m: SoundMixer, frames: u64, mut out: Vec<i16>) {
+    out.clear()
+    let active: Vec<u64> = []
+    for vi in 0..m.voices.len() {
+        if m.voices[vi].playing {
+            active.push(vi)
+        }
+    }
+    m.voices_active = active.len()
+    if active.len() == 0 {
+        let k: u64 = 0
+        while k < frames * 2 {
+            out.push(0)
+            k += 1
+        }
+        m.mixed_frames += frames
+        return
+    }
+    let f: u64 = 0
+    while f < frames {
+        let l: f32 = 0.0
+        let r: f32 = 0.0
+        for ai in 0..active.len() {
+            let vi = active[ai]
+            let v = m.voices[vi]
+            if !v.playing {
+                continue
+            }
+            let cf = m.clips[v.clip].frames
+            if cf == 0 {
+                m.voices[vi].playing = false
+                continue
+            }
+            if v.pos >= cf {
+                if v.looping {
+                    m.voices[vi].pos = 0
+                } else {
+                    m.voices[vi].playing = false
+                    continue
+                }
+            }
+            let p = m.voices[vi].pos
+            let sl = m.clips[v.clip].data[p * 2].to_f32()
+            let sr = m.clips[v.clip].data[p * 2 + 1].to_f32()
+            l += sl * v.gain_l
+            r += sr * v.gain_r
+            m.voices[vi].pos = p + 1
+        }
+        out.push(std.f32.clamp(l, -32768.0, 32767.0).to_i32_sat().to_i16())
+        out.push(std.f32.clamp(r, -32768.0, 32767.0).to_i32_sat().to_i16())
+        f += 1
+    }
+    m.mixed_frames += frames
+}
+
+//=============================================================================
+// SDL audio device
+//=============================================================================
+
+/// Open SDL audio for the mixer: desired S16SYS stereo 44100 Hz, 1024-frame
+/// buffer, NULL callback (SDL_QueueAudio mode), no allowed changes. Returns
+/// `device == 0` when no audio device could be opened.
+pub fn audio_open() -> AudioDevice needs { Sdl } {
+    // SDL_Init in window.blood only brings up video; audio is an on-demand
+    // subsystem (a headless/no-sound host fails here and stays silent).
+    if Sdl.init_subsystem(SDL_INIT_AUDIO) != 0 {
+        return AudioDevice { device: 0, freq: 0, channels: 0, format: 0, samples: 0 }
+    }
+    let want = SdlAudioSpec {
+        freq: AUDIO_FREQ
+        format: AUDIO_S16SYS
+        channels: 2
+        silence: 0
+        samples: 1024
+        padding: 0
+        size: 0
+        callback: 0
+        userdata: 0
+    }
+    let have = SdlAudioSpec { freq: 0, format: 0, channels: 0, silence: 0, samples: 0, padding: 0, size: 0, callback: 0, userdata: 0 }
+    let dev = Sdl.open_audio_device(.None, 0, want, mut have, 0)
+    if dev == 0 {
+        return AudioDevice { device: 0, freq: 0, channels: 0, format: 0, samples: 0 }
+    }
+    Sdl.pause_audio_device(dev, 0)
+    AudioDevice {
+        device: dev
+        freq: have.freq
+        channels: have.channels.to_i32()
+        format: have.format.to_i32()
+        samples: have.samples.to_i32()
+    }
+}
+
+/// True when `d` is an open device in the mixer's format (S16SYS stereo).
+pub fn audio_ready(d: AudioDevice) -> bool {
+    d.device != 0 && d.format == AUDIO_S16SYS.to_i32() && d.channels == 2 && d.freq > 0
+}
+
+/// Close the device (0 is a no-op).
+pub fn audio_close(d: AudioDevice) needs { Sdl } {
+    if d.device != 0 {
+        Sdl.close_audio_device(d.device)
+    }
+}
+
+//=============================================================================
+// Tests
+//=============================================================================
+
+priv fn wav_bytes(channels: u16, rate: u32, bits: u16, samples: [u8]) -> Vec<u8> {
+    let b: Vec<u8> = []
+    // RIFF header
+    for c in 0..4u64 {
+        b.push("RIFF".byte(c))
+    }
+    // RIFF size (unused, little-endian u32)
+    b.push(0)
+    b.push(0)
+    b.push(0)
+    b.push(0)
+    for c in 0..4u64 {
+        b.push("WAVE".byte(c))
+    }
+    // extra LIST chunk to be skipped
+    for c in 0..4u64 {
+        b.push("LIST".byte(c))
+    }
+    b.push(4)
+    b.push(0)
+    b.push(0)
+    b.push(0)
+    b.push(1)
+    b.push(2)
+    b.push(3)
+    b.push(4)
+    // fmt chunk (16 bytes)
+    for c in 0..4u64 {
+        b.push("fmt ".byte(c))
+    }
+    b.push(16)
+    b.push(0)
+    b.push(0)
+    b.push(0)
+    b.push(1) // PCM
+    b.push(0)
+    b.push(channels.to_u8())
+    b.push(0)
+    b.push((rate & 255).to_u8())
+    b.push((rate >> 8).to_u8())
+    b.push(0)
+    b.push(0)
+    let byte_rate = rate * channels.to_u32() * (bits.to_u32() / 8)
+    b.push((byte_rate & 255).to_u8())
+    b.push(((byte_rate >> 8) & 255).to_u8())
+    b.push(((byte_rate >> 16) & 255).to_u8())
+    b.push(((byte_rate >> 24) & 255).to_u8())
+    let align = channels * (bits / 8)
+    b.push((align & 255).to_u8())
+    b.push(0)
+    b.push(bits.to_u8())
+    b.push(0)
+    // data chunk
+    for c in 0..4u64 {
+        b.push("data".byte(c))
+    }
+    let n = samples.len().to_u32()
+    b.push((n & 255).to_u8())
+    b.push(((n >> 8) & 255).to_u8())
+    b.push(((n >> 16) & 255).to_u8())
+    b.push(((n >> 24) & 255).to_u8())
+    for i in 0..samples.len() {
+        b.push(samples[i])
+    }
+    b
+}
+
+test "wav_decode" {
+    // 8-bit unsigned mono at 22050 Hz -> stereo S16 at 44100 Hz (2x resample).
+    let s8: Vec<u8> = [128, 128, 255, 0]
+    let w8 = wav_bytes(1, 22050, 8, s8.view_of())
+    let c8 = decode_wav(w8.view_of(), 44100)
+    assert c8.frames == 8 // 4 source frames at 2x
+    assert c8.data.len() == 16 // stereo
+    assert c8.data[0] == 0 && c8.data[1] == 0 // 128 -> 0
+    // Last source frame (0 -> -128*256 = -32768) lands at the last output frame.
+    assert c8.data[14] < -32000 && c8.data[15] < -32000
+    // Left/right identical for mono.
+    assert c8.data[10] == c8.data[11]
+
+    // 16-bit signed stereo at 44100 -> no resample, channels preserved.
+    let s16: Vec<u8> = [0x10, 0x00, 0xF0, 0xFF, 0x00, 0x40, 0x00, 0xC0]
+    let w16 = wav_bytes(2, 44100, 16, s16.view_of())
+    let c16 = decode_wav(w16.view_of(), 44100)
+    assert c16.frames == 2 && c16.data.len() == 4
+    assert c16.data[0] == 16 && c16.data[1] == -16
+    assert c16.data[2] == 16384 && c16.data[3] == -16384
+
+    // Malformed input -> empty clip, no trap.
+    let junk: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+    assert decode_wav(junk.view_of(), 44100).frames == 0
+    assert decode_wav([], 44100).frames == 0
+    // Unsupported bit depth (24) -> empty.
+    let w24 = wav_bytes(1, 22050, 24, s8.view_of())
+    assert decode_wav(w24.view_of(), 44100).frames == 0
+}
+
+test "sound_gains_pan_falloff" {
+    // Non-spatial: gain = volume both channels.
+    let (l, r) = sound_gains(0.8, 0.0, [9999.0, 0.0, 0.0], [0.0, 0.0, 0.0], 0.0)
+    assert near(l, 0.8) && near(r, 0.8)
+    // At the listener: full gain, centre pan (equal-power 0.707 each).
+    let (l2, r2) = sound_gains(1.0, 1.0, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 90.0)
+    assert near(l2, 0.7071) && near(r2, 0.7071)
+    // Half range: falloff 0.5 -> gain 0.25.
+    let (l3, r3) = sound_gains(1.0, 1.0, [500.0, 0.0, 0.0], [0.0, 0.0, 0.0], 0.0)
+    assert near(l3, 0.25 * 0.7071) && near(r3, 0.25 * 0.7071)
+    // Beyond range: silence.
+    let (l4, r4) = sound_gains(1.0, 1.0, [2000.0, 0.0, 0.0], [0.0, 0.0, 0.0], 0.0)
+    assert l4 == 0.0 && r4 == 0.0
+    // Pan: listener yaw 0 looks +X, right = -Y. Sound at (100,-100) sits to
+    // the front-right: pan = 0.707, right louder than left.
+    let (l5, r5) = sound_gains(1.0, 1.0, [100.0, -100.0, 0.0], [0.0, 0.0, 0.0], 0.0)
+    assert r5 > l5 && l5 > 0.0 && r5 > 0.6
+    // Sound straight right: pan = +1 -> left 0, right = gain.
+    let (l6, r6) = sound_gains(1.0, 1.0, [0.0, -100.0, 0.0], [0.0, 0.0, 0.0], 0.0)
+    assert near(l6, 0.0) && r6 > 0.7
+    // Sound straight left at yaw 90 (right = +X): +X is right, so -X is left.
+    let (l7, r7) = sound_gains(1.0, 1.0, [-100.0, 0.0, 0.0], [0.0, 0.0, 0.0], 90.0)
+    assert l7 > 0.7 && near(r7, 0.0)
+}
+
+test "mixer_voices" {
+    let m = SoundMixer.new(44100)
+    // 1 source sound: 16-bit stereo 44100 Hz, 4 constant frames.
+    let s16: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let wav = wav_bytes(2, 44100, 16, s16.view_of())
+    let wav_len = wav.len()
+    let sound_data: Vec<Vec<u8>> = [wav]
+    // One-shot event.
+    let ev = SoundEvent { sound: 0, origin: [0.0, 0.0, 0.0], volume: 1.0, attenuation: 0.0, ambient: false, channel: 0, ent: 0 }
+    m.play_events([ev], sound_data.view_of(), [0.0, 0.0, 0.0], 0.0)
+    assert m.events == 1 && m.started == 1 && m.decoded_ok == 1 && m.decoded_bytes == 16 && wav_len > 0
+    let out: Vec<i16> = []
+    m.mix(10, mut out)
+    assert out.len() == 20 && m.voices_active == 1
+    // After 4 frames the one-shot is done and silence follows.
+    m.mix(2, mut out)
+    assert out.len() == 4 && out[0] == 0 && out[1] == 0 && m.voices_active == 0
+    // Ambient event loops and is not duplicated while already looping.
+    let amb = SoundEvent { sound: 0, origin: [0.0, 0.0, 0.0], volume: 0.5, attenuation: 1.0, ambient: true, channel: 0, ent: 0 }
+    m.play_events([amb], sound_data.view_of(), [0.0, 0.0, 0.0], 0.0)
+    m.play_events([amb], sound_data.view_of(), [0.0, 0.0, 0.0], 0.0)
+    assert m.started == 2 && m.events == 3
+    m.mix(9, mut out)
+    assert m.voices_active == 1
+    // Unknown sound index is counted but not fatal.
+    let bad = SoundEvent { sound: 9, origin: [0.0, 0.0, 0.0], volume: 1.0, attenuation: 0.0, ambient: false, channel: 0, ent: 0 }
+    m.play_events([bad], sound_data.view_of(), [0.0, 0.0, 0.0], 0.0)
+    assert m.decoded_fail == 1
+}

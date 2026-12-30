@@ -27,7 +27,7 @@ with WASD + mouse from `e1m1.bsp` in the user's PAK0.
 | R4 models | done — MDL/sprite/submodel rendering via ModelStore + snapshot |
 | R5 game | done — QuakeC VM, spawn, entity physics, touch/think, movers, monsters step |
 | R6 player | done — input, movement, jump, weapons fire, triggers/doors; `--play` |
-| R7 polish | todo — HUD, sound, entity-vs-entity hit/aim, pickup boxes, map change, interpolation |
+| R7 polish | mostly done — HUD, sound, pickups, map change, menus; left: temp-entity fx/particles, interpolation/bob, music, save/load, console, multiplayer |
 
 ## Pilot scope
 
@@ -53,21 +53,22 @@ blood build
 ./bqengine "$HOME/nvme1/SteamLibrary/steamapps/common/Quake/id1"
 ```
 
-Default with a target is the playable game:
+Default with a target is the playable game — it starts at the main menu (New Game → skill):
 
 ```bash
 ./bqengine "$HOME/nvme1/SteamLibrary/steamapps/common/Quake/id1"
 ```
 
-WASD, mouse look, Shift run, Space jump, LMB fire, 1–8 weapon impulse, Esc quits.
-`--play-input "walk=120,jump=8,fire=20"` / `--frames N` are for automated checks.
+WASD, mouse look, Shift run, Space jump, LMB fire, 1–8 weapon impulse, F11/Alt+Enter fullscreen,
+Esc pause menu (Resume / Restart Map / Fullscreen / Main Menu / Quit). HUD with sbar face, health,
+armor, ammo and crosshair; SDL audio mixer for sounds and ambient loops; map change on exits.
+`--play-input "walk=120,jump=8,fire=20"` / `--frames N` skip the menu for automated checks.
 
 Noclip world viewer (no weapons, no game logic): `bqengine <id1-dir|pak> --freefly [--map e1m1] [--spawn x,y,z,yaw_deg]`.
 
-Known gaps in play mode: no HUD/crosshair/sound; entities don't hit entities (hitscan and monster
-damage need bbox clipping), so monsters walk around but can't hurt you and you can't hurt them;
-`maps/b_*.bsp` pickup boxes are placeholders (invisible); no map change, save/load, weapon bob/idle
-or entity interpolation; triggers are invisible (modelindex 0) as in Quake.
+Known gaps in play mode: temp-entity effects/particles and dlights not rendered; no frame
+interpolation between QC animation frames, no weapon bob/view kick; no music/save/load/console;
+menus are minimal (New Game + skill, Fullscreen, Quit; no options/multiplayer); single-player only.
 
 ## License
 
