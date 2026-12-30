@@ -53,12 +53,16 @@ blood build
 ./bqengine "$HOME/nvme1/SteamLibrary/steamapps/common/Quake/id1"
 ```
 
-Free-fly world viewer: `bqengine <id1-dir|pak> [--map e1m1] [--spawn x,y,z,yaw_deg] [--frames N] [--novsync]`
-— WASD, mouse look, Space/Ctrl up/down, Shift fast, Esc quits.
+Default with a target is the playable game:
 
-Playable: `bqengine <id1-dir|pak> --play [--map e1m1] [--play-input "walk=120,jump=8,fire=20"]`
-— WASD, mouse look, Shift run, Space jump, LMB fire, 1–8 weapon impulse, Esc quits. Scripted
-`--play-input` phases are for automated checks.
+```bash
+./bqengine "$HOME/nvme1/SteamLibrary/steamapps/common/Quake/id1"
+```
+
+WASD, mouse look, Shift run, Space jump, LMB fire, 1–8 weapon impulse, Esc quits.
+`--play-input "walk=120,jump=8,fire=20"` / `--frames N` are for automated checks.
+
+Noclip world viewer (no weapons, no game logic): `bqengine <id1-dir|pak> --freefly [--map e1m1] [--spawn x,y,z,yaw_deg]`.
 
 Known gaps in play mode: no HUD/crosshair/sound; entities don't hit entities (hitscan and monster
 damage need bbox clipping), so monsters walk around but can't hurt you and you can't hurt them;

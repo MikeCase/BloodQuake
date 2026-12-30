@@ -58,7 +58,7 @@ pub const HEIGHT: i32 = 768
 pub const DEFAULT_FRAMES: u64 = 0
 
 /// Usage text printed for `--help` or a missing id1 target.
-pub const USAGE: str = "usage: bqengine <id1-dir|pak> --play [--map e1m1] [--frames N] [--novsync] [--play-input \"walk=N,jump=N,fire=N\"]\n       bqengine <id1-dir|pak> [--map e1m1] [--frames N] [--novsync] [--spawn x,y,z,yaw]\n       bqengine [--demo-3d | --demo-triangle] [--frames N] [--novsync] [--demo-grid N]\n  --play       playable loop against the QuakeC game (needs an id1 dir or pak)\n  --play-input scripted input for automated checks, fixed order: walk frames (forwardmove=200),\n               jump frames (jump button), fire frames (attack button); e.g. \"walk=120,jump=8,fire=20\"\n  --frames N   quit after N frames (default: run until Esc or window close)\n  play controls: WASD move, mouse look, Space jump, LMB fire/use, 1..8 impulse, Shift run, Esc quit\n  free-fly controls: WASD move, mouse look, Space/Ctrl up/down, Shift fast, Esc quit\n"
+pub const USAGE: str = "usage: bqengine <id1-dir|pak> [--map e1m1] [--frames N] [--novsync] [--play-input \"walk=N,jump=N,fire=N\"]\n       bqengine <id1-dir|pak> --freefly [--map e1m1] [--spawn x,y,z,yaw] [--frames N] [--novsync]\n       bqengine [--demo-3d | --demo-triangle] [--frames N] [--novsync] [--demo-grid N]\n  <id1-dir|pak> plays Quake (QuakeC game + player) by default\n  --freefly    noclip world viewer instead of playing (no weapons, no game logic)\n  --play       explicit form of the default playable mode\n  --play-input scripted input for automated checks, fixed order: walk frames (forwardmove=200),\n               jump frames (jump button), fire frames (attack button); e.g. \"walk=120,jump=8,fire=20\"\n  --frames N   quit after N frames (default: run until Esc or window close)\n  play controls: WASD move, mouse look, Space jump, LMB fire/use, 1..8 impulse, Shift run, Esc quit\n  free-fly controls: WASD move, mouse look, Space/Ctrl up/down, Shift fast, Esc quit\n"
 
 // SDL2 constants (SDL_init.h / SDL_video.h / SDL_events.h / SDL_keycode.h / SDL_scancode.h).
 priv const SDL_INIT_VIDEO: u32 = 0x20
@@ -92,7 +92,7 @@ priv const FLY_FAST_SPEED: f32 = 960.0
 @derive(Copy, Eq) pub enum DemoMode { Demo3d, Triangle, World, Play }
 
 /// Parsed command-line options. `target` is an id1 directory or a `.pak` file
-/// (non-empty selects World mode unless a `--demo-*` flag overrides it).
+/// (non-empty selects Play mode unless `--freefly` or a `--demo-*` flag overrides it).
 /// Not `@derive(Copy)` because it holds `str` fields.
 pub struct Options {
     pub frames: u64 = DEFAULT_FRAMES
@@ -131,6 +131,10 @@ pub fn parse_options(args: [str]) -> Options {
         } else if a == "--play" {
             opts.play = true
             i += 1
+        } else if a == "--freefly" {
+            opts.mode = .World
+            explicit_mode = true
+            i += 1
         } else if a == "--play-input" && i + 1 < args.len() {
             opts.play_input = args[i + 1].clone()
             i += 2
@@ -160,7 +164,7 @@ pub fn parse_options(args: [str]) -> Options {
     if opts.play {
         opts.mode = .Play
     } else if opts.target.len() > 0 && !explicit_mode {
-        opts.mode = .World
+        opts.mode = .Play
     }
     opts
 }
@@ -613,10 +617,13 @@ test "options_args" {
     assert parse_options(e.view_of()).grid == 64
     let f: Vec<str> = ["id1", "--map", "e1m2", "--frames", "5"]
     let of = parse_options(f.view_of())
-    assert of.mode is .World && of.frames == 5 && of.target == "id1" && of.map == "e1m2"
+    assert of.mode is .Play && of.frames == 5 && of.target == "id1" && of.map == "e1m2"
     let g: Vec<str> = ["id1/PAK0.PAK"]
     let og = parse_options(g.view_of())
-    assert og.mode is .World && og.target == "id1/PAK0.PAK" && og.map == "e1m1"
+    assert og.mode is .Play && og.target == "id1/PAK0.PAK" && og.map == "e1m1"
+    let q: Vec<str> = ["id1", "--freefly"]
+    let oq = parse_options(q.view_of())
+    assert oq.mode is .World && oq.target == "id1"
     let h: Vec<str> = ["--help"]
     assert parse_options(h.view_of()).help
     let k: Vec<str> = ["id1", "--demo-triangle"]
