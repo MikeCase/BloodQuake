@@ -1,4 +1,5 @@
 Package {
     name: "q1fs"
     version: "0.1.0"
+    entry: "q1fs.main"
 }

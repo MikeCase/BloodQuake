@@ -1,0 +1,172 @@
+// BloodQuake pilot demo: load Quake paks (or a single pak) from a path and
+// show the gfx.wad lump table through the Blood WAD2 loader.
+
+namespace q1fs
+
+const DEMO_USAGE: str = "usage: blood run q1fs.main -- <id1-dir|file.pak>\n"
+
+priv fn demo_join(dir: str, leaf: str) -> str {
+    let s = dir.clone()
+    s.push("/")
+    s.push(leaf)
+    s
+}
+
+priv fn demo_u32_le(s: [u8], at: u64) -> u32 {
+    s[at].to_u32()
+        | (s[at + 1].to_u32() << 8)
+        | (s[at + 2].to_u32() << 16)
+        | (s[at + 3].to_u32() << 24)
+}
+
+priv fn demo_is_pak(path: str) -> bool {
+    if path.len() < 4 {
+        return false
+    }
+    let start = path.len() - 4
+    let c0 = path.byte(start)
+    let c1 = path.byte(start + 1)
+    let c2 = path.byte(start + 2)
+    let c3 = path.byte(start + 3)
+    if c0 != '.' {
+        return false
+    }
+    let l1 = if c1 >= 'A' && c1 <= 'Z' { c1 + 32 } else { c1 }
+    let l2 = if c2 >= 'A' && c2 <= 'Z' { c2 + 32 } else { c2 }
+    let l3 = if c3 >= 'A' && c3 <= 'Z' { c3 + 32 } else { c3 }
+    l1 == 'p' && l2 == 'a' && l3 == 'k'
+}
+
+priv fn demo_print_pack(mut out: std.bytes.Bytes, pack: Pack) {
+    let filename = pack.filename()
+    out.push_str(filename)
+    out.push_str(" files=")
+    out.push_u64(pack.num_files())
+    out.push_str(" crc=")
+    out.push_u64(pack.dir_crc().to_u64())
+    out.push_str(" modified=")
+    if pack.modified() {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+    out.push_byte('\n')
+    let es = pack.files()
+    let n = std.num.min(es.len(), 10)
+    for i in 0..n {
+        out.push_str("  ")
+        out.push_str(es[i].name)
+        out.push_str(" size=")
+        out.push_u64(es[i].filelen.to_u64())
+        out.push_byte('\n')
+    }
+}
+
+priv fn demo_print_lump(mut out: std.bytes.Bytes, w: Wad, name: str) fails { WadError } {
+    let info = w.get_lumpinfo(name)?
+    out.push_str("  ")
+    out.push_str(name)
+    if info.lump_type == TYP_QPIC {
+        let pic = w.get_lump_name(name)?
+        out.push_str(" ")
+        out.push_u64(demo_u32_le(pic, 0).to_u64())
+        out.push_str("x")
+        out.push_u64(demo_u32_le(pic, 4).to_u64())
+    } else {
+        out.push_str(" type=")
+        out.push_u64(info.lump_type.to_u64())
+    }
+    out.push_byte('\n')
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, FsError, HunkError, WadError } {
+    let out = std.bytes.Bytes.new()
+    let args = std.os.args()
+    if args.len() == 0 {
+        out.push_str(DEMO_USAGE)
+        std.sys.Stdio.write_out(out.view_of())?
+        return 1
+    }
+
+    let target = args[0].clone()
+    if !std.sys.Fs.exists(target)? {
+        out.push_str("path not found: ")
+        out.push_str(target)
+        out.push_byte('\n')
+        out.push_str(DEMO_USAGE)
+        std.sys.Stdio.write_out(out.view_of())?
+        return 1
+    }
+
+    let fs = Fs.new(4 * 1024 * 1024)
+    if demo_is_pak(target) {
+        let maybe = com_load_pack_file(target)?
+        let .Some(pack) = maybe else {
+            out.push_str("not a readable pak: ")
+            out.push_str(target)
+            out.push_byte('\n')
+            out.push_str(DEMO_USAGE)
+            std.sys.Stdio.write_out(out.view_of())?
+            return 1
+        }
+        demo_print_pack(mut out, pack)
+        fs.add_pack(move pack)
+    } else {
+        // Probe pak0.. pakN in both lowercase and Steam's uppercase form; stop
+        // at the first index where neither exists.
+        loop (i: u64 = 0) {
+            let lower = target.clone()
+            lower.push("/pak")
+            lower.push_u64(i)
+            lower.push(".pak")
+            let upper = target.clone()
+            upper.push("/PAK")
+            upper.push_u64(i)
+            upper.push(".PAK")
+            let found = false
+
+            let lo = com_load_pack_file(lower)?
+            match lo {
+                .Some(pack) => {
+                    demo_print_pack(mut out, pack)
+                    fs.add_pack(move pack)
+                    found = true
+                }
+                .None => {}
+            }
+            let hi = com_load_pack_file(upper)?
+            match hi {
+                .Some(pack) => {
+                    demo_print_pack(mut out, pack)
+                    fs.add_pack(move pack)
+                    found = true
+                }
+                .None => {}
+            }
+            if !found {
+                break
+            }
+            continue(i + 1)
+        }
+        if fs.num_packs() == 0 {
+            out.push_str("no pak files found in ")
+            out.push_str(target)
+            out.push_byte('\n')
+            out.push_str(DEMO_USAGE)
+            std.sys.Stdio.write_out(out.view_of())?
+            return 1
+        }
+    }
+
+    let w = w_load_wad_file(mut fs, "gfx.wad")?
+    out.push_str("gfx.wad lumps=")
+    out.push_u64(w.num_lumps())
+    out.push_byte('\n')
+    demo_print_lump(mut out, w, "sbar")?
+    demo_print_lump(mut out, w, "backtile")?
+    demo_print_lump(mut out, w, "num_0")?
+    demo_print_lump(mut out, w, "conchars")?
+
+    std.sys.Stdio.write_out(out.view_of())?
+    0
+}
