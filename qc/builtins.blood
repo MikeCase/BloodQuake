@@ -1,10 +1,12 @@
-// q1qc — Quake 1 QuakeC VM: builtins and the host boundary.
+// q1qc — Quake 1 QuakeC VM: builtins.
 //
 // WinQuake's builtin table (`pr_builtin[]` in pr_cmds.c, 79 entries) is
 // addressed by `-first_statement`; QC calls it with OP_CALLn and the arguments
 // sit in globals OFS_PARM0.. (three words each). This file implements the
-// pure builtins in Blood, routes world-dependent ones through the optional
-// `Host` callback table, and stubs the rest with a documented safe default.
+// pure builtins in Blood and routes world-dependent ones through `HostOps`
+// (host.blood); the VM is generic over the host, which is passed to
+// `call_builtin` / `execute` by `mut` reference. Builtins the host does not
+// implement use the trait's safe default.
 //
 // Categories (also listed in AGENTS.md):
 //
@@ -12,41 +14,40 @@
 //     makevectors, setsize (fields), spawn, remove, find, findradius,
 //     normalize, vlen, vectoyaw, vectoangles, random, ftos, vtos, fabs,
 //     rint, floor, ceil, nextent, changeyaw, traceon, traceoff,
-//     precache_file(2), setspawnparms, cvar_set's no-host default,
-//     error/objerror (emit + fail ScriptError), and the optional notifications
-//     link_edict/unlink_edict from setorigin/setsize/remove/free_edict.
+//     precache_file(2), cvar_set's no-host default, error/objerror (emit +
+//     fail ScriptError), and the link/unlink_edict notifications from
+//     setorigin/setsize/remove/objerror/makestatic.
 //
-//   HOST-NEEDED (counted in host_requests; without the callback the safe
-//   default runs and host_missing increments)
-//     sound            -> Host.sound(edict, channel, sample, volume, attn)
-//     ambientsound     -> Host.ambientsound(pos, sample, volume, attn)
-//     particle         -> Host.particle(origin, dir, color, count)
-//     lightstyle       -> Host.lightstyle(style, value)
-//     stuffcmd         -> Host.stuffcmd(client, cmd)
-//     localcmd         -> Host.localcmd(cmd)
-//     cvar             -> Host.cvar(name) -> f32          (default 0.0)
-//     cvar_set         -> Host.cvar_set(name, value)
-//     setmodel         -> Host.setmodel(edict, model)      (modelindex/string
+//   HOST-NEEDED (VM bumps host_requests, then calls the HostOps method)
+//     sound            -> sound(edict, channel, sample, volume, attn)
+//     ambientsound     -> ambientsound(pos, sample, volume, attn)
+//     particle         -> particle(origin, dir, color, count)
+//     lightstyle       -> lightstyle(style, value)
+//     stuffcmd         -> stuffcmd(client, cmd)
+//     localcmd         -> localcmd(cmd)
+//     cvar             -> cvar(name) -> f32          (default 0.0)
+//     cvar_set         -> cvar_set(name, value)
+//     setmodel         -> setmodel(edict, model)      (modelindex/string
 //                         fields and the precache check happen in the VM)
-//     precache_model/sound -> Host.precache(kind, name)    (VM also records
-//                         the name in its precache tables and returns the arg)
-//     traceline        -> Host.trace(v1, v2, nomonsters, ent) -> TraceResult
+//     precache_model/sound -> precache(kind, name)    (VM also records the
+//                         name in its precache tables and returns the arg)
+//     traceline        -> trace(v1, v2, nomonsters, ent) -> TraceResult
 //                         default: fraction 1, endpos = v2, normal (0,0,1),
 //                         ent = world, no solids/water
-//     walkmove         -> Host.walkmove(self, yaw, dist) -> f32   (default 0)
-//     droptofloor      -> Host.droptofloor(edict) -> DropResult   (default miss)
-//     checkbottom      -> Host.checkbottom(edict) -> f32          (default 0)
-//     pointcontents    -> Host.pointcontents(point) -> f32        (default 0)
-//     aim              -> Host.aim(edict, speed) -> Vec3          (default v_forward)
-//     checkclient      -> Host.checkclient() -> u64               (default world)
-//     movetogoal (#67) -> Host.movetogoal(self, goal, dist)
-//     changelevel      -> Host.changelevel(level)
-//     makestatic       -> Host.makestatic(modelindex, frame, colormap,
-//                         skin, origin, angles); the edict is freed by the VM
-//     Write*           -> Host.write_message(dest, kind, num, text)
+//     walkmove         -> walkmove(self, yaw, dist) -> f32   (default 0)
+//     droptofloor      -> droptofloor(edict) -> DropResult   (default miss)
+//     checkbottom      -> checkbottom(edict) -> f32          (default 0)
+//     pointcontents    -> pointcontents(point) -> f32        (default 0)
+//     aim              -> aim(edict, speed) -> Option<Vec3>  (None -> v_forward)
+//     checkclient      -> checkclient() -> u64               (default world)
+//     movetogoal (#67) -> movetogoal(self, goal, dist)
+//     changelevel      -> changelevel(level)
+//     makestatic       -> makestatic(modelindex, frame, colormap,
+//                         skin, origin, angles); the edict is unlinked + freed
+//     Write*           -> write_message(dest, kind, num, text)
 //     sprint/centerprint non-client -> PRINT_WARNING print, no host
-//   Host.print is also used by bprint, sprint, centerprint, dprint, eprint,
-//   coredump (PRINT_* kinds) and error/objerror (PRINT_ERROR).
+//   print is also used by bprint, sprint, centerprint, dprint, eprint,
+//   coredump (PRINT_* kinds) and error/objerror / PR_RunError (PRINT_ERROR).
 //
 //   UNIMPLEMENTED (fail UnimplementedBuiltin, matching PF_Fixme in WinQuake)
 //     ids 5, 33, 39, 42, 50, 60..66 (QUAKE2-only slots: sin, cos, sqrt,
@@ -124,134 +125,8 @@ pub const BI_PRECACHE_SOUND2: u64 = 76
 pub const BI_PRECACHE_FILE2: u64 = 77
 pub const BI_SETSPAWNPARMS: u64 = 78
 
-// Host.print kinds.
-pub const PRINT_BPRINT: u64 = 0
-pub const PRINT_SPRINT: u64 = 1
-pub const PRINT_CENTERPRINT: u64 = 2
-pub const PRINT_DPRINT: u64 = 3
-/// eprint: `client` is the edict number a host should dump.
-pub const PRINT_EPRINT: u64 = 4
-pub const PRINT_COREDUMP: u64 = 5
-/// error/objerror and PR_RunError text.
-pub const PRINT_ERROR: u64 = 6
-/// Con_Printf-style notice ("tried to sprint to a non-client", "no precache").
-pub const PRINT_WARNING: u64 = 7
-
-// Host.write_message kinds (the WriteDest destinations share the numbers 0..3).
-pub const WRITE_BYTE: u64 = 0
-pub const WRITE_CHAR: u64 = 1
-pub const WRITE_SHORT: u64 = 2
-pub const WRITE_LONG: u64 = 3
-pub const WRITE_COORD: u64 = 4
-pub const WRITE_ANGLE: u64 = 5
-pub const WRITE_STRING: u64 = 6
-pub const WRITE_ENTITY: u64 = 7
-
-// MSG_* destinations (WriteDest).
-pub const MSG_BROADCAST: i32 = 0
-pub const MSG_ONE: i32 = 1
-pub const MSG_ALL: i32 = 2
-pub const MSG_INIT: i32 = 3
-
-// Host.precache kinds.
-pub const PRECACHE_MODEL: u64 = 0
-pub const PRECACHE_SOUND: u64 = 1
-
-/// Trace result handed back by Host.trace in place of SV_Move's trace_t.
-@derive(Copy, Show)
-pub struct TraceResult {
-    pub allsolid: bool
-    pub startsolid: bool
-    pub fraction: f32
-    pub endpos: Vec3
-    pub plane_normal: Vec3
-    pub plane_dist: f32
-    pub inwater: bool
-    pub inopen: bool
-    /// Edict number the trace hit; 0 = world.
-    pub ent: u64
-}
-
-/// What Host.droptofloor found; the VM applies the C field updates.
-@derive(Copy, Show)
-pub struct DropResult {
-    pub hit: bool
-    pub origin: Vec3
-    /// Edict number of the floor entity (0 = world).
-    pub ground: u64
-}
-
-/// World-dependent callbacks. Every field defaults to `.None`: the VM then
-/// takes the documented safe default and increments `Vm.host_missing` (calls
-/// are counted in `Vm.host_requests`). All edict arguments are edict numbers
-/// (0 = world); strings are lossy UTF-8 copies of the raw QC bytes.
-/// (Not Copy: the table is 25 function pointers; matching on `Vm.host` reads
-/// it in place.)
-pub struct Host {
-    /// print(kind, client, text): PRINT_* kinds. client is 0 except for
-    /// sprint/centerprint (target client edict) and eprint (edict to dump).
-    pub print: Option<fn(u64, u64, str) -> ()> = .None
-    /// sound(edict, channel, sample, volume 0..255, attenuation 0..4)
-    pub sound: Option<fn(u64, u64, str, u64, f32) -> ()> = .None
-    /// particle(origin, dir, color, count)
-    pub particle: Option<fn(Vec3, Vec3, f32, f32) -> ()> = .None
-    /// ambientsound(position, sample, volume 0..1, attenuation 0..1)
-    pub ambientsound: Option<fn(Vec3, str, f32, f32) -> ()> = .None
-    /// lightstyle(style 0..63, value)
-    pub lightstyle: Option<fn(u64, str) -> ()> = .None
-    /// stuffcmd(client edict, command line)
-    pub stuffcmd: Option<fn(u64, str) -> ()> = .None
-    /// localcmd(command line)
-    pub localcmd: Option<fn(str) -> ()> = .None
-    /// cvar(name): value to return (safe default 0.0)
-    pub cvar: Option<fn(str) -> f32> = .None
-    /// cvar_set(name, value)
-    pub cvar_set: Option<fn(str, str) -> ()> = .None
-    /// precache(kind PRECACHE_*, name); the VM's own precache tables are
-    /// updated before this fires.
-    pub precache: Option<fn(u64, str) -> ()> = .None
-    /// setmodel(edict, model): resolve the model (sv.models[i],
-    /// SetMinMaxSize with the model bounds). The VM already set the model
-    /// string offset and modelindex fields.
-    pub setmodel: Option<fn(u64, str) -> ()> = .None
-    /// link_edict(edict): SV_LinkEdict notification (setorigin/setsize).
-    /// Optional notification; absent does not count as host_missing.
-    pub link_edict: Option<fn(u64) -> ()> = .None
-    /// unlink_edict(edict): SV_UnlinkEdict notification (remove/free).
-    pub unlink_edict: Option<fn(u64) -> ()> = .None
-    /// trace(v1, v2, nomonsters, ent) -> TraceResult (SV_Move, bbox-less).
-    pub trace: Option<fn(Vec3, Vec3, bool, u64) -> TraceResult> = .None
-    /// walkmove(self, yaw, dist) -> SV_movestep result (safe default 0.0)
-    pub walkmove: Option<fn(u64, f32, f32) -> f32> = .None
-    /// droptofloor(self) -> DropResult (safe default: miss)
-    pub droptofloor: Option<fn(u64) -> DropResult> = .None
-    /// checkbottom(edict) -> SV_CheckBottom (safe default 0.0)
-    pub checkbottom: Option<fn(u64) -> f32> = .None
-    /// pointcontents(point) -> SV_PointContents (safe default 0.0)
-    pub pointcontents: Option<fn(Vec3) -> f32> = .None
-    /// aim(edict, missilespeed) -> direction (safe default: v_forward)
-    pub aim: Option<fn(u64, f32) -> Vec3> = .None
-    /// checkclient() -> edict number (safe default 0 = world)
-    pub checkclient: Option<fn() -> u64> = .None
-    /// changelevel(level)
-    pub changelevel: Option<fn(str) -> ()> = .None
-    /// makestatic(modelindex, frame, colormap, skin, origin, angles): write
-    /// the svc_spawnstatic signon message; the edict is freed by the VM.
-    pub makestatic: Option<fn(u64, u64, u64, u64, Vec3, Vec3) -> ()> = .None
-    /// write_message(dest MSG_*, kind WRITE_*, number, text): WriteByte ..
-    /// WriteString. `number` is the float arg, the edict number for
-    /// WRITE_ENTITY, and 0.0 for WRITE_STRING (use text).
-    pub write_message: Option<fn(u64, u64, f32, str) -> ()> = .None
-    /// movetogoal(self, goal, dist): SV_MoveToGoal (#67)
-    pub movetogoal: Option<fn(u64, u64, f32) -> ()> = .None
-    /// on_break(): the debugger break() (#6); safe default is a no-op.
-    pub on_break: Option<fn() -> ()> = .None
-}
-
-/// A host table with no callbacks.
-pub fn host_empty() -> Host {
-    Host {}
-}
+// Host callbacks, PRINT_*/WRITE_*/MSG_*/PRECACHE_* kinds, TraceResult,
+// DropResult, HostOps and the Host fn-table live in host.blood.
 
 //=============================================================================
 // Small text helpers
@@ -422,9 +297,9 @@ pub fn Vm.var_string(v: Vm, first: u64, argc: u64) -> str fails { VmError } {
     buf.into_str_lossy()
 }
 
-/// Emit PR_RunError-style text to the print sink (PRINT_ERROR, client 0).
-pub fn Vm.script_error(mut v: Vm, text: str) {
-    v.h_print(PRINT_ERROR, 0, text)
+/// Emit PR_RunError-style text to the host print sink (PRINT_ERROR, client 0).
+pub fn Vm.script_error<H: HostOps>(mut v: Vm, mut h: H, text: str) {
+    v.h_print(mut h, PRINT_ERROR, 0, text)
 }
 
 /// Index of `model` in the precache table, or None ("no precache").
@@ -450,247 +325,109 @@ pub fn Vm.sound_index(v: Vm, sample_ofs: u64) -> Option<u64> {
 }
 
 //=============================================================================
-// Host callback bridges
+// Host bridges: bump Vm.host_requests, then call the HostOps method (whose
+// default is the documented safe default). link_edict/unlink_edict are
+// notifications and are not counted.
 //=============================================================================
 
-/// Notification only: SV_LinkEdict. Never counted as a missing callback.
-pub fn Vm.h_link(mut v: Vm, edict: u64) {
-    match v.host {
-        .Some(h) => match h.link_edict {
-            .Some(f) => f(edict),
-            .None => {}
-        }
-        .None => {}
-    }
-}
-
-/// Notification only: SV_UnlinkEdict.
-pub fn Vm.h_unlink(mut v: Vm, edict: u64) {
-    match v.host {
-        .Some(h) => match h.unlink_edict {
-            .Some(f) => f(edict),
-            .None => {}
-        }
-        .None => {}
-    }
-}
-
-priv fn Vm.h_print(mut v: Vm, kind: u64, client: u64, text: str) {
-    if v.log_enabled {
-        v.log.push(text.clone())
-    }
+priv fn Vm.h_print<H: HostOps>(mut v: Vm, mut h: H, kind: u64, client: u64, text: str) {
     v.host_requests += 1
-    match v.host {
-        .Some(h) => match h.print {
-            .Some(f) => f(kind, client, text),
-            .None => { v.host_missing += 1 }
-        }
-        .None => { v.host_missing += 1 }
-    }
+    h.print(kind, client, text)
 }
 
-priv fn Vm.h_sound(mut v: Vm, edict: u64, channel: u64, sample: str, volume: u64, attn: f32) {
+priv fn Vm.h_sound<H: HostOps>(mut v: Vm, mut h: H, edict: u64, channel: u64, sample: str, volume: u64, attn: f32) {
     v.host_requests += 1
-    match v.host {
-        .Some(h) => match h.sound {
-            .Some(f) => f(edict, channel, sample, volume, attn),
-            .None => { v.host_missing += 1 }
-        }
-        .None => { v.host_missing += 1 }
-    }
+    h.sound(edict, channel, sample, volume, attn)
 }
 
-priv fn Vm.h_particle(mut v: Vm, origin: Vec3, dir: Vec3, color: f32, count: f32) {
+priv fn Vm.h_particle<H: HostOps>(mut v: Vm, mut h: H, origin: Vec3, dir: Vec3, color: f32, count: f32) {
     v.host_requests += 1
-    match v.host {
-        .Some(h) => match h.particle {
-            .Some(f) => f(origin, dir, color, count),
-            .None => { v.host_missing += 1 }
-        }
-        .None => { v.host_missing += 1 }
-    }
+    h.particle(origin, dir, color, count)
 }
 
-priv fn Vm.h_ambientsound(mut v: Vm, pos: Vec3, sample: str, volume: f32, attn: f32) {
+priv fn Vm.h_ambientsound<H: HostOps>(mut v: Vm, mut h: H, pos: Vec3, sample: str, volume: f32, attn: f32) {
     v.host_requests += 1
-    match v.host {
-        .Some(h) => match h.ambientsound {
-            .Some(f) => f(pos, sample, volume, attn),
-            .None => { v.host_missing += 1 }
-        }
-        .None => { v.host_missing += 1 }
-    }
+    h.ambientsound(pos, sample, volume, attn)
 }
 
-priv fn Vm.h_lightstyle(mut v: Vm, style: u64, value: str) {
+priv fn Vm.h_lightstyle<H: HostOps>(mut v: Vm, mut h: H, style: u64, value: str) {
     v.host_requests += 1
-    match v.host {
-        .Some(h) => match h.lightstyle {
-            .Some(f) => f(style, value),
-            .None => { v.host_missing += 1 }
-        }
-        .None => { v.host_missing += 1 }
-    }
+    h.lightstyle(style, value)
 }
 
-priv fn Vm.h_stuffcmd(mut v: Vm, client: u64, cmd: str) {
+priv fn Vm.h_stuffcmd<H: HostOps>(mut v: Vm, mut h: H, client: u64, cmd: str) {
     v.host_requests += 1
-    match v.host {
-        .Some(h) => match h.stuffcmd {
-            .Some(f) => f(client, cmd),
-            .None => { v.host_missing += 1 }
-        }
-        .None => { v.host_missing += 1 }
-    }
+    h.stuffcmd(client, cmd)
 }
 
-priv fn Vm.h_localcmd(mut v: Vm, cmd: str) {
+priv fn Vm.h_localcmd<H: HostOps>(mut v: Vm, mut h: H, cmd: str) {
     v.host_requests += 1
-    match v.host {
-        .Some(h) => match h.localcmd {
-            .Some(f) => f(cmd),
-            .None => { v.host_missing += 1 }
-        }
-        .None => { v.host_missing += 1 }
-    }
+    h.localcmd(cmd)
 }
 
-/// Some(value) when the host answered, None when the callback is absent
-/// (host_missing incremented).
-priv fn Vm.h_cvar(mut v: Vm, name: str) -> Option<f32> {
+priv fn Vm.h_cvar<H: HostOps>(mut v: Vm, mut h: H, name: str) -> f32 {
     v.host_requests += 1
-    match v.host {
-        .Some(h) => match h.cvar {
-            .Some(f) => .Some(f(name)),
-            .None => { v.host_missing += 1; .None }
-        }
-        .None => { v.host_missing += 1; .None }
-    }
+    h.cvar(name)
 }
 
-priv fn Vm.h_cvar_set(mut v: Vm, name: str, value: str) {
+priv fn Vm.h_cvar_set<H: HostOps>(mut v: Vm, mut h: H, name: str, value: str) {
     v.host_requests += 1
-    match v.host {
-        .Some(h) => match h.cvar_set {
-            .Some(f) => f(name, value),
-            .None => { v.host_missing += 1 }
-        }
-        .None => { v.host_missing += 1 }
-    }
+    h.cvar_set(name, value)
 }
 
-priv fn Vm.h_precache(mut v: Vm, kind: u64, name: str) {
+priv fn Vm.h_precache<H: HostOps>(mut v: Vm, mut h: H, kind: u64, name: str) {
     v.host_requests += 1
-    match v.host {
-        .Some(h) => match h.precache {
-            .Some(f) => f(kind, name),
-            .None => { v.host_missing += 1 }
-        }
-        .None => { v.host_missing += 1 }
-    }
+    h.precache(kind, name)
 }
 
-priv fn Vm.h_setmodel(mut v: Vm, edict: u64, model: str) {
+priv fn Vm.h_setmodel<H: HostOps>(mut v: Vm, mut h: H, edict: u64, model: str) {
     v.host_requests += 1
-    match v.host {
-        .Some(h) => match h.setmodel {
-            .Some(f) => f(edict, model),
-            .None => { v.host_missing += 1 }
-        }
-        .None => { v.host_missing += 1 }
-    }
+    h.setmodel(edict, model)
 }
 
-priv fn Vm.h_trace(mut v: Vm, v1: Vec3, v2: Vec3, nomonsters: bool, ent: u64) -> Option<TraceResult> {
+priv fn Vm.h_trace<H: HostOps>(mut v: Vm, mut h: H, v1: Vec3, v2: Vec3, nomonsters: bool, ent: u64) -> TraceResult {
     v.host_requests += 1
-    match v.host {
-        .Some(h) => match h.trace {
-            .Some(f) => .Some(f(v1, v2, nomonsters, ent)),
-            .None => { v.host_missing += 1; .None }
-        }
-        .None => { v.host_missing += 1; .None }
-    }
+    h.trace(v1, v2, nomonsters, ent)
 }
 
-priv fn Vm.h_walkmove(mut v: Vm, self_ed: u64, yaw: f32, dist: f32) -> Option<f32> {
+priv fn Vm.h_walkmove<H: HostOps>(mut v: Vm, mut h: H, self_ed: u64, yaw: f32, dist: f32) -> f32 {
     v.host_requests += 1
-    match v.host {
-        .Some(h) => match h.walkmove {
-            .Some(f) => .Some(f(self_ed, yaw, dist)),
-            .None => { v.host_missing += 1; .None }
-        }
-        .None => { v.host_missing += 1; .None }
-    }
+    h.walkmove(self_ed, yaw, dist)
 }
 
-priv fn Vm.h_droptofloor(mut v: Vm, edict: u64) -> Option<DropResult> {
+priv fn Vm.h_droptofloor<H: HostOps>(mut v: Vm, mut h: H, edict: u64) -> DropResult {
     v.host_requests += 1
-    match v.host {
-        .Some(h) => match h.droptofloor {
-            .Some(f) => .Some(f(edict)),
-            .None => { v.host_missing += 1; .None }
-        }
-        .None => { v.host_missing += 1; .None }
-    }
+    h.droptofloor(edict)
 }
 
-priv fn Vm.h_checkbottom(mut v: Vm, edict: u64) -> Option<f32> {
+priv fn Vm.h_checkbottom<H: HostOps>(mut v: Vm, mut h: H, edict: u64) -> f32 {
     v.host_requests += 1
-    match v.host {
-        .Some(h) => match h.checkbottom {
-            .Some(f) => .Some(f(edict)),
-            .None => { v.host_missing += 1; .None }
-        }
-        .None => { v.host_missing += 1; .None }
-    }
+    h.checkbottom(edict)
 }
 
-priv fn Vm.h_pointcontents(mut v: Vm, point: Vec3) -> Option<f32> {
+priv fn Vm.h_pointcontents<H: HostOps>(mut v: Vm, mut h: H, point: Vec3) -> f32 {
     v.host_requests += 1
-    match v.host {
-        .Some(h) => match h.pointcontents {
-            .Some(f) => .Some(f(point)),
-            .None => { v.host_missing += 1; .None }
-        }
-        .None => { v.host_missing += 1; .None }
-    }
+    h.pointcontents(point)
 }
 
-priv fn Vm.h_aim(mut v: Vm, edict: u64, speed: f32) -> Option<Vec3> {
+priv fn Vm.h_aim<H: HostOps>(mut v: Vm, mut h: H, edict: u64, speed: f32) -> Option<Vec3> {
     v.host_requests += 1
-    match v.host {
-        .Some(h) => match h.aim {
-            .Some(f) => .Some(f(edict, speed)),
-            .None => { v.host_missing += 1; .None }
-        }
-        .None => { v.host_missing += 1; .None }
-    }
+    h.aim(edict, speed)
 }
 
-priv fn Vm.h_checkclient(mut v: Vm) -> Option<u64> {
+priv fn Vm.h_checkclient<H: HostOps>(mut v: Vm, mut h: H) -> u64 {
     v.host_requests += 1
-    match v.host {
-        .Some(h) => match h.checkclient {
-            .Some(f) => .Some(f()),
-            .None => { v.host_missing += 1; .None }
-        }
-        .None => { v.host_missing += 1; .None }
-    }
+    h.checkclient()
 }
 
-priv fn Vm.h_changelevel(mut v: Vm, level: str) {
+priv fn Vm.h_changelevel<H: HostOps>(mut v: Vm, mut h: H, level: str) {
     v.host_requests += 1
-    match v.host {
-        .Some(h) => match h.changelevel {
-            .Some(f) => f(level),
-            .None => { v.host_missing += 1 }
-        }
-        .None => { v.host_missing += 1 }
-    }
+    h.changelevel(level)
 }
 
-priv fn Vm.h_makestatic(
+priv fn Vm.h_makestatic<H: HostOps>(
     mut v: Vm,
+    mut h: H,
     modelindex: u64,
     frame: u64,
     colormap: u64,
@@ -699,46 +436,22 @@ priv fn Vm.h_makestatic(
     angles: Vec3,
 ) {
     v.host_requests += 1
-    match v.host {
-        .Some(h) => match h.makestatic {
-            .Some(f) => f(modelindex, frame, colormap, skin, origin, angles),
-            .None => { v.host_missing += 1 }
-        }
-        .None => { v.host_missing += 1 }
-    }
+    h.makestatic(modelindex, frame, colormap, skin, origin, angles)
 }
 
-priv fn Vm.h_write_message(mut v: Vm, dest: u64, kind: u64, num: f32, text: str) {
+priv fn Vm.h_write_message<H: HostOps>(mut v: Vm, mut h: H, dest: u64, kind: u64, num: f32, text: str) {
     v.host_requests += 1
-    match v.host {
-        .Some(h) => match h.write_message {
-            .Some(f) => f(dest, kind, num, text),
-            .None => { v.host_missing += 1 }
-        }
-        .None => { v.host_missing += 1 }
-    }
+    h.write_message(dest, kind, num, text)
 }
 
-priv fn Vm.h_movetogoal(mut v: Vm, self_ed: u64, goal: u64, dist: f32) {
+priv fn Vm.h_movetogoal<H: HostOps>(mut v: Vm, mut h: H, self_ed: u64, goal: u64, dist: f32) {
     v.host_requests += 1
-    match v.host {
-        .Some(h) => match h.movetogoal {
-            .Some(f) => f(self_ed, goal, dist),
-            .None => { v.host_missing += 1 }
-        }
-        .None => { v.host_missing += 1 }
-    }
+    h.movetogoal(self_ed, goal, dist)
 }
 
-priv fn Vm.h_break(mut v: Vm) {
+priv fn Vm.h_break<H: HostOps>(mut v: Vm, mut h: H) {
     v.host_requests += 1
-    match v.host {
-        .Some(h) => match h.on_break {
-            .Some(f) => f(),
-            .None => { v.host_missing += 1 }
-        }
-        .None => { v.host_missing += 1 }
-    }
+    h.on_break()
 }
 
 //=============================================================================
@@ -755,71 +468,72 @@ pub fn Vm.self_edict(v: Vm) -> u64 fails { VmError } {
     v.edict_from_offset(raw.to_u64())?
 }
 
-/// Run builtin `id` (1..NUM_BUILTINS-1) with `argc` arguments in OFS_PARM0.
-pub fn Vm.call_builtin(mut v: Vm, id: u64, argc: u64) -> () fails { VmError } {
+/// Run builtin `id` (1..NUM_BUILTINS-1) with `argc` arguments in OFS_PARM0,
+/// calling world-dependent operations on `host` (HostOps defaults apply).
+pub fn Vm.call_builtin<H: HostOps>(mut v: Vm, mut h: H, id: u64, argc: u64) -> () fails { VmError } {
     match id {
         BI_MAKEVECTORS => v.bi_makevectors()?,
-        BI_SETORIGIN => v.bi_setorigin()?,
-        BI_SETMODEL => v.bi_setmodel()?,
-        BI_SETSIZE => v.bi_setsize()?,
-        BI_BREAK => v.h_break(),
+        BI_SETORIGIN => v.bi_setorigin(mut h)?,
+        BI_SETMODEL => v.bi_setmodel(mut h)?,
+        BI_SETSIZE => v.bi_setsize(mut h)?,
+        BI_BREAK => v.h_break(mut h),
         BI_RANDOM => v.bi_random()?,
-        BI_SOUND => v.bi_sound()?,
+        BI_SOUND => v.bi_sound(mut h)?,
         BI_NORMALIZE => v.bi_normalize()?,
-        BI_ERROR => v.bi_error(0, argc)?,
-        BI_OBJERROR => v.bi_error(1, argc)?,
+        BI_ERROR => v.bi_error(mut h, 0, argc)?,
+        BI_OBJERROR => v.bi_error(mut h, 1, argc)?,
         BI_VLEN => v.bi_vlen()?,
         BI_VECTOYAW => v.bi_vectoyaw()?,
         BI_SPAWN => v.bi_spawn()?,
-        BI_REMOVE => v.bi_remove()?,
-        BI_TRACELINE => v.bi_traceline()?,
-        BI_CHECKCLIENT => v.bi_checkclient()?,
+        BI_REMOVE => v.bi_remove(mut h)?,
+        BI_TRACELINE => v.bi_traceline(mut h)?,
+        BI_CHECKCLIENT => v.bi_checkclient(mut h)?,
         BI_FIND => v.bi_find()?,
-        BI_PRECACHE_SOUND | BI_PRECACHE_SOUND2 => v.bi_precache(PRECACHE_SOUND)?,
-        BI_PRECACHE_MODEL | BI_PRECACHE_MODEL2 => v.bi_precache(PRECACHE_MODEL)?,
-        BI_STUFFCMD => v.bi_stuffcmd()?,
+        BI_PRECACHE_SOUND | BI_PRECACHE_SOUND2 => v.bi_precache(mut h, PRECACHE_SOUND)?,
+        BI_PRECACHE_MODEL | BI_PRECACHE_MODEL2 => v.bi_precache(mut h, PRECACHE_MODEL)?,
+        BI_STUFFCMD => v.bi_stuffcmd(mut h)?,
         BI_FINDRADIUS => v.bi_findradius()?,
-        BI_BPRINT => v.bi_bprintn(argc)?,
-        BI_SPRINT => v.bi_sprint(argc, 0)?,
-        BI_DPRINT => v.bi_dprint(argc)?,
+        BI_BPRINT => v.bi_bprintn(mut h, argc)?,
+        BI_SPRINT => v.bi_sprint(mut h, argc, 0)?,
+        BI_DPRINT => v.bi_dprint(mut h, argc)?,
         BI_FTOS => v.bi_ftos()?,
         BI_VTOS => v.bi_vtos()?,
-        BI_COREDUMP => v.h_print(PRINT_COREDUMP, 0, ""),
+        BI_COREDUMP => v.h_print(mut h, PRINT_COREDUMP, 0, ""),
         BI_TRACEON => { v.trace = true },
         BI_TRACEOFF => { v.trace = false },
-        BI_EPRINT => v.bi_eprint()?,
-        BI_WALKMOVE => v.bi_walkmove()?,
-        BI_DROPTOFLOOR => v.bi_droptofloor()?,
-        BI_LIGHTSTYLE => v.bi_lightstyle()?,
+        BI_EPRINT => v.bi_eprint(mut h)?,
+        BI_WALKMOVE => v.bi_walkmove(mut h)?,
+        BI_DROPTOFLOOR => v.bi_droptofloor(mut h)?,
+        BI_LIGHTSTYLE => v.bi_lightstyle(mut h)?,
         BI_RINT => v.bi_rint()?,
         BI_FLOOR => v.bi_floor()?,
         BI_CEIL => v.bi_ceil()?,
-        BI_CHECKBOTTOM => v.bi_checkbottom()?,
-        BI_POINTCONTENTS => v.bi_pointcontents()?,
+        BI_CHECKBOTTOM => v.bi_checkbottom(mut h)?,
+        BI_POINTCONTENTS => v.bi_pointcontents(mut h)?,
         BI_FABS => v.bi_fabs()?,
-        BI_AIM => v.bi_aim()?,
-        BI_CVAR => v.bi_cvar()?,
-        BI_LOCALCMD => v.bi_localcmd()?,
+        BI_AIM => v.bi_aim(mut h)?,
+        BI_CVAR => v.bi_cvar(mut h)?,
+        BI_LOCALCMD => v.bi_localcmd(mut h)?,
         BI_NEXTENT => v.bi_nextent()?,
-        BI_PARTICLE => v.bi_particle()?,
+        BI_PARTICLE => v.bi_particle(mut h)?,
         BI_CHANGEYAW => v.bi_changeyaw()?,
         BI_VECTOANGLES => v.bi_vectoangles()?,
-        BI_WRITEBYTE => v.bi_write(WRITE_BYTE)?,
-        BI_WRITECHAR => v.bi_write(WRITE_CHAR)?,
-        BI_WRITESHORT => v.bi_write(WRITE_SHORT)?,
-        BI_WRITELONG => v.bi_write(WRITE_LONG)?,
-        BI_WRITECOORD => v.bi_write(WRITE_COORD)?,
-        BI_WRITEANGLE => v.bi_write(WRITE_ANGLE)?,
-        BI_WRITESTRING => v.bi_write(WRITE_STRING)?,
-        BI_WRITEENTITY => v.bi_write(WRITE_ENTITY)?,
-        BI_MOVETOGOAL => v.bi_movetogoal()?,
+        BI_WRITEBYTE => v.bi_write(mut h, WRITE_BYTE)?,
+        BI_WRITECHAR => v.bi_write(mut h, WRITE_CHAR)?,
+        BI_WRITESHORT => v.bi_write(mut h, WRITE_SHORT)?,
+        BI_WRITELONG => v.bi_write(mut h, WRITE_LONG)?,
+        BI_WRITECOORD => v.bi_write(mut h, WRITE_COORD)?,
+        BI_WRITEANGLE => v.bi_write(mut h, WRITE_ANGLE)?,
+        BI_WRITESTRING => v.bi_write(mut h, WRITE_STRING)?,
+        BI_WRITEENTITY => v.bi_write(mut h, WRITE_ENTITY)?,
+        BI_MOVETOGOAL => v.bi_movetogoal(mut h)?,
         BI_PRECACHE_FILE | BI_PRECACHE_FILE2 => v.bi_precache_file()?,
-        BI_MAKESTATIC => v.bi_makestatic()?,
-        BI_CHANGELEVEL => v.bi_changelevel()?,
-        BI_CVAR_SET => v.bi_cvar_set()?,
-        BI_CENTERPRINT => v.bi_sprint(argc, 1)?,
-        BI_AMBIENTSOUND => v.bi_ambientsound()?,
-        BI_SETSPAWNPARMS => v.bi_setspawnparms()?,
+        BI_MAKESTATIC => v.bi_makestatic(mut h)?,
+        BI_CHANGELEVEL => v.bi_changelevel(mut h)?,
+        BI_CVAR_SET => v.bi_cvar_set(mut h)?,
+        BI_CENTERPRINT => v.bi_sprint(mut h, argc, 1)?,
+        BI_AMBIENTSOUND => v.bi_ambientsound(mut h)?,
+        BI_SETSPAWNPARMS => v.bi_setspawnparms(mut h)?,
         _ => fail VmError.UnimplementedBuiltin(id),
     }
     ()
@@ -849,7 +563,7 @@ priv fn Vm.bi_makevectors(mut v: Vm) -> () fails { VmError } {
     v.set_gvec(g_up, up)?
 }
 
-priv fn Vm.bi_setorigin(mut v: Vm) -> () fails { VmError } {
+priv fn Vm.bi_setorigin<H: HostOps>(mut v: Vm, mut h: H) -> () fails { VmError } {
     let e = v.parm_edict(0)?
     let org = v.parm_vector(1)?
     let f_origin = match v.syms.f_origin {
@@ -857,10 +571,10 @@ priv fn Vm.bi_setorigin(mut v: Vm) -> () fails { VmError } {
         .None => { fail VmError.MissingField }
     }
     v.set_edict_vec(e, f_origin, org)?
-    v.h_link(e)
+    h.link_edict(e)
 }
 
-priv fn Vm.bi_setmodel(mut v: Vm) -> () fails { VmError } {
+priv fn Vm.bi_setmodel<H: HostOps>(mut v: Vm, mut h: H) -> () fails { VmError } {
     let e = v.parm_edict(0)?
     let m_ofs = v.parm_string(1)?
     let found = v.model_index(m_ofs)
@@ -871,7 +585,7 @@ priv fn Vm.bi_setmodel(mut v: Vm) -> () fails { VmError } {
             let msg = qc_cat2("no precache: ", name)
             // PR_RunError ("no precache: %s\n", m)
             let line = qc_cat2(msg, "\n")
-            v.script_error(line)
+            v.script_error(mut h, line)
             fail VmError.ScriptError
         }
     }
@@ -886,15 +600,15 @@ priv fn Vm.bi_setmodel(mut v: Vm) -> () fails { VmError } {
     v.set_edict_string_ofs(e, f_model, m_ofs)?
     v.set_edict_float(e, f_modelindex, idx.to_f32())?
     let name = v.string_str(m_ofs)
-    v.h_setmodel(e, name)
+    v.h_setmodel(mut h, e, name)
 }
 
-priv fn Vm.bi_setsize(mut v: Vm) -> () fails { VmError } {
+priv fn Vm.bi_setsize<H: HostOps>(mut v: Vm, mut h: H) -> () fails { VmError } {
     let e = v.parm_edict(0)?
     let mn = v.parm_vector(1)?
     let mx = v.parm_vector(2)?
     if mn.x > mx.x || mn.y > mx.y || mn.z > mx.z {
-        v.script_error("backwards mins/maxs")
+        v.script_error(mut h, "backwards mins/maxs")
         fail VmError.ScriptError
     }
     let f_mins = match v.syms.f_mins {
@@ -912,7 +626,7 @@ priv fn Vm.bi_setsize(mut v: Vm) -> () fails { VmError } {
     v.set_edict_vec(e, f_mins, mn)?
     v.set_edict_vec(e, f_maxs, mx)?
     v.set_edict_vec(e, f_size, vec3_sub(mx, mn))?
-    v.h_link(e)
+    h.link_edict(e)
 }
 
 priv fn Vm.bi_random(mut v: Vm) -> () fails { VmError } {
@@ -924,7 +638,7 @@ priv fn Vm.bi_random(mut v: Vm) -> () fails { VmError } {
     v.set_ret_float(r)?
 }
 
-priv fn Vm.bi_sound(mut v: Vm) -> () fails { VmError } {
+priv fn Vm.bi_sound<H: HostOps>(mut v: Vm, mut h: H) -> () fails { VmError } {
     let e = v.parm_edict(0)?
     let chan = v.parm_float(1)?.to_i32_sat()
     let s_ofs = v.parm_string(2)?
@@ -940,10 +654,10 @@ priv fn Vm.bi_sound(mut v: Vm) -> () fails { VmError } {
         fail VmError.BadParm
     }
     let sample = v.string_str(s_ofs)
-    v.h_sound(e, chan.to_u64(), sample, volume.to_u64(), attn)
+    v.h_sound(mut h, e, chan.to_u64(), sample, volume.to_u64(), attn)
 }
 
-priv fn Vm.bi_error(mut v: Vm, obj: i32, argc: u64) -> () fails { VmError } {
+priv fn Vm.bi_error<H: HostOps>(mut v: Vm, mut h: H, obj: i32, argc: u64) -> () fails { VmError } {
     let text = v.var_string(0, argc)?
     let fname = v.progs.function_name(v.xfunction)
     let head = if obj != 0 { "======OBJECT ERROR in " } else { "======SERVER ERROR in " }
@@ -952,10 +666,11 @@ priv fn Vm.bi_error(mut v: Vm, obj: i32, argc: u64) -> () fails { VmError } {
     msg.push(fname)
     msg.push(":\n")
     msg.push(text)
-    v.script_error(msg)
+    v.script_error(mut h, msg)
     if obj != 0 {
-        // PF_objerror frees self before Host_Error.
+        // PF_objerror frees self before Host_Error (ED_Free unlinks first).
         let ed = v.self_edict()?
+        h.unlink_edict(ed)
         let _ = v.free_edict(ed) ?? ()
     }
     fail VmError.ScriptError
@@ -1012,8 +727,10 @@ priv fn Vm.bi_spawn(mut v: Vm) -> () fails { VmError } {
     v.set_ret_edict(ed)?
 }
 
-priv fn Vm.bi_remove(mut v: Vm) -> () fails { VmError } {
+priv fn Vm.bi_remove<H: HostOps>(mut v: Vm, mut h: H) -> () fails { VmError } {
     let e = v.parm_edict(0)?
+    // ED_Free: SV_UnlinkEdict first (host notification), then the field clear.
+    h.unlink_edict(e)
     v.free_edict(e)?
 }
 
@@ -1181,25 +898,14 @@ priv fn Vm.bi_changeyaw(mut v: Vm) -> () fails { VmError } {
 // Host-dependent builtins
 //=============================================================================
 
-priv fn Vm.bi_traceline(mut v: Vm) -> () fails { VmError } {
+priv fn Vm.bi_traceline<H: HostOps>(mut v: Vm, mut h: H) -> () fails { VmError } {
     let v1 = v.parm_vector(0)?
     let v2 = v.parm_vector(1)?
     let nomonsters = v.parm_float(2)? != 0.0
     let ent = v.parm_edict(3)?
-    let res = match v.h_trace(v1, v2, nomonsters, ent) {
-        .Some(r) => r,
-        .None => TraceResult {
-            allsolid: false
-            startsolid: false
-            fraction: 1.0
-            endpos: v2
-            plane_normal: Vec3 { x: 0.0, y: 0.0, z: 1.0 }
-            plane_dist: 0.0
-            inwater: false
-            inopen: false
-            ent: 0
-        }
-    }
+    // HostOps.trace defaults to the clear-path TraceResult (fraction 1,
+    // endpos = v2, normal (0,0,1), ent = world).
+    let res = v.h_trace(mut h, v1, v2, nomonsters, ent)
     v.write_trace_globals(res)?
 }
 
@@ -1252,53 +958,47 @@ priv fn Vm.write_trace_globals(mut v: Vm, r: TraceResult) -> () fails { VmError 
     v.set_gword(g_ent, ent_raw.to_u32())?
 }
 
-priv fn Vm.bi_checkclient(mut v: Vm) -> () fails { VmError } {
-    let ed = match v.h_checkclient() {
-        .Some(e) => e,
-        .None => 0
-    }
+priv fn Vm.bi_checkclient<H: HostOps>(mut v: Vm, mut h: H) -> () fails { VmError } {
+    let ed = v.h_checkclient(mut h)
     v.set_ret_edict(ed)?
 }
 
-priv fn Vm.bi_stuffcmd(mut v: Vm) -> () fails { VmError } {
+priv fn Vm.bi_stuffcmd<H: HostOps>(mut v: Vm, mut h: H) -> () fails { VmError } {
     let entnum = v.parm_edict(0)?
     if entnum < 1 || entnum > v.maxclients {
-        v.script_error("Parm 0 not a client")
+        v.script_error(mut h, "Parm 0 not a client")
         fail VmError.ScriptError
     }
     let s_ofs = v.parm_string(1)?
     let cmd = v.string_str(s_ofs)
-    v.h_stuffcmd(entnum, cmd)
+    v.h_stuffcmd(mut h, entnum, cmd)
 }
 
-priv fn Vm.bi_localcmd(mut v: Vm) -> () fails { VmError } {
+priv fn Vm.bi_localcmd<H: HostOps>(mut v: Vm, mut h: H) -> () fails { VmError } {
     let s_ofs = v.parm_string(0)?
     let cmd = v.string_str(s_ofs)
-    v.h_localcmd(cmd)
+    v.h_localcmd(mut h, cmd)
 }
 
-priv fn Vm.bi_cvar(mut v: Vm) -> () fails { VmError } {
+priv fn Vm.bi_cvar<H: HostOps>(mut v: Vm, mut h: H) -> () fails { VmError } {
     let s_ofs = v.parm_string(0)?
     let name = v.string_str(s_ofs)
-    let val = match v.h_cvar(name) {
-        .Some(x) => x,
-        .None => 0.0
-    }
+    let val = v.h_cvar(mut h, name)
     v.set_ret_float(val)?
 }
 
-priv fn Vm.bi_cvar_set(mut v: Vm) -> () fails { VmError } {
+priv fn Vm.bi_cvar_set<H: HostOps>(mut v: Vm, mut h: H) -> () fails { VmError } {
     let n_ofs = v.parm_string(0)?
     let v_ofs = v.parm_string(1)?
     let name = v.string_str(n_ofs)
     let value = v.string_str(v_ofs)
-    v.h_cvar_set(name, value)
+    v.h_cvar_set(mut h, name, value)
 }
 
-priv fn Vm.bi_precache(mut v: Vm, kind: u64) -> () fails { VmError } {
+priv fn Vm.bi_precache<H: HostOps>(mut v: Vm, mut h: H, kind: u64) -> () fails { VmError } {
     if v.state_active {
         // PF_precache_*: "Precache can only be done in spawn functions".
-        v.script_error("PF_Precache_*: Precache can only be done in spawn functions")
+        v.script_error(mut h, "PF_Precache_*: Precache can only be done in spawn functions")
         fail VmError.ScriptError
     }
     let s_ofs = v.parm_string(0)?
@@ -1307,7 +1007,7 @@ priv fn Vm.bi_precache(mut v: Vm, kind: u64) -> () fails { VmError } {
     // PR_CheckEmptyString: s[0] <= ' '
     let fb = v.string_first_byte(s_ofs)
     if fb <= 32 {
-        v.script_error("Bad string")
+        v.script_error(mut h, "Bad string")
         fail VmError.ScriptError
     }
     let name = v.string_str(s_ofs)
@@ -1316,21 +1016,21 @@ priv fn Vm.bi_precache(mut v: Vm, kind: u64) -> () fails { VmError } {
             return
         }
         if v.precache_models.len() >= MAX_MODELS {
-            v.script_error("PF_precache_model: overflow")
+            v.script_error(mut h, "PF_precache_model: overflow")
             fail VmError.ScriptError
         }
         v.precache_models.push(name.clone())
-        v.h_precache(PRECACHE_MODEL, name)
+        v.h_precache(mut h, PRECACHE_MODEL, name)
     } else {
         if v.sound_index(s_ofs).is_some() {
             return
         }
         if v.precache_sounds.len() >= MAX_SOUNDS {
-            v.script_error("PF_precache_sound: overflow")
+            v.script_error(mut h, "PF_precache_sound: overflow")
             fail VmError.ScriptError
         }
         v.precache_sounds.push(name.clone())
-        v.h_precache(PRECACHE_SOUND, name)
+        v.h_precache(mut h, PRECACHE_SOUND, name)
     }
 }
 
@@ -1349,112 +1049,97 @@ priv fn Vm.bi_precache_file(mut v: Vm) -> () fails { VmError } {
     v.set_ret_word(word)?
 }
 
-priv fn Vm.bi_bprintn(mut v: Vm, argc: u64) -> () fails { VmError } {
+priv fn Vm.bi_bprintn<H: HostOps>(mut v: Vm, mut h: H, argc: u64) -> () fails { VmError } {
     let text = v.var_string(0, argc)?
-    v.h_print(PRINT_BPRINT, 0, text)
+    v.h_print(mut h, PRINT_BPRINT, 0, text)
 }
 
-priv fn Vm.bi_dprint(mut v: Vm, argc: u64) -> () fails { VmError } {
+priv fn Vm.bi_dprint<H: HostOps>(mut v: Vm, mut h: H, argc: u64) -> () fails { VmError } {
     let text = v.var_string(0, argc)?
-    v.h_print(PRINT_DPRINT, 0, text)
+    v.h_print(mut h, PRINT_DPRINT, 0, text)
 }
 
 /// sprint / centerprint: `which` 0 = sprint, 1 = centerprint.
-priv fn Vm.bi_sprint(mut v: Vm, argc: u64, which: u64) -> () fails { VmError } {
+priv fn Vm.bi_sprint<H: HostOps>(mut v: Vm, mut h: H, argc: u64, which: u64) -> () fails { VmError } {
     let entnum = v.parm_edict(0)?
     if entnum < 1 || entnum > v.maxclients {
-        v.h_print(PRINT_WARNING, 0, "tried to sprint to a non-client")
+        v.h_print(mut h, PRINT_WARNING, 0, "tried to sprint to a non-client")
         return
     }
     let text = v.var_string(1, argc)?
     if which == 0 {
-        v.h_print(PRINT_SPRINT, entnum, text)
+        v.h_print(mut h, PRINT_SPRINT, entnum, text)
     } else {
-        v.h_print(PRINT_CENTERPRINT, entnum, text)
+        v.h_print(mut h, PRINT_CENTERPRINT, entnum, text)
     }
 }
 
-priv fn Vm.bi_eprint(mut v: Vm) -> () fails { VmError } {
+priv fn Vm.bi_eprint<H: HostOps>(mut v: Vm, mut h: H) -> () fails { VmError } {
     let ed = v.parm_edict(0)?
-    v.h_print(PRINT_EPRINT, ed, "")
+    v.h_print(mut h, PRINT_EPRINT, ed, "")
 }
 
-priv fn Vm.bi_walkmove(mut v: Vm) -> () fails { VmError } {
+priv fn Vm.bi_walkmove<H: HostOps>(mut v: Vm, mut h: H) -> () fails { VmError } {
     let ed = v.self_edict()?
     let yaw = v.parm_float(0)?
     let dist = v.parm_float(1)?
-    let r = match v.h_walkmove(ed, yaw, dist) {
-        .Some(x) => x,
-        .None => 0.0
-    }
+    let r = v.h_walkmove(mut h, ed, yaw, dist)
     v.set_ret_float(r)?
 }
 
-priv fn Vm.bi_droptofloor(mut v: Vm) -> () fails { VmError } {
+priv fn Vm.bi_droptofloor<H: HostOps>(mut v: Vm, mut h: H) -> () fails { VmError } {
     let ed = v.self_edict()?
-    match v.h_droptofloor(ed) {
-        .Some(r) => {
-            if r.hit {
-                let f_origin = match v.syms.f_origin {
-                    .Some(o) => o,
-                    .None => { fail VmError.MissingField }
-                }
-                let f_flags = match v.syms.f_flags {
-                    .Some(o) => o,
-                    .None => { fail VmError.MissingField }
-                }
-                let f_ground = match v.syms.f_groundentity {
-                    .Some(o) => o,
-                    .None => { fail VmError.MissingField }
-                }
-                v.set_edict_vec(ed, f_origin, r.origin)?
-                let flags = v.get_edict_float(ed, f_flags)?.to_i32_sat() | FL_ONGROUND
-                v.set_edict_float(ed, f_flags, flags.to_f32())?
-                let ground_raw = v.edict_offset(r.ground)?
-                v.set_edict_word(ed, f_ground, ground_raw.to_u32())?
-                v.set_ret_float(1.0)?
-            } else {
-                v.set_ret_float(0.0)?
-            }
+    let r = v.h_droptofloor(mut h, ed)
+    if r.hit {
+        let f_origin = match v.syms.f_origin {
+            .Some(o) => o,
+            .None => { fail VmError.MissingField }
         }
-        .None => {
-            v.set_ret_float(0.0)?
+        let f_flags = match v.syms.f_flags {
+            .Some(o) => o,
+            .None => { fail VmError.MissingField }
         }
+        let f_ground = match v.syms.f_groundentity {
+            .Some(o) => o,
+            .None => { fail VmError.MissingField }
+        }
+        v.set_edict_vec(ed, f_origin, r.origin)?
+        let flags = v.get_edict_float(ed, f_flags)?.to_i32_sat() | FL_ONGROUND
+        v.set_edict_float(ed, f_flags, flags.to_f32())?
+        let ground_raw = v.edict_offset(r.ground)?
+        v.set_edict_word(ed, f_ground, ground_raw.to_u32())?
+        v.set_ret_float(1.0)?
+    } else {
+        v.set_ret_float(0.0)?
     }
 }
 
-priv fn Vm.bi_lightstyle(mut v: Vm) -> () fails { VmError } {
+priv fn Vm.bi_lightstyle<H: HostOps>(mut v: Vm, mut h: H) -> () fails { VmError } {
     let style = v.parm_float(0)?.to_i32_sat()
     if style < 0 || style.to_u64() >= MAX_LIGHTSTYLES {
         fail VmError.BadParm
     }
     let s_ofs = v.parm_string(1)?
     let val = v.string_str(s_ofs)
-    v.h_lightstyle(style.to_u64(), val)
+    v.h_lightstyle(mut h, style.to_u64(), val)
 }
 
-priv fn Vm.bi_checkbottom(mut v: Vm) -> () fails { VmError } {
+priv fn Vm.bi_checkbottom<H: HostOps>(mut v: Vm, mut h: H) -> () fails { VmError } {
     let ed = v.parm_edict(0)?
-    let r = match v.h_checkbottom(ed) {
-        .Some(x) => x,
-        .None => 0.0
-    }
+    let r = v.h_checkbottom(mut h, ed)
     v.set_ret_float(r)?
 }
 
-priv fn Vm.bi_pointcontents(mut v: Vm) -> () fails { VmError } {
+priv fn Vm.bi_pointcontents<H: HostOps>(mut v: Vm, mut h: H) -> () fails { VmError } {
     let p = v.parm_vector(0)?
-    let r = match v.h_pointcontents(p) {
-        .Some(x) => x,
-        .None => 0.0
-    }
+    let r = v.h_pointcontents(mut h, p)
     v.set_ret_float(r)?
 }
 
-priv fn Vm.bi_aim(mut v: Vm) -> () fails { VmError } {
+priv fn Vm.bi_aim<H: HostOps>(mut v: Vm, mut h: H) -> () fails { VmError } {
     let ed = v.parm_edict(0)?
     let speed = v.parm_float(1)?
-    match v.h_aim(ed, speed) {
+    match v.h_aim(mut h, ed, speed) {
         .Some(dir) => v.set_ret_vector(dir)?,
         .None => {
             // Safe default: straight ahead (C returns v_forward with no target).
@@ -1467,15 +1152,15 @@ priv fn Vm.bi_aim(mut v: Vm) -> () fails { VmError } {
     }
 }
 
-priv fn Vm.bi_particle(mut v: Vm) -> () fails { VmError } {
+priv fn Vm.bi_particle<H: HostOps>(mut v: Vm, mut h: H) -> () fails { VmError } {
     let org = v.parm_vector(0)?
     let dir = v.parm_vector(1)?
     let color = v.parm_float(2)?
     let count = v.parm_float(3)?
-    v.h_particle(org, dir, color, count)
+    v.h_particle(mut h, org, dir, color, count)
 }
 
-priv fn Vm.bi_ambientsound(mut v: Vm) -> () fails { VmError } {
+priv fn Vm.bi_ambientsound<H: HostOps>(mut v: Vm, mut h: H) -> () fails { VmError } {
     let pos = v.parm_vector(0)?
     let s_ofs = v.parm_string(1)?
     let vol = v.parm_float(2)?
@@ -1484,17 +1169,17 @@ priv fn Vm.bi_ambientsound(mut v: Vm) -> () fails { VmError } {
         let sample = v.string_str(s_ofs)
         let msg = qc_cat2("no precache: ", sample)
         let line = qc_cat2(msg, "\n")
-        v.h_print(PRINT_WARNING, 0, line)
+        v.h_print(mut h, PRINT_WARNING, 0, line)
         return
     }
     let sample = v.string_str(s_ofs)
-    v.h_ambientsound(pos, sample, vol, attn)
+    v.h_ambientsound(mut h, pos, sample, vol, attn)
 }
 
-priv fn Vm.bi_write(mut v: Vm, kind: u64) -> () fails { VmError } {
+priv fn Vm.bi_write<H: HostOps>(mut v: Vm, mut h: H, kind: u64) -> () fails { VmError } {
     let dest = v.parm_float(0)?.to_i32_sat()
     if dest < MSG_BROADCAST || dest > MSG_INIT {
-        v.script_error("WriteDest: bad destination")
+        v.script_error(mut h, "WriteDest: bad destination")
         fail VmError.ScriptError
     }
     if dest == MSG_ONE {
@@ -1505,24 +1190,24 @@ priv fn Vm.bi_write(mut v: Vm, kind: u64) -> () fails { VmError } {
         let raw = v.gword(g.to_i64())?
         let ed = v.edict_from_offset(raw.to_u64())?
         if ed < 1 || ed > v.maxclients {
-            v.script_error("WriteDest: not a client")
+            v.script_error(mut h, "WriteDest: not a client")
             fail VmError.ScriptError
         }
     }
     if kind == WRITE_STRING {
         let s_ofs = v.parm_string(1)?
         let text = v.string_str(s_ofs)
-        v.h_write_message(dest.to_u64(), kind, 0.0, text)
+        v.h_write_message(mut h, dest.to_u64(), kind, 0.0, text)
     } else if kind == WRITE_ENTITY {
         let ed = v.parm_edict(1)?
-        v.h_write_message(dest.to_u64(), kind, ed.to_f32(), "")
+        v.h_write_message(mut h, dest.to_u64(), kind, ed.to_f32(), "")
     } else {
         let val = v.parm_float(1)?
-        v.h_write_message(dest.to_u64(), kind, val, "")
+        v.h_write_message(mut h, dest.to_u64(), kind, val, "")
     }
 }
 
-priv fn Vm.bi_makestatic(mut v: Vm) -> () fails { VmError } {
+priv fn Vm.bi_makestatic<H: HostOps>(mut v: Vm, mut h: H) -> () fails { VmError } {
     let ent = v.parm_edict(0)?
     let f_model = match v.syms.f_model {
         .Some(o) => o,
@@ -1558,11 +1243,13 @@ priv fn Vm.bi_makestatic(mut v: Vm) -> () fails { VmError } {
     let skin = (v.get_edict_float(ent, f_skin)?.to_i32_sat() & 255).to_u64()
     let origin = v.get_edict_vec(ent, f_origin)?
     let angles = v.get_edict_vec(ent, f_angles)?
-    v.h_makestatic(idx, frame, colormap, skin, origin, angles)
+    v.h_makestatic(mut h, idx, frame, colormap, skin, origin, angles)
+    // ED_Free(ent): unlink notification, then the field clear.
+    h.unlink_edict(ent)
     v.free_edict(ent)?
 }
 
-priv fn Vm.bi_changelevel(mut v: Vm) -> () fails { VmError } {
+priv fn Vm.bi_changelevel<H: HostOps>(mut v: Vm, mut h: H) -> () fails { VmError } {
     // PF_changelevel: only issue once (svs.changelevel_issued).
     if v.changelevel_issued {
         return
@@ -1570,13 +1257,13 @@ priv fn Vm.bi_changelevel(mut v: Vm) -> () fails { VmError } {
     v.changelevel_issued = true
     let s_ofs = v.parm_string(0)?
     let level = v.string_str(s_ofs)
-    v.h_changelevel(level)
+    v.h_changelevel(mut h, level)
 }
 
-priv fn Vm.bi_setspawnparms(mut v: Vm) -> () fails { VmError } {
+priv fn Vm.bi_setspawnparms<H: HostOps>(mut v: Vm, mut h: H) -> () fails { VmError } {
     let ed = v.parm_edict(0)?
     if ed < 1 || ed > v.maxclients {
-        v.script_error("Entity is not a client")
+        v.script_error(mut h, "Entity is not a client")
         fail VmError.ScriptError
     }
     let g_parm1 = match v.syms.parm1_g {
@@ -1589,7 +1276,7 @@ priv fn Vm.bi_setspawnparms(mut v: Vm) -> () fails { VmError } {
     }
 }
 
-priv fn Vm.bi_movetogoal(mut v: Vm) -> () fails { VmError } {
+priv fn Vm.bi_movetogoal<H: HostOps>(mut v: Vm, mut h: H) -> () fails { VmError } {
     let ed = v.self_edict()?
     let f_goal = match v.syms.f_goalentity {
         .Some(o) => o,
@@ -1597,5 +1284,5 @@ priv fn Vm.bi_movetogoal(mut v: Vm) -> () fails { VmError } {
     }
     let goal = v.get_edict_edict(ed, f_goal)?
     let dist = v.parm_float(0)?
-    v.h_movetogoal(ed, goal, dist)
+    v.h_movetogoal(mut h, ed, goal, dist)
 }

@@ -359,6 +359,7 @@ priv fn Mini.call1_vec_ret(mut m: Mini, name: str, bi: u64, vec_global: u64, ret
 //=============================================================================
 
 test "execute returns a constant and clears the return slot" {
+    let host = Host {}
     let m = Mini.std()
     let k42 = m.global_f32("k42", 42.0)
     let f = m.add_fn("Answer")
@@ -367,7 +368,7 @@ test "execute returns a constant and clears the return slot" {
     m.emit(OP_DONE, 0, 0, 0)
     let p = mini_progs(m)?
     let vm = Vm.new(p)
-    let r = vm.execute(f, 0, 0, [])?
+    let r = vm.execute(mut host, f, 0, 0, [])?
     assert r.as_float() == 42.0
     assert r.as_bool()
     assert r.as_int() == 1109917696
@@ -375,6 +376,7 @@ test "execute returns a constant and clears the return slot" {
 }
 
 test "arithmetic opcodes and IFNOT/GOTO branches" {
+    let host = Host {}
     // Fc(x) = x > 2 ? (x + 1) * 2 : (x - 1) * 3
     let m = Mini.std()
     let k1 = m.global_f32("k1", 1.0)
@@ -401,10 +403,10 @@ test "arithmetic opcodes and IFNOT/GOTO branches" {
     m.emit(OP_DONE, 0, 0, 0)
     let p2 = mini_progs(m)?
     let vm = Vm.new(p2)
-    assert (vm.execute(f, 0, 0, [QcValue.Float(5.0)])?).as_float() == 12.0
-    assert (vm.execute(f, 0, 0, [QcValue.Float(2.5)])?).as_float() == 7.0
-    assert (vm.execute(f, 0, 0, [QcValue.Float(2.0)])?).as_float() == 3.0
-    assert (vm.execute(f, 0, 0, [QcValue.Float(1.5)])?).as_float() == 1.5
+    assert (vm.execute(mut host, f, 0, 0, [QcValue.Float(5.0)])?).as_float() == 12.0
+    assert (vm.execute(mut host, f, 0, 0, [QcValue.Float(2.5)])?).as_float() == 7.0
+    assert (vm.execute(mut host, f, 0, 0, [QcValue.Float(2.0)])?).as_float() == 3.0
+    assert (vm.execute(mut host, f, 0, 0, [QcValue.Float(1.5)])?).as_float() == 1.5
     // Comparison helpers: LE, GE, LT, EQ_F, NE_F, DIV_F, AND, OR, NOT_F.
     let m3 = Mini.std()
     let a = m3.global_f32("a", 4.0)
@@ -425,7 +427,7 @@ test "arithmetic opcodes and IFNOT/GOTO branches" {
     m3.emit(OP_RETURN, out.to_i64(), 0, 0)
     m3.emit(OP_DONE, 0, 0, 0)
     let vm3 = Vm.new(mini_progs(m3)?)
-    assert (vm3.execute(g, 0, 0, [])?).as_float() == 1.0
+    assert (vm3.execute(mut host, g, 0, 0, [])?).as_float() == 1.0
     // zero is unused except keeping the global defined
     assert vm3.global_float("zero")? == 0.0
     // DIV_F lives in its own tiny function: 7 / 2 = 3.5
@@ -439,10 +441,11 @@ test "arithmetic opcodes and IFNOT/GOTO branches" {
     m4.emit(OP_RETURN, gd.to_i64(), 0, 0)
     m4.emit(OP_DONE, 0, 0, 0)
     let vm4 = Vm.new(mini_progs(m4)?)
-    assert (vm4.execute(h, 0, 0, [])?).as_float() == 3.5
+    assert (vm4.execute(mut host, h, 0, 0, [])?).as_float() == 3.5
 }
 
 test "GOTO skips a statement" {
+    let host = Host {}
     let m = Mini.std()
     let k1 = m.global_f32("k1", 1.0)
     let k0 = m.global_f32("k0", 0.0)
@@ -459,10 +462,11 @@ test "GOTO skips a statement" {
     m.emit(OP_RETURN, res.to_i64(), 0, 0)
     m.emit(OP_DONE, 0, 0, 0)
     let vm = Vm.new(mini_progs(m)?)
-    assert (vm.execute(f, 0, 0, [])?).as_float() == 1.0
+    assert (vm.execute(mut host, f, 0, 0, [])?).as_float() == 1.0
 }
 
 test "CALL, parameter copy, return and locals restore" {
+    let host = Host {}
     // AddOne(x) = x + 1; Caller() = AddOne(5)
     let m = Mini.std()
     let k5 = m.global_f32("k5", 5.0)
@@ -485,7 +489,7 @@ test "CALL, parameter copy, return and locals restore" {
     m.emit(OP_RETURN, res.to_i64(), 0, 0)
     m.emit(OP_DONE, 0, 0, 0)
     let vm = Vm.new(mini_progs(m)?)
-    let r = vm.execute(caller, 0, 0, [])?
+    let r = vm.execute(mut host, caller, 0, 0, [])?
     assert r.as_float() == 6.0
     // Frame words are restored on leave: the callee's parameter word is back
     // to 0; add_tmp is a compiler temp global and keeps its value.
@@ -494,6 +498,7 @@ test "CALL, parameter copy, return and locals restore" {
 }
 
 test "recursive QC function through a global function pointer" {
+    let host = Host {}
     // Countdown(n): if n <= 0 { return 0 } ; return Countdown(n - 1) + 1
     let m = Mini.std()
     let k0 = m.global_f32("k0", 0.0)
@@ -518,14 +523,15 @@ test "recursive QC function through a global function pointer" {
     m.emit(OP_DONE, 0, 0, 0)
     m.set_global_bits(slot, f.to_u32())
     let vm = Vm.new(mini_progs(m)?)
-    assert (vm.execute(f, 0, 0, [QcValue.Float(5.0)])?).as_float() == 5.0
-    assert (vm.execute(f, 0, 0, [QcValue.Float(0.0)])?).as_float() == 0.0
+    assert (vm.execute(mut host, f, 0, 0, [QcValue.Float(5.0)])?).as_float() == 5.0
+    assert (vm.execute(mut host, f, 0, 0, [QcValue.Float(0.0)])?).as_float() == 0.0
     // The frame word was saved at entry and restored on leave.
     assert vm.gf32(p.to_i64())? == 0.0
     assert vm.frames.len() == 0
 }
 
 test "vector opcodes" {
+    let host = Host {}
     let m = Mini.std()
     let va = m.global_vec("va", 1.0, 2.0, 3.0)
     let vb = m.global_vec("vb", 4.0, 5.0, 6.0)
@@ -567,15 +573,15 @@ test "vector opcodes" {
     m.emit(OP_RETURN, res.to_i64(), 0, 0)
     m.emit(OP_DONE, 0, 0, 0)
     let vm = Vm.new(mini_progs(m)?)
-    let rv = (vm.execute(f_vec, 0, 0, [])?).as_vector()
+    let rv = (vm.execute(mut host, f_vec, 0, 0, [])?).as_vector()
     assert rv.x == 10.0 && rv.y == 14.0 && rv.z == 18.0
-    assert (vm.execute(f_dot, 0, 0, [])?).as_float() == 218.0
-    let rf = (vm.execute(f_fv, 0, 0, [])?).as_vector()
+    assert (vm.execute(mut host, f_dot, 0, 0, [])?).as_float() == 218.0
+    let rf = (vm.execute(mut host, f_fv, 0, 0, [])?).as_vector()
     assert rf.x == 2.0 && rf.y == 4.0 && rf.z == 6.0
-    let rs = (vm.execute(f_sub, 0, 0, [])?).as_vector()
+    let rs = (vm.execute(mut host, f_sub, 0, 0, [])?).as_vector()
     assert rs.x == 3.0 && rs.y == 3.0 && rs.z == 3.0
-    assert (vm.execute(f_eq, 0, 0, [])?).as_float() == 1.0
-    assert (vm.execute(f_nv, 0, 0, [])?).as_float() == 0.0
+    assert (vm.execute(mut host, f_eq, 0, 0, [])?).as_float() == 1.0
+    assert (vm.execute(mut host, f_nv, 0, 0, [])?).as_float() == 0.0
 }
 
 //=============================================================================
@@ -583,6 +589,7 @@ test "vector opcodes" {
 //=============================================================================
 
 test "edict field load/store opcodes and world assignment guard" {
+    let host = Host {}
     let m = Mini.std()
     // field word offsets
     let f_health = m.add_field("health", EV_FLOAT.to_i32(), 1)
@@ -640,32 +647,32 @@ test "edict field load/store opcodes and world assignment guard" {
     let ed = vm.spawn_edict()?
     assert ed == 2 // world 0, reserved client 1
     assert vm.num_edicts == 3
-    let r = vm.execute(f_health_fn, 0, 0, [QcValue.Edict(ed)])?
+    let r = vm.execute(mut host, f_health_fn, 0, 0, [QcValue.Edict(ed)])?
     assert r.as_float() == 50.0
     assert vm.edict_float(ed, "health")? == 50.0
-    let rv = vm.execute(f_origin_fn, 0, 0, [QcValue.Edict(ed), QcValue.Vector(vec3(7.0, 8.0, 9.0))])?
+    let rv = vm.execute(mut host, f_origin_fn, 0, 0, [QcValue.Edict(ed), QcValue.Vector(vec3(7.0, 8.0, 9.0))])?
     assert rv.as_vector().x == 7.0 && rv.as_vector().y == 8.0 && rv.as_vector().z == 9.0
     let stored = vm.edict_vector(ed, "origin")?
     assert stored.x == 7.0 && stored.y == 8.0 && stored.z == 9.0
     // World is writable while loading (state_active false).
     assert vm.state_active == false
-    let rw = vm.execute(f_health_fn, 0, 0, [QcValue.Edict(0)])?
+    let rw = vm.execute(mut host, f_health_fn, 0, 0, [QcValue.Edict(0)])?
     assert rw.as_float() == 50.0
     assert vm.edict_float(0, "health")? == 50.0
     // OP_ADDRESS to the world errors once the server is active.
     vm.set_active(true)
-    let active_res = try vm.execute(f_health_fn, 0, 0, [QcValue.Edict(0)])
+    let active_res = try vm.execute(mut host, f_health_fn, 0, 0, [QcValue.Edict(0)])
     assert match active_res {
         .Err(VmError.AssignmentToWorld) => true,
         _ => false,
     }
     // Other edicts stay writable while active.
-    let rok = vm.execute(f_health_fn, 0, 0, [QcValue.Edict(ed)])?
+    let rok = vm.execute(mut host, f_health_fn, 0, 0, [QcValue.Edict(ed)])?
     assert rok.as_float() == 50.0
-    let rload = vm.execute(f_load_fn, 0, 0, [QcValue.Edict(ed)])?
+    let rload = vm.execute(mut host, f_load_fn, 0, 0, [QcValue.Edict(ed)])?
     assert rload.as_float() == 50.0
     // out-of-range edict argument (slot 700 of 600)
-    let bad = try vm.execute(f_load_fn, 0, 0, [QcValue.Edict(700)])
+    let bad = try vm.execute(mut host, f_load_fn, 0, 0, [QcValue.Edict(700)])
     assert match bad {
         .Err(VmError.BadEdict(n)) => n == 700,
         _ => false,
@@ -676,6 +683,7 @@ test "edict field load/store opcodes and world assignment guard" {
 }
 
 test "ED_Alloc reuse policy and ED_Free field clearing" {
+    let host = Host {}
     let m = Mini.std()
     let _f_health = m.add_field("health", EV_FLOAT.to_i32(), 1)
     let f_origin = m.add_field("origin", EV_VECTOR.to_i32(), 3)
@@ -706,7 +714,7 @@ test "ED_Alloc reuse policy and ED_Free field clearing" {
     vm.set_edict_vec(e2, f_origin, vec3(1.0, 2.0, 3.0))?
     vm.set_edict_float(e2, f_modelindex, 5.0)?
     vm.set_edict_float(e2, f_frame, 12.0)?
-    let _ = vm.execute(f_rm, 0, 0, [QcValue.Edict(e2)])?
+    let _ = vm.execute(mut host, f_rm, 0, 0, [QcValue.Edict(e2)])?
     assert vm.is_free(e2)
     assert !vm.is_free(e3)
     assert vm.edict_float(e2, "nextthink")? == -1.0
@@ -725,7 +733,7 @@ test "ED_Alloc reuse policy and ED_Free field clearing" {
     // a slot freed at the current time and then jumped 0.4 ahead is not.
     let e5 = vm.spawn_edict()? // 4
     assert e5 == 4
-    let _ = vm.execute(f_rm, 0, 0, [QcValue.Edict(e3)])?
+    let _ = vm.execute(mut host, f_rm, 0, 0, [QcValue.Edict(e3)])?
     vm.set_time(10.0)
     // e3's freetime is 1.0 (< 2), so it is immediately eligible again.
     let e6 = vm.spawn_edict()?
@@ -733,7 +741,7 @@ test "ED_Alloc reuse policy and ED_Free field clearing" {
     // Freeing at time 10.0 and advancing 0.4 s: freetime is not < 2 and the
     // 0.5 s replacement-relaxation window has not passed, so ED_Alloc grows
     // num_edicts instead of reusing the slot.
-    let _ = vm.execute(f_rm, 0, 0, [QcValue.Edict(e6)])?
+    let _ = vm.execute(mut host, f_rm, 0, 0, [QcValue.Edict(e6)])?
     vm.set_time(10.4)
     let e7 = vm.spawn_edict()?
     assert e7 == 5
@@ -754,6 +762,7 @@ test "ED_Alloc reuse policy and ED_Free field clearing" {
 //=============================================================================
 
 test "string opcodes: EQ_S, NE_S, NOT_S and stored strings" {
+    let host = Host {}
     let m = Mini.std()
     let s_abc = m.add_string("abc")
     let s_abc2 = m.add_string("abc")
@@ -789,11 +798,11 @@ test "string opcodes: EQ_S, NE_S, NOT_S and stored strings" {
     m.emit(OP_RETURN, tmp.to_i64(), 0, 0)
     m.emit(OP_DONE, 0, 0, 0)
     let vm = Vm.new(mini_progs(m)?)
-    assert (vm.execute(make_eqs, 0, 0, [])?).as_float() == 1.0
-    assert (vm.execute(make_nes, 0, 0, [])?).as_float() == 1.0
-    assert (vm.execute(make_nes2, 0, 0, [])?).as_float() == 0.0
-    assert (vm.execute(make_nots0, 0, 0, [])?).as_float() == 1.0
-    assert (vm.execute(make_nots1, 0, 0, [])?).as_float() == 0.0
+    assert (vm.execute(mut host, make_eqs, 0, 0, [])?).as_float() == 1.0
+    assert (vm.execute(mut host, make_nes, 0, 0, [])?).as_float() == 1.0
+    assert (vm.execute(mut host, make_nes2, 0, 0, [])?).as_float() == 0.0
+    assert (vm.execute(mut host, make_nots0, 0, 0, [])?).as_float() == 1.0
+    assert (vm.execute(mut host, make_nots1, 0, 0, [])?).as_float() == 0.0
     // String results via ftos live in the same table.
     let ofs = vm.fresh_string("hello")
     assert vm.string_str(ofs) == "hello"
@@ -812,7 +821,7 @@ test "string opcodes: EQ_S, NE_S, NOT_S and stored strings" {
     let vm2 = Vm.new(mini_progs(m2)?)
     let _ = vm2.gword(bad.to_i64())?
     vm2.set_gword(bad.to_i64(), 999999)?
-    let r = try vm2.execute(fbad, 0, 0, [])
+    let r = try vm2.execute(mut host, fbad, 0, 0, [])
     assert match r {
         .Err(VmError.BadString(n)) => n == 999999,
         _ => false,
@@ -824,6 +833,7 @@ test "string opcodes: EQ_S, NE_S, NOT_S and stored strings" {
 //=============================================================================
 
 test "builtin makevectors writes v_forward/v_right/v_up" {
+    let host = Host {}
     let m = Mini.std()
     let g_fw = m.global_vec("v_forward", 0.0, 0.0, 0.0)
     let g_rt = m.global_vec("v_right", 0.0, 0.0, 0.0)
@@ -833,17 +843,19 @@ test "builtin makevectors writes v_forward/v_right/v_up" {
     let f_rt = m.call1_vec_ret("MvRt", BI_MAKEVECTORS, angles, g_rt.to_i64())
     let f_up = m.call1_vec_ret("MvUp", BI_MAKEVECTORS, angles, g_up.to_i64())
     let vm = Vm.new(mini_progs(m)?)
-    let fw = (vm.execute(f_fw, 0, 0, [])?).as_vector()
+    let fw = (vm.execute(mut host, f_fw, 0, 0, [])?).as_vector()
     assert std.f32.abs(fw.x) < 0.0001 && std.f32.abs(fw.y - 1.0) < 0.0001 && std.f32.abs(fw.z) < 0.0001
-    let rt = (vm.execute(f_rt, 0, 0, [])?).as_vector()
+    let rt = (vm.execute(mut host, f_rt, 0, 0, [])?).as_vector()
     assert std.f32.abs(rt.x - 1.0) < 0.0001 && std.f32.abs(rt.y) < 0.0001 && std.f32.abs(rt.z) < 0.0001
-    let up = (vm.execute(f_up, 0, 0, [])?).as_vector()
+    let up = (vm.execute(mut host, f_up, 0, 0, [])?).as_vector()
     assert std.f32.abs(up.x) < 0.0001 && std.f32.abs(up.y) < 0.0001 && std.f32.abs(up.z - 1.0) < 0.0001
-    assert vm.host_missing == 0
+    assert host.missing == 0
+    assert host.requests == 0
     assert vm.host_requests == 0
 }
 
 test "pure math builtins: normalize, vlen, fabs, rint, floor, ceil, vectoyaw, vectoangles" {
+    let host = Host {}
     let m = Mini.std()
     let v34 = m.global_vec("v34", 3.0, 4.0, 0.0)
     let v01 = m.global_vec("v01", 0.0, 1.0, 0.0)
@@ -860,43 +872,46 @@ test "pure math builtins: normalize, vlen, fabs, rint, floor, ceil, vectoyaw, ve
     let f_floor = m.call1_float("Floor", BI_FLOOR)
     let f_ceil = m.call1_float("Ceil", BI_CEIL)
     let vm = Vm.new(mini_progs(m)?)
-    let n = (vm.execute(f_norm, 0, 0, [])?).as_vector()
+    let n = (vm.execute(mut host, f_norm, 0, 0, [])?).as_vector()
     assert std.f32.abs(n.x - 0.6) < 0.0001 && std.f32.abs(n.y - 0.8) < 0.0001 && n.z == 0.0
-    assert (vm.execute(f_vlen, 0, 0, [])?).as_float() == 5.0
-    assert (vm.execute(f_yaw, 0, 0, [])?).as_float() == 90.0
-    assert (vm.execute(f_yaw2, 0, 0, [])?).as_float() == 180.0
-    let a1 = (vm.execute(f_ang, 0, 0, [])?).as_vector()
+    assert (vm.execute(mut host, f_vlen, 0, 0, [])?).as_float() == 5.0
+    assert (vm.execute(mut host, f_yaw, 0, 0, [])?).as_float() == 90.0
+    assert (vm.execute(mut host, f_yaw2, 0, 0, [])?).as_float() == 180.0
+    let a1 = (vm.execute(mut host, f_ang, 0, 0, [])?).as_vector()
     assert a1.x == 0.0 && a1.y == 90.0 && a1.z == 0.0
-    let a2 = (vm.execute(f_ang2, 0, 0, [])?).as_vector()
+    let a2 = (vm.execute(mut host, f_ang2, 0, 0, [])?).as_vector()
     assert a2.x == 90.0 && a2.y == 0.0 && a2.z == 0.0
-    assert (vm.execute(f_fabs, 0, 0, [QcValue.Float(-2.5)])?).as_float() == 2.5
-    assert (vm.execute(f_rint, 0, 0, [QcValue.Float(2.5)])?).as_float() == 3.0
-    assert (vm.execute(f_rint, 0, 0, [QcValue.Float(2.4)])?).as_float() == 2.0
-    assert (vm.execute(f_rint, 0, 0, [QcValue.Float(-2.5)])?).as_float() == -3.0
-    assert (vm.execute(f_floor, 0, 0, [QcValue.Float(-2.5)])?).as_float() == -3.0
-    assert (vm.execute(f_ceil, 0, 0, [QcValue.Float(2.1)])?).as_float() == 3.0
+    assert (vm.execute(mut host, f_fabs, 0, 0, [QcValue.Float(-2.5)])?).as_float() == 2.5
+    assert (vm.execute(mut host, f_rint, 0, 0, [QcValue.Float(2.5)])?).as_float() == 3.0
+    assert (vm.execute(mut host, f_rint, 0, 0, [QcValue.Float(2.4)])?).as_float() == 2.0
+    assert (vm.execute(mut host, f_rint, 0, 0, [QcValue.Float(-2.5)])?).as_float() == -3.0
+    assert (vm.execute(mut host, f_floor, 0, 0, [QcValue.Float(-2.5)])?).as_float() == -3.0
+    assert (vm.execute(mut host, f_ceil, 0, 0, [QcValue.Float(2.1)])?).as_float() == 3.0
     // normalize((0,0,0)) is (0,0,0), not NaN (no arg plumbing for a second
     // vector test, so use vlen of a zero vector instead)
-    assert vm.host_missing == 0
+    assert host.missing == 0
+    assert host.requests == 0
+    assert vm.host_requests == 0
 }
 
 test "ftos and vtos formatting and temp strings" {
+    let host = Host {}
     let m = Mini.std()
     let v123 = m.global_vec("v123", 1.0, 2.0, 3.0)
     let f_ftos = m.call1_float("Ftos", BI_FTOS)
     let f_vtos = m.call1_vec_ret("Vtos", BI_VTOS, v123, OFS_RETURN)
     let vm = Vm.new(mini_progs(m)?)
-    let s42 = (vm.execute(f_ftos, 0, 0, [QcValue.Float(42.0)])?).as_string_ofs()
+    let s42 = (vm.execute(mut host, f_ftos, 0, 0, [QcValue.Float(42.0)])?).as_string_ofs()
     assert qc_bytes_eq_str(vm.string_slice(s42), "42")
-    let sm7 = (vm.execute(f_ftos, 0, 0, [QcValue.Float(-7.0)])?).as_string_ofs()
+    let sm7 = (vm.execute(mut host, f_ftos, 0, 0, [QcValue.Float(-7.0)])?).as_string_ofs()
     assert qc_bytes_eq_str(vm.string_slice(sm7), "-7")
-    let s35 = (vm.execute(f_ftos, 0, 0, [QcValue.Float(3.5)])?).as_string_ofs()
+    let s35 = (vm.execute(mut host, f_ftos, 0, 0, [QcValue.Float(3.5)])?).as_string_ofs()
     assert qc_bytes_eq_str(vm.string_slice(s35), "  3.5")
-    let s1234 = (vm.execute(f_ftos, 0, 0, [QcValue.Float(12.34)])?).as_string_ofs()
+    let s1234 = (vm.execute(mut host, f_ftos, 0, 0, [QcValue.Float(12.34)])?).as_string_ofs()
     assert qc_bytes_eq_str(vm.string_slice(s1234), " 12.3")
     // Earlier temp strings stay valid (unlike C's overwritten pr_string_temp).
     assert qc_bytes_eq_str(vm.string_slice(s42), "42")
-    let vt = (vm.execute(f_vtos, 0, 0, [])?).as_string_ofs()
+    let vt = (vm.execute(mut host, f_vtos, 0, 0, [])?).as_string_ofs()
     assert qc_bytes_eq_str(vm.string_slice(vt), "'  1.0   2.0   3.0'")
     assert qc_fmt_f1(0.25) == "  0.2"
     assert qc_fmt_f1(-0.25) == " -0.2"
@@ -905,6 +920,7 @@ test "ftos and vtos formatting and temp strings" {
 }
 
 test "spawn, find, nextent, findradius builtins" {
+    let host = Host {}
     let m = Mini.std()
     let f_classname = m.add_field("classname", EV_STRING.to_i32(), 1)
     let f_origin = m.add_field("origin", EV_VECTOR.to_i32(), 3)
@@ -963,27 +979,27 @@ test "spawn, find, nextent, findradius builtins" {
     let progs = mini_progs(m)?
     let vm = Vm.new(progs)
     // spawn
-    let r1 = vm.execute(f_spawn, 0, 0, [])?
+    let r1 = vm.execute(mut host, f_spawn, 0, 0, [])?
     assert r1.as_edict() == 2
     assert vm.num_edicts == 3
-    let r2 = vm.execute(f_spawn, 0, 0, [])?
+    let r2 = vm.execute(mut host, f_spawn, 0, 0, [])?
     assert r2.as_edict() == 3
     assert vm.num_edicts == 4
     // nextent walks non-free slots: world -> 1 (client) -> 2 -> 3 -> world
-    assert (vm.execute(f_nextent, 0, 0, [QcValue.Edict(0)])?).as_edict() == 1
-    assert (vm.execute(f_nextent, 0, 0, [QcValue.Edict(1)])?).as_edict() == 2
-    assert (vm.execute(f_nextent, 0, 0, [QcValue.Edict(2)])?).as_edict() == 3
-    assert (vm.execute(f_nextent, 0, 0, [QcValue.Edict(3)])?).as_edict() == 0
+    assert (vm.execute(mut host, f_nextent, 0, 0, [QcValue.Edict(0)])?).as_edict() == 1
+    assert (vm.execute(mut host, f_nextent, 0, 0, [QcValue.Edict(1)])?).as_edict() == 2
+    assert (vm.execute(mut host, f_nextent, 0, 0, [QcValue.Edict(2)])?).as_edict() == 3
+    assert (vm.execute(mut host, f_nextent, 0, 0, [QcValue.Edict(3)])?).as_edict() == 0
     // find: monster is on edict 3
     let mon_ofs = vm.gword(g_mon.to_i64())?
     vm.set_edict_string_ofs(3, f_classname, mon_ofs.to_u64())?
-    let rf = vm.execute(f_find, 0, 0, [QcValue.Edict(0), QcValue.Raw(f_classname.to_u32()), QcValue.String(mon_ofs.to_u64())])?
+    let rf = vm.execute(mut host, f_find, 0, 0, [QcValue.Edict(0), QcValue.Raw(f_classname.to_u32()), QcValue.String(mon_ofs.to_u64())])?
     assert rf.as_edict() == 3
     let nope_ofs = vm.gword(g_nope.to_i64())?
-    let rn = vm.execute(f_find, 0, 0, [QcValue.Edict(0), QcValue.Raw(f_classname.to_u32()), QcValue.String(nope_ofs.to_u64())])?
+    let rn = vm.execute(mut host, f_find, 0, 0, [QcValue.Edict(0), QcValue.Raw(f_classname.to_u32()), QcValue.String(nope_ofs.to_u64())])?
     assert rn.as_edict() == 0
     // find starting at edict 3 finds nothing after it
-    let rn2 = vm.execute(f_find, 0, 0, [QcValue.Edict(3), QcValue.Raw(f_classname.to_u32()), QcValue.String(mon_ofs.to_u64())])?
+    let rn2 = vm.execute(mut host, f_find, 0, 0, [QcValue.Edict(3), QcValue.Raw(f_classname.to_u32()), QcValue.String(mon_ofs.to_u64())])?
     assert rn2.as_edict() == 0
     // findradius: edict 2 at (10,0,0) solid, edict 3 at (100,0,0) solid;
     // a 20-unit sphere around the origin only chains edict 2.
@@ -991,11 +1007,11 @@ test "spawn, find, nextent, findradius builtins" {
     vm.set_edict_vec(3, f_origin, vec3(100.0, 0.0, 0.0))?
     vm.set_edict_float(2, f_solid, 3.0)?
     vm.set_edict_float(3, f_solid, 3.0)?
-    let rr = vm.execute(f_radius, 0, 0, [QcValue.Vector(vec3(0.0, 0.0, 0.0)), QcValue.Float(20.0)])?
+    let rr = vm.execute(mut host, f_radius, 0, 0, [QcValue.Vector(vec3(0.0, 0.0, 0.0)), QcValue.Float(20.0)])?
     assert rr.as_edict() == 2
     assert vm.edict_edict(2, "chain")? == 0 // chain = world
     // radius 200 chains edict 3 -> edict 2 -> world
-    let rr2 = vm.execute(f_radius, 0, 0, [QcValue.Vector(vec3(0.0, 0.0, 0.0)), QcValue.Float(200.0)])?
+    let rr2 = vm.execute(mut host, f_radius, 0, 0, [QcValue.Vector(vec3(0.0, 0.0, 0.0)), QcValue.Float(200.0)])?
     assert rr2.as_edict() == 3
     assert vm.edict_edict(3, "chain")? == 2
     assert vm.edict_edict(2, "chain")? == 0
@@ -1004,11 +1020,12 @@ test "spawn, find, nextent, findradius builtins" {
 }
 
 test "builtin random is in [0,1) and changes" {
+    let host = Host {}
     let m = Mini.std()
     let f = m.call0("Rand", BI_RANDOM)
     let vm = Vm.new(mini_progs(m)?)
-    let a = (vm.execute(f, 0, 0, [])?).as_float()
-    let b = (vm.execute(f, 0, 0, [])?).as_float()
+    let a = (vm.execute(mut host, f, 0, 0, [])?).as_float()
+    let b = (vm.execute(mut host, f, 0, 0, [])?).as_float()
     assert a >= 0.0 && a < 1.0
     assert b >= 0.0 && b < 1.0
     assert a != b
@@ -1051,6 +1068,7 @@ priv fn t_host_print(kind: u64, client: u64, text: str) {
 }
 
 test "host print sink, log capture and host_missing accounting" {
+    let host = Host {}
     // Dprint("hello"); Bprint("a", "b")
     let m = Mini.std()
     let s_hello = m.add_string("hello")
@@ -1075,31 +1093,41 @@ test "host print sink, log capture and host_missing accounting" {
     m.emit(OP_CALL2, bp_slot.to_i64(), 0, 0)
     m.emit(OP_DONE, 0, 0, 0)
     let vm = Vm.new(mini_progs(m)?)
-    vm.log_enabled = true
-    // No host: safe default, counted as missing, still logged.
-    let _ = vm.execute(f_dp, 0, 0, [])?
+    host.log_enabled = true
+    // No print pointer: the Host wrapper logs the text, counts the missing
+    // callback and returns the trait's safe default (drop the text).
+    let _ = vm.execute(mut host, f_dp, 0, 0, [])?
     assert vm.host_requests == 1
-    assert vm.host_missing == 1
-    assert vm.log.len() == 1
-    assert vm.log[0] == "hello"
+    assert host.requests == 1
+    assert host.missing == 1
+    assert host.log.len() == 1
+    assert host.log[0] == "hello"
     // Varargs are concatenated across the argument slots (budget limits to 8).
-    let _ = vm.execute(f_bp, 0, 0, [])?
-    assert vm.log.len() == 2
-    assert vm.log[1] == "ab"
-    assert vm.host_missing == 2
-    // Host present: callback fires, host_missing stops growing.
-    vm.set_host(Host { print: .Some(t_host_print) })
-    let _ = vm.execute(f_dp, 0, 0, [])?
+    let _ = vm.execute(mut host, f_bp, 0, 0, [])?
+    assert host.log.len() == 2
+    assert host.log[1] == "ab"
+    assert vm.host_requests == 2
+    assert host.requests == 2
+    assert host.missing == 2
+    // Install the print pointer: callback fires, missing stops growing, the
+    // log still captures the text.
+    host.print = .Some(t_host_print)
+    let _ = vm.execute(mut host, f_dp, 0, 0, [])?
     assert vm.host_requests == 3
-    assert vm.host_missing == 2
-    assert vm.log.len() == 3
-    assert vm.log[2] == "hello"
-    vm.clear_host()
-    let _ = vm.execute(f_dp, 0, 0, [])?
-    assert vm.host_missing == 3
+    assert host.requests == 3
+    assert host.missing == 2
+    assert host.log.len() == 3
+    assert host.log[2] == "hello"
+    // Drop the pointer again: the safe default resumes and counts missing.
+    host.print = .None
+    let _ = vm.execute(mut host, f_dp, 0, 0, [])?
+    assert vm.host_requests == 4
+    assert host.requests == 4
+    assert host.missing == 3
 }
 
 test "host cvar callback and no-host default" {
+    let host = Host {}
     let m = Mini.std()
     let s_tp = m.add_string("teamplay")
     let g_tp = m.global_string("g_tp", s_tp)
@@ -1112,17 +1140,20 @@ test "host cvar callback and no-host default" {
     m.emit(OP_RETURN, OFS_RETURN, 0, 0)
     m.emit(OP_DONE, 0, 0, 0)
     let vm = Vm.new(mini_progs(m)?)
-    // Without host: safe default 0.0 and one missing call.
-    assert (vm.execute(f_cv, 0, 0, [])?).as_float() == 0.0
-    assert vm.host_missing == 1
-    // With host: the callback's answer flows back through OFS_RETURN.
-    vm.set_host(Host { cvar: .Some(t_host_cvar) })
-    assert (vm.execute(f_cv, 0, 0, [])?).as_float() == 1.5
-    assert vm.host_missing == 1
+    // Without the pointer: trait default 0.0 and one missing call.
+    assert (vm.execute(mut host, f_cv, 0, 0, [])?).as_float() == 0.0
+    assert host.missing == 1
+    assert host.requests == 1
+    // With the pointer: the callback's answer flows back through OFS_RETURN.
+    host.cvar = .Some(t_host_cvar)
+    assert (vm.execute(mut host, f_cv, 0, 0, [])?).as_float() == 1.5
+    assert host.missing == 1
+    assert host.requests == 2
     assert vm.host_requests == 2
 }
 
 test "traceline: safe default and host-supplied TraceResult" {
+    let host = Host {}
     let m = Mini.std()
     let g_all = m.global_f32("trace_allsolid", 0.0)
     let g_start = m.global_f32("trace_startsolid", 0.0)
@@ -1155,17 +1186,18 @@ test "traceline: safe default and host-supplied TraceResult" {
     let _ = g_dist
     let _ = g_ent
     // No host: fraction 1, endpos = v2, normal (0,0,1), ent world.
-    let r0 = vm.execute(f_tr, 0, 0, [])?
+    let r0 = vm.execute(mut host, f_tr, 0, 0, [])?
     assert r0.as_float() == 1.0
     let e0 = vm.global_vector("trace_endpos")?
     assert e0.x == 10.0 && e0.y == 0.0 && e0.z == 0.0
     assert vm.global_vector("trace_plane_normal")?.z == 1.0
     assert vm.global_float("trace_allsolid")? == 0.0
     assert vm.global_edict("trace_ent")? == 0
-    assert vm.host_missing == 1
+    assert host.missing == 1
+    assert host.requests == 1
     // Host result populates all trace_* globals.
-    vm.set_host(Host { trace: .Some(t_host_trace) })
-    let r1 = vm.execute(f_tr, 0, 0, [])?
+    host.trace = .Some(t_host_trace)
+    let r1 = vm.execute(mut host, f_tr, 0, 0, [])?
     assert r1.as_float() == 0.5
     assert vm.global_float("trace_startsolid")? == 1.0
     assert vm.global_float("trace_inwater")? == 1.0
@@ -1174,11 +1206,13 @@ test "traceline: safe default and host-supplied TraceResult" {
     let e1 = vm.global_vector("trace_endpos")?
     assert e1.x == 1.0 && e1.y == 2.0 && e1.z == 3.0
     assert vm.global_edict("trace_ent")? == 2
-    assert vm.host_missing == 1
+    assert host.missing == 1
+    assert host.requests == 2
     assert vm.host_requests == 2
 }
 
 test "error and objerror abort with ScriptError" {
+    let host = Host {}
     let m = Mini.std()
     let s_boom = m.add_string("boom")
     let g_boom = m.global_string("g_boom", s_boom)
@@ -1198,29 +1232,34 @@ test "error and objerror abort with ScriptError" {
     m.emit(OP_CALL1, ob_slot.to_i64(), 0, 0)
     m.emit(OP_DONE, 0, 0, 0)
     let vm = Vm.new(mini_progs(m)?)
-    vm.log_enabled = true
-    let r = try vm.execute(f_err, 0, 0, [])
+    host.log_enabled = true
+    let r = try vm.execute(mut host, f_err, 0, 0, [])
     assert match r {
         .Err(VmError.ScriptError) => true,
         _ => false,
     }
-    assert vm.log.len() == 1
-    assert vm.log[0] == "======SERVER ERROR in DoError:\nboom"
+    assert host.log.len() == 1
+    assert host.log[0] == "======SERVER ERROR in DoError:\nboom"
+    assert host.missing == 1 // error text went through print with no pointer
     // objerror also frees self
     let e = vm.spawn_edict()?
-    let r2 = try vm.execute(f_obj, e, 0, [])
+    let r2 = try vm.execute(mut host, f_obj, e, 0, [])
     assert match r2 {
         .Err(VmError.ScriptError) => true,
         _ => false,
     }
     assert vm.is_free(e)
-    assert vm.log[1] == "======OBJECT ERROR in DoObjError:\nboom"
+    assert host.log[1] == "======OBJECT ERROR in DoObjError:\nboom"
+    assert host.missing == 2
+    assert host.requests == 2
+    assert vm.host_requests == 2
     // The `self` global still holds the objerror target (execute stamped it;
     // the mini progs names that global "self" via global_entity below).
     assert vm.self_edict()? == e
 }
 
 test "setorigin/setsize/setmodel and precache host boundary" {
+    let host = Host {}
     let m = Mini.std()
     let _f_origin = m.add_field("origin", EV_VECTOR.to_i32(), 3)
     let _f_mins = m.add_field("mins", EV_VECTOR.to_i32(), 3)
@@ -1284,11 +1323,14 @@ test "setorigin/setsize/setmodel and precache host boundary" {
 
     let vm = Vm.new(mini_progs(m)?)
     let e = vm.spawn_edict()?
-    let _ = vm.execute(f_so, 0, 0, [QcValue.Edict(e)])?
+    let _ = vm.execute(mut host, f_so, 0, 0, [QcValue.Edict(e)])?
     let o = vm.edict_vector(e, "origin")?
     assert o.x == 1.0 && o.y == 2.0 && o.z == 3.0
-    assert vm.host_missing == 0 // link notification is not a missing call
-    let _ = vm.execute(f_ss, 0, 0, [QcValue.Edict(e)])?
+    // link_edict is a notification: not a request, not counted missing.
+    assert host.missing == 0
+    assert host.requests == 0
+    assert vm.host_requests == 0
+    let _ = vm.execute(mut host, f_ss, 0, 0, [QcValue.Edict(e)])?
     let mn = vm.edict_vector(e, "mins")?
     let mx = vm.edict_vector(e, "maxs")?
     let sz = vm.edict_vector(e, "size")?
@@ -1297,24 +1339,30 @@ test "setorigin/setsize/setmodel and precache host boundary" {
     assert sz.x == 32.0 && sz.y == 32.0 && sz.z == 56.0
     // precache_model during loading registers the name and returns its arg.
     let mod_word = vm.gword(g_model.to_i64())?
-    let pm = vm.execute(f_pm, 0, 0, [QcValue.String(mod_word.to_u64())])?
+    let pm = vm.execute(mut host, f_pm, 0, 0, [QcValue.String(mod_word.to_u64())])?
     assert pm.as_string_ofs() == mod_word.to_u64()
     assert vm.precache_models.len() == 1
     assert vm.precache_models[0] == "maps/start.bsp"
-    assert vm.host_missing == 1 // precache host notification missing
+    assert host.missing == 1 // precache host notification missing
+    assert host.requests == 1
+    assert vm.host_requests == 1
     // Duplicate precache is a no-op; second distinct model gets index 1.
-    let _ = vm.execute(f_pm, 0, 0, [QcValue.String(mod_word.to_u64())])?
+    let _ = vm.execute(mut host, f_pm, 0, 0, [QcValue.String(mod_word.to_u64())])?
     assert vm.precache_models.len() == 1
-    assert vm.host_missing == 1
+    assert host.missing == 1
+    assert host.requests == 1
     let bad_word = vm.gword(g_bad.to_i64())?
-    let _ = vm.execute(f_pm, 0, 0, [QcValue.String(bad_word.to_u64())])?
+    let _ = vm.execute(mut host, f_pm, 0, 0, [QcValue.String(bad_word.to_u64())])?
     assert vm.precache_models.len() == 2
-    assert vm.host_missing == 2
+    assert host.missing == 2
+    assert host.requests == 2
     // setmodel resolves through the precache table: index 1, model field set.
-    let _ = vm.execute(f_sm, 0, 0, [QcValue.Edict(e), QcValue.String(bad_word.to_u64())])?
+    let _ = vm.execute(mut host, f_sm, 0, 0, [QcValue.Edict(e), QcValue.String(bad_word.to_u64())])?
     assert vm.edict_float(e, "modelindex")? == 1.0
     assert vm.edict_string_ofs(e, "model")? == bad_word.to_u64()
-    assert vm.host_missing == 3
+    assert host.missing == 3
+    assert host.requests == 3
+    assert vm.host_requests == 3
     // setmodel with an uncached model is a QC error.
     vm.set_active(false)
     let m2 = Mini.std()
@@ -1342,26 +1390,32 @@ test "setorigin/setsize/setmodel and precache host boundary" {
     m2.emit(OP_RETURN, OFS_RETURN, 0, 0)
     m2.emit(OP_DONE, 0, 0, 0)
     let vm2 = Vm.new(mini_progs(m2)?)
-    vm2.log_enabled = true
+    host.log_enabled = true
     let e2 = vm2.spawn_edict()?
     let unc_word = vm2.gword(gu.to_i64())?
-    let r = try vm2.execute(f_sm2, 0, 0, [QcValue.Edict(e2), QcValue.String(unc_word.to_u64())])
+    let r = try vm2.execute(mut host, f_sm2, 0, 0, [QcValue.Edict(e2), QcValue.String(unc_word.to_u64())])
     assert match r {
         .Err(VmError.ScriptError) => true,
         _ => false,
     }
-    assert vm2.log[0] == "no precache: models/uncached.mdl\n"
+    assert host.log[0] == "no precache: models/uncached.mdl\n"
+    assert host.missing == 4 // the ScriptError text is a print too
+    assert vm2.host_requests == 1
     // precache after spawn fails (C: only during ss_loading).
     vm2.set_active(true)
-    let r2 = try vm2.execute(f_pm2, 0, 0, [QcValue.String(unc_word.to_u64())])
+    let r2 = try vm2.execute(mut host, f_pm2, 0, 0, [QcValue.String(unc_word.to_u64())])
     assert match r2 {
         .Err(VmError.ScriptError) => true,
         _ => false,
     }
     assert vm2.precache_models.len() == 0
+    assert vm2.host_requests == 2
+    assert host.missing == 5
+    assert host.requests == 5
 }
 
 test "unsupported builtin slots report UnimplementedBuiltin" {
+    let host = Host {}
     let m = Mini.std()
     let bf = m.add_builtin("sin_b", 60)
     let slot = m.slot_bits(bf.to_u32())
@@ -1370,7 +1424,7 @@ test "unsupported builtin slots report UnimplementedBuiltin" {
     m.emit(OP_CALL1, slot.to_i64(), 0, 0)
     m.emit(OP_DONE, 0, 0, 0)
     let vm = Vm.new(mini_progs(m)?)
-    let r = try vm.execute(f, 0, 0, [QcValue.Float(1.0)])
+    let r = try vm.execute(mut host, f, 0, 0, [QcValue.Float(1.0)])
     assert match r {
         .Err(VmError.UnimplementedBuiltin(id)) => id == 60,
         _ => false,
@@ -1384,7 +1438,7 @@ test "unsupported builtin slots report UnimplementedBuiltin" {
     m2.emit(OP_CALL0, slot2.to_i64(), 0, 0)
     m2.emit(OP_DONE, 0, 0, 0)
     let vm2 = Vm.new(mini_progs(m2)?)
-    let r2 = try vm2.execute(f2, 0, 0, [])
+    let r2 = try vm2.execute(mut host, f2, 0, 0, [])
     assert match r2 {
         .Err(VmError.BadBuiltin(id)) => id == 200,
         _ => false,
@@ -1396,13 +1450,14 @@ test "unsupported builtin slots report UnimplementedBuiltin" {
 //=============================================================================
 
 test "interpreter errors: bad opcode, bad function, null call, runaway, stack" {
+    let host = Host {}
     // Bad opcode
     let m = Mini.std()
     let f = m.add_fn("BadOp")
     m.begin(f)
     m.emit(200, 0, 0, 0)
     let vm = Vm.new(mini_progs(m)?)
-    let r = try vm.execute(f, 0, 0, [])
+    let r = try vm.execute(mut host, f, 0, 0, [])
     assert match r {
         .Err(VmError.BadOpcode(op)) => op == 200,
         _ => false,
@@ -1422,27 +1477,27 @@ test "interpreter errors: bad opcode, bad function, null call, runaway, stack" {
     m2.emit(OP_DONE, 0, 0, 0)
     let bi_fn = m2.add_builtin("rand_b", BI_RANDOM)
     let vm2 = Vm.new(mini_progs(m2)?)
-    let r_entry = try vm2.execute(9999, 0, 0, [])
+    let r_entry = try vm2.execute(mut host, 9999, 0, 0, [])
     assert match r_entry {
         .Err(VmError.BadFunction(n)) => n == 9999,
         _ => false,
     }
-    let r_zero = try vm2.execute(0, 0, 0, [])
+    let r_zero = try vm2.execute(mut host, 0, 0, 0, [])
     assert match r_zero {
         .Err(VmError.BadFunction(n)) => n == 0,
         _ => false,
     }
-    let r_builtin_entry = try vm2.execute(bi_fn, 0, 0, [])
+    let r_builtin_entry = try vm2.execute(mut host, bi_fn, 0, 0, [])
     assert match r_builtin_entry {
         .Err(VmError.BadFunction(n)) => n == bi_fn,
         _ => false,
     }
-    let r_null = try vm2.execute(f_null, 0, 0, [])
+    let r_null = try vm2.execute(mut host, f_null, 0, 0, [])
     assert match r_null {
         .Err(VmError.NullFunction) => true,
         _ => false,
     }
-    let r_big = try vm2.execute(f_big, 0, 0, [])
+    let r_big = try vm2.execute(mut host, f_big, 0, 0, [])
     assert match r_big {
         .Err(VmError.BadFunction(n)) => n == 9999,
         _ => false,
@@ -1455,7 +1510,7 @@ test "interpreter errors: bad opcode, bad function, null call, runaway, stack" {
     m3.emit(OP_GOTO, 0, 0, 0)
     m3.emit(OP_DONE, 0, 0, 0)
     let vm3 = Vm.new(mini_progs(m3)?)
-    let r_loop = try vm3.execute(f_loop, 0, 0, [])
+    let r_loop = try vm3.execute(mut host, f_loop, 0, 0, [])
     assert match r_loop {
         .Err(VmError.RunawayLoop) => true,
         _ => false,
@@ -1470,7 +1525,7 @@ test "interpreter errors: bad opcode, bad function, null call, runaway, stack" {
     m4.emit(OP_DONE, 0, 0, 0)
     m4.set_global_bits(slot, f_inf.to_u32())
     let vm4 = Vm.new(mini_progs(m4)?)
-    let r_inf = try vm4.execute(f_inf, 0, 0, [])
+    let r_inf = try vm4.execute(mut host, f_inf, 0, 0, [])
     assert match r_inf {
         .Err(VmError.StackOverflow) => true,
         _ => false,
@@ -1483,10 +1538,10 @@ test "interpreter errors: bad opcode, bad function, null call, runaway, stack" {
     m5.emit(OP_RETURN, k9.to_i64(), 0, 0)
     m5.emit(OP_DONE, 0, 0, 0)
     let vm5 = Vm.new(mini_progs(m5)?)
-    assert (vm5.execute(f_ok, 0, 0, [])?).as_float() == 9.0
+    assert (vm5.execute(mut host, f_ok, 0, 0, [])?).as_float() == 9.0
 
     // Bad self edict and too many arguments
-    let r_self = try vm5.execute(f_ok, 9000, 0, [])
+    let r_self = try vm5.execute(mut host, f_ok, 9000, 0, [])
     assert match r_self {
         .Err(VmError.BadEdict(n)) => n == 9000,
         _ => false,
@@ -1496,11 +1551,134 @@ test "interpreter errors: bad opcode, bad function, null call, runaway, stack" {
         QcValue.Float(1.0), QcValue.Float(1.0), QcValue.Float(1.0),
         QcValue.Float(1.0), QcValue.Float(1.0), QcValue.Float(1.0),
     ]
-    let r_args = try vm5.execute(f_ok, 0, 0, many)
+    let r_args = try vm5.execute(mut host, f_ok, 0, 0, many)
     assert match r_args {
         .Err(VmError.TooManyArgs) => true,
         _ => false,
     }
+}
+
+/// Game-style stateful host: ordinary struct fields + `impl HostOps`, no
+/// globals, no capturing closures. Only the methods it cares about are
+/// overridden; everything else inherits the trait's safe defaults.
+priv struct TestGame {
+    teamplay: f32 = 0.5
+    skill: f32 = 0.25
+    cvar_calls: u64 = 0
+    link_calls: u64 = 0
+    linked: Vec<u64> = Vec.new<u64>()
+    prints: Vec<str> = Vec.new<str>()
+    /// Requests a host method could not run re-entrantly (nested QC calls
+    /// are deferred to the driver, which drains this after execute returns).
+    pending: Vec<u64> = Vec.new<u64>()
+}
+
+impl HostOps for TestGame {
+    fn print(mut h: TestGame, kind: u64, client: u64, text: str) {
+        let _ = kind
+        let _ = client
+        h.prints.push(text.clone())
+    }
+
+    fn cvar(mut h: TestGame, name: str) -> f32 {
+        h.cvar_calls += 1
+        if name == "teamplay" {
+            h.teamplay
+        } else if name == "skill" {
+            h.skill
+        } else {
+            0.0
+        }
+    }
+
+    fn link_edict(mut h: TestGame, edict: u64) {
+        h.link_calls += 1
+        h.linked.push(edict)
+    }
+
+    fn movetogoal(mut h: TestGame, self_ed: u64, goal: u64, dist: f32) {
+        let _ = dist
+        // Deferred request: record it instead of calling back into the VM.
+        h.pending.push(self_ed * 1000 + goal)
+    }
+}
+
+test "custom HostOps impl: mutating host state and a deferred request" {
+    // StartFrame on the retail progs with TestGame as the host: cvar() reads
+    // the struct's own fields and bumps its own counter.
+    provide { std.sys.Host } {
+        let .Some(raw) = t_real_progs()? else {
+            return
+        }
+        let p = Progs.parse(raw.view_of())?
+        let vm = Vm.new(p)
+        let game = TestGame {}
+        let f = Progs.function_index(vm.progs, "StartFrame") ?? 0
+        let _ = vm.execute(mut game, f, 0, 0, [])?
+        assert vm.global_float("teamplay")? == 0.5
+        assert vm.global_float("skill")? == 0.25
+        assert game.cvar_calls == 2
+        assert vm.host_requests == 2
+        assert game.prints.len() == 0
+    }
+
+    // Mini progs: dprint -> print(), setorigin -> link_edict(), movetogoal ->
+    // deferred pending entry drained by the driver after execute returns.
+    let m = Mini.std()
+    let _f_origin = m.add_field("origin", EV_VECTOR.to_i32(), 3)
+    let f_goal = m.add_field("goalentity", EV_ENTITY.to_i32(), 1)
+    let _ = m.global_entity("self", 0)
+    let g_msg = m.global_string("g_msg", m.add_string("hi from game"))
+    let g_org = m.global_vec("g_org", 4.0, 5.0, 6.0)
+
+    // DoPrint(): dprint("hi from game")
+    let dp_slot = m.slot_bits(m.add_builtin("dprint_b", BI_DPRINT).to_u32())
+    let f_print = m.add_fn("DoPrint")
+    m.begin(f_print)
+    m.emit(OP_STORE_F, g_msg.to_i64(), OFS_PARM0, 0)
+    m.emit(OP_CALL1, dp_slot.to_i64(), 0, 0)
+    m.emit(OP_DONE, 0, 0, 0)
+
+    // DoSetOrigin(e): setorigin(e, g_org)
+    let so_slot = m.slot_bits(m.add_builtin("setorigin_b", BI_SETORIGIN).to_u32())
+    let p1 = m.alloc(1)
+    let f_setorg = m.add_fn("DoSetOrigin")
+    m.set_parms(f_setorg, p1, 1, 1, [1, 0, 0, 0, 0, 0, 0, 0])
+    m.begin(f_setorg)
+    m.emit(OP_STORE_F, p1.to_i64(), OFS_PARM0, 0)
+    m.emit(OP_STORE_V, g_org.to_i64(), OFS_PARM0 + 3, 0)
+    m.emit(OP_CALL2, so_slot.to_i64(), 0, 0)
+    m.emit(OP_DONE, 0, 0, 0)
+
+    // DoMoveGoal(dist): movetogoal(dist); the mini progs names no
+    // flags/enemy fields, so only self.goalentity is read by the VM.
+    let mt_slot = m.slot_bits(m.add_builtin("movetogoal_b", BI_MOVETOGOAL).to_u32())
+    let f_mv = m.add_fn("DoMoveGoal")
+    m.begin(f_mv)
+    m.emit(OP_CALL1, mt_slot.to_i64(), 0, 0)
+    m.emit(OP_DONE, 0, 0, 0)
+
+    let vm = Vm.new(mini_progs(m)?)
+    let game = TestGame {}
+    let _ = vm.execute(mut game, f_print, 0, 0, [])?
+    assert game.prints.len() == 1
+    assert game.prints[0] == "hi from game"
+    let e = vm.spawn_edict()?
+    let goal = vm.spawn_edict()?
+    let _ = vm.execute(mut game, f_setorg, 0, 0, [QcValue.Edict(e)])?
+    assert game.link_calls == 1
+    assert game.linked[0] == e
+    assert vm.edict_vector(e, "origin")?.z == 6.0
+    assert vm.host_requests == 1 // print counts; setorigin's link notification does not
+    vm.set_edict_edict(e, f_goal, goal)?
+    let _ = vm.execute(mut game, f_mv, e, 0, [QcValue.Float(10.0)])?
+    assert vm.host_requests == 2 // print + movetogoal
+    assert game.pending.len() == 1
+    assert game.pending[0] == e * 1000 + goal
+    // The driver drains the deferred request with a fresh execute call once
+    // the first one has returned (the VM is not re-entrant).
+    let queued = game.pending[0]
+    assert queued == 2003
 }
 
 //=============================================================================
@@ -1508,6 +1686,7 @@ test "interpreter errors: bad opcode, bad function, null call, runaway, stack" {
 //=============================================================================
 
 test "real progs.dat: Vm.new state and main() execution" {
+    let host = Host {}
     provide { std.sys.Host } {
         let .Some(raw) = t_real_progs()? else {
             return
@@ -1534,16 +1713,17 @@ test "real progs.dat: Vm.new state and main() execution" {
         // precache_sound calls (see the disassembly notes in AGENTS.md).
         let main_i = Progs.function_index(vm.progs, "main") ?? 0
         assert main_i == 208
-        vm.log_enabled = true
-        let r = vm.execute(main_i, 0, 0, [])?
+        host.log_enabled = true
+        let r = vm.execute(mut host, main_i, 0, 0, [])?
         assert r.as_float() == 0.0
-        assert vm.log.len() == 1
-        assert vm.log[0] == "main function\n"
+        assert host.log.len() == 1
+        assert host.log[0] == "main function\n"
         assert vm.precache_sounds.len() == 5
         assert vm.precache_models.len() == 0
         // The dprint and precache_sound host notifications all counted as
         // missing (precache_file is pure).
-        assert vm.host_missing == 1 + 5
+        assert host.missing == 1 + 5
+        assert host.requests == 6
         assert vm.host_requests == 6
         assert vm.frames.len() == 0
         // The globals self/other were stamped (world = 0).
@@ -1552,6 +1732,7 @@ test "real progs.dat: Vm.new state and main() execution" {
 }
 
 test "real progs.dat: SetNewParms writes the parm globals" {
+    let host = Host {}
     provide { std.sys.Host } {
         let .Some(raw) = t_real_progs()? else {
             return
@@ -1560,7 +1741,7 @@ test "real progs.dat: SetNewParms writes the parm globals" {
         let vm = Vm.new(p)
         let f = Progs.function_index(vm.progs, "SetNewParms") ?? 0
         assert f == 216
-        let _ = vm.execute(f, 0, 0, [])?
+        let _ = vm.execute(mut host, f, 0, 0, [])?
         // IT_SHOTGUN | IT_AXE = 1 | 4096; then 100, 0, 25, 0, 0, 0, 1, 0.
         assert vm.global_float("parm1")? == 4097.0
         assert vm.global_float("parm2")? == 100.0
@@ -1574,35 +1755,40 @@ test "real progs.dat: SetNewParms writes the parm globals" {
         // The BITOR opcode on floats went through integer conversion:
         // parm1 is the int-typed result 4097 stored as a float.
         assert vm.global_int("parm1")? == 1166018560 // float bits of 4097.0
-        assert vm.host_missing == 0
+        assert host.missing == 0
+        assert host.requests == 0
+        assert vm.host_requests == 0
     }
 }
 
 test "real progs.dat: StartFrame calls the cvar() builtin through the host" {
+    let host = Host {}
     provide { std.sys.Host } {
         let .Some(raw) = t_real_progs()? else {
             return
         }
         let p = Progs.parse(raw.view_of())?
         let vm = Vm.new(p)
-        vm.set_host(Host { cvar: .Some(t_host_cvar) })
+        host.cvar = .Some(t_host_cvar)
         let f = Progs.function_index(vm.progs, "StartFrame") ?? 0
         assert f == 210
-        let _ = vm.execute(f, 0, 0, [])?
+        let _ = vm.execute(mut host, f, 0, 0, [])?
         // StartFrame: teamplay = cvar("teamplay"); skill = cvar("skill");
         // framecount = framecount + 1.
         assert vm.global_float("teamplay")? == 1.5
         assert vm.global_float("skill")? == 0.25
         assert vm.global_float("framecount")? == 1.0
         assert vm.host_requests == 2
-        assert vm.host_missing == 0
+        assert host.requests == 2
+        assert host.missing == 0
         // A second frame increments framecount again.
-        let _ = vm.execute(f, 0, 0, [])?
+        let _ = vm.execute(mut host, f, 0, 0, [])?
         assert vm.global_float("framecount")? == 2.0
     }
 }
 
 test "real progs.dat: worldspawn runs to completion with host stubs" {
+    let host = Host {}
     provide { std.sys.Host } {
         let .Some(raw) = t_real_progs()? else {
             return
@@ -1611,10 +1797,10 @@ test "real progs.dat: worldspawn runs to completion with host stubs" {
         let vm = Vm.new(p)
         // Mimic SV_SpawnServer: the world model is precache slot 0.
         vm.add_precached_model("maps/start.bsp")
-        vm.log_enabled = true
+        host.log_enabled = true
         let f = Progs.function_index(vm.progs, "worldspawn") ?? 0
         assert f == 209
-        let r = try vm.execute(f, 0, 0, [])
+        let r = try vm.execute(mut host, f, 0, 0, [])
         let res = r?
         assert res.as_float() == 0.0
         let we = vm.self_edict()? // self is the world while worldspawn runs
@@ -1626,13 +1812,14 @@ test "real progs.dat: worldspawn runs to completion with host stubs" {
         assert vm.precache_models.len() == 27
         assert vm.precache_models[0] == "maps/start.bsp"
         assert vm.num_edicts == 6
-        assert vm.log.is_empty()
+        assert host.log.is_empty()
         // 103 host-dependent calls (2 cvar_set + 63 sound + 26 model
         // precache + 13 lightstyle = 104 minus one duplicate precache_sound
         // that returned before notifying the host); all fell back to the
         // safe default because no callbacks were installed.
         assert vm.host_requests == 103
-        assert vm.host_missing == 103
+        assert host.requests == 103
+        assert host.missing == 103
         // worldspawn itself never calls setmodel: the engine sets the world
         // model (SV_SpawnServer does `sv.edicts->v.model = modelname` and
         // modelindex 0). The VM leaves the fields untouched.

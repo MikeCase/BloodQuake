@@ -1,0 +1,8 @@
+Package {
+    name: "bqgame"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "q1fs", source: .Path { path: "../pilot" } }
+        Dep { name: "q1qc", source: .Path { path: "../qc" } }
+    ]
+}

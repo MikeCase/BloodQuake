@@ -1,0 +1,488 @@
+// q1qc — host boundary for the QuakeC VM.
+//
+// The VM is generic over its host: `vm.execute(mut host, func, self, other, args)`.
+// `HostOps` has one method per world-dependent builtin, and every method has a
+// safe default, so an embedder (the `game` server, a test double) implements
+// only what it supports and keeps its own state in its own fields — no globals,
+// no capturing closures. Every method takes `mut h: Self` so an implementation
+// can mutate itself (timers, links, entity lists, counters).
+//
+// Counting: `Vm.host_requests` counts every host-dependent builtin call; the VM
+// bumps it before calling the HostOps method. `link_edict`/`unlink_edict` are
+// optional notifications and are NOT counted. `Host` (below) is the ready-made
+// fn-pointer table: `impl HostOps for Host` calls the pointer or falls back to
+// the trait's safe default, counting `requests` and `missing` for its caller.
+//
+// `aim` is the one method whose default is computed by the VM: returning
+// `.None` makes the builtin answer with `v_forward` (C's no-target result).
+// `Host` also owns the optional print log (`log_enabled`/`log`) used by tests;
+// the VM itself has no logging state.
+
+namespace q1qc
+
+// Host.print kinds.
+pub const PRINT_BPRINT: u64 = 0
+pub const PRINT_SPRINT: u64 = 1
+pub const PRINT_CENTERPRINT: u64 = 2
+pub const PRINT_DPRINT: u64 = 3
+/// eprint: `client` is the edict number a host should dump.
+pub const PRINT_EPRINT: u64 = 4
+pub const PRINT_COREDUMP: u64 = 5
+/// error/objerror and PR_RunError text.
+pub const PRINT_ERROR: u64 = 6
+/// Con_Printf-style notice ("tried to sprint to a non-client", "no precache").
+pub const PRINT_WARNING: u64 = 7
+
+// Host.write_message kinds (the WriteDest destinations share the numbers 0..3).
+pub const WRITE_BYTE: u64 = 0
+pub const WRITE_CHAR: u64 = 1
+pub const WRITE_SHORT: u64 = 2
+pub const WRITE_LONG: u64 = 3
+pub const WRITE_COORD: u64 = 4
+pub const WRITE_ANGLE: u64 = 5
+pub const WRITE_STRING: u64 = 6
+pub const WRITE_ENTITY: u64 = 7
+
+// MSG_* destinations (WriteDest).
+pub const MSG_BROADCAST: i32 = 0
+pub const MSG_ONE: i32 = 1
+pub const MSG_ALL: i32 = 2
+pub const MSG_INIT: i32 = 3
+
+// Host.precache kinds.
+pub const PRECACHE_MODEL: u64 = 0
+pub const PRECACHE_SOUND: u64 = 1
+
+/// Trace result handed back by HostOps.trace in place of SV_Move's trace_t.
+@derive(Copy, Show)
+pub struct TraceResult {
+    pub allsolid: bool
+    pub startsolid: bool
+    pub fraction: f32
+    pub endpos: Vec3
+    pub plane_normal: Vec3
+    pub plane_dist: f32
+    pub inwater: bool
+    pub inopen: bool
+    /// Edict number the trace hit; 0 = world.
+    pub ent: u64
+}
+
+/// What HostOps.droptofloor found; the VM applies the C field updates.
+@derive(Copy, Show)
+pub struct DropResult {
+    pub hit: bool
+    pub origin: Vec3
+    /// Edict number of the floor entity (0 = world).
+    pub ground: u64
+}
+
+/// World-dependent operations the VM calls out to. All edict arguments are
+/// edict numbers (0 = world); strings are lossy UTF-8 copies of the raw QC
+/// bytes; every method has a safe default.
+pub trait HostOps {
+    /// print(kind PRINT_*, client, text). client is 0 except for sprint /
+    /// centerprint (target client edict number) and eprint (edict to dump).
+    /// Default: drop the text.
+    fn print(mut h: Self, kind: u64, client: u64, text: str) {}
+
+    /// sound(edict, channel 0..7, sample, volume 0..255, attenuation 0..4).
+    fn sound(mut h: Self, edict: u64, channel: u64, sample: str, volume: u64, attenuation: f32) {}
+
+    /// particle(origin, dir, color, count).
+    fn particle(mut h: Self, origin: Vec3, dir: Vec3, color: f32, count: f32) {}
+
+    /// ambientsound(position, sample, volume 0..1, attenuation 0..1).
+    fn ambientsound(mut h: Self, pos: Vec3, sample: str, volume: f32, attenuation: f32) {}
+
+    /// lightstyle(style 0..63, value).
+    fn lightstyle(mut h: Self, style: u64, value: str) {}
+
+    /// stuffcmd(client edict, command line).
+    fn stuffcmd(mut h: Self, client: u64, cmd: str) {}
+
+    /// localcmd(command line).
+    fn localcmd(mut h: Self, cmd: str) {}
+
+    /// cvar(name): value to return. Default 0.0.
+    fn cvar(mut h: Self, name: str) -> f32 {
+        0.0
+    }
+
+    /// cvar_set(name, value).
+    fn cvar_set(mut h: Self, name: str, value: str) {}
+
+    /// precache(kind PRECACHE_*, name). The VM's precache tables are updated
+    /// before this fires; the default does nothing.
+    fn precache(mut h: Self, kind: u64, name: str) {}
+
+    /// setmodel(edict, model): resolve the model (sv.models[i], bounds via
+    /// SetMinMaxSize). The VM already set the model string offset and
+    /// modelindex fields.
+    fn setmodel(mut h: Self, edict: u64, model: str) {}
+
+    /// SV_LinkEdict notification from setorigin/setsize. Optional; not counted
+    /// in request/missing totals.
+    fn link_edict(mut h: Self, edict: u64) {}
+
+    /// SV_UnlinkEdict notification from remove/objerror/makestatic. Optional;
+    /// not counted.
+    fn unlink_edict(mut h: Self, edict: u64) {}
+
+    /// trace(v1, v2, nomonsters, ent) -> TraceResult (SV_Move, bbox-less).
+    /// Default: clear path — fraction 1, endpos = v2, normal (0,0,1), ent = world.
+    fn trace(mut h: Self, v1: Vec3, v2: Vec3, nomonsters: bool, ent: u64) -> TraceResult {
+        TraceResult {
+            allsolid: false
+            startsolid: false
+            fraction: 1.0
+            endpos: v2
+            plane_normal: Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+            plane_dist: 0.0
+            inwater: false
+            inopen: false
+            ent: 0
+        }
+    }
+
+    /// walkmove(self, yaw, dist) -> SV_movestep result. Default 0.0.
+    fn walkmove(mut h: Self, self_ed: u64, yaw: f32, dist: f32) -> f32 {
+        0.0
+    }
+
+    /// droptofloor(self) -> DropResult. Default: miss.
+    fn droptofloor(mut h: Self, edict: u64) -> DropResult {
+        DropResult { hit: false, origin: vec3_zero(), ground: 0 }
+    }
+
+    /// checkbottom(edict) -> SV_CheckBottom. Default 0.0.
+    fn checkbottom(mut h: Self, edict: u64) -> f32 {
+        0.0
+    }
+
+    /// pointcontents(point) -> SV_PointContents. Default 0.0 (CONTENTS_EMPTY).
+    fn pointcontents(mut h: Self, point: Vec3) -> f32 {
+        0.0
+    }
+
+    /// aim(edict, missilespeed) -> fire direction. `.None` (the default) makes
+    /// the VM answer with v_forward, C's no-target result.
+    fn aim(mut h: Self, edict: u64, speed: f32) -> Option<Vec3> {
+        .None
+    }
+
+    /// checkclient() -> edict number. Default 0 (world).
+    fn checkclient(mut h: Self) -> u64 {
+        0
+    }
+
+    /// changelevel(level). The VM already applied the once-only guard.
+    fn changelevel(mut h: Self, level: str) {}
+
+    /// makestatic(modelindex, frame, colormap, skin, origin, angles): write
+    /// the svc_spawnstatic signon message. The VM unlinks and frees the edict
+    /// afterwards.
+    fn makestatic(mut h: Self, modelindex: u64, frame: u64, colormap: u64, skin: u64, origin: Vec3, angles: Vec3) {}
+
+    /// write_message(dest MSG_*, kind WRITE_*, number, text): WriteByte ..
+    /// WriteString. `number` is the float arg, the edict number for
+    /// WRITE_ENTITY, and 0.0 for WRITE_STRING (use text).
+    fn write_message(mut h: Self, dest: u64, kind: u64, num: f32, text: str) {}
+
+    /// movetogoal(self, goal, dist): SV_MoveToGoal (#67).
+    fn movetogoal(mut h: Self, self_ed: u64, goal: u64, dist: f32) {}
+
+    /// break() (#6): debugger break. Default no-op.
+    fn on_break(mut h: Self) {}
+}
+
+/// Ready-made fn-pointer host: the original `Host` table plus counters and an
+/// optional print log. Each field defaults to `.None`; `impl HostOps for Host`
+/// calls the pointer when present, otherwise counts `missing` and returns the
+/// trait's safe default. Not Copy (25 pointers + counters); matching on the
+/// fields reads them in place.
+pub struct Host {
+    /// print(kind, client, text): PRINT_* kinds.
+    pub print: Option<fn(u64, u64, str) -> ()> = .None
+    /// sound(edict, channel, sample, volume 0..255, attenuation 0..4)
+    pub sound: Option<fn(u64, u64, str, u64, f32) -> ()> = .None
+    /// particle(origin, dir, color, count)
+    pub particle: Option<fn(Vec3, Vec3, f32, f32) -> ()> = .None
+    /// ambientsound(position, sample, volume 0..1, attenuation 0..1)
+    pub ambientsound: Option<fn(Vec3, str, f32, f32) -> ()> = .None
+    /// lightstyle(style 0..63, value)
+    pub lightstyle: Option<fn(u64, str) -> ()> = .None
+    /// stuffcmd(client edict, command line)
+    pub stuffcmd: Option<fn(u64, str) -> ()> = .None
+    /// localcmd(command line)
+    pub localcmd: Option<fn(str) -> ()> = .None
+    /// cvar(name): value to return (safe default 0.0)
+    pub cvar: Option<fn(str) -> f32> = .None
+    /// cvar_set(name, value)
+    pub cvar_set: Option<fn(str, str) -> ()> = .None
+    /// precache(kind PRECACHE_*, name); the VM's own precache tables are
+    /// updated before this fires.
+    pub precache: Option<fn(u64, str) -> ()> = .None
+    /// setmodel(edict, model): resolve the model.
+    pub setmodel: Option<fn(u64, str) -> ()> = .None
+    /// link_edict(edict): SV_LinkEdict notification.
+    pub link_edict: Option<fn(u64) -> ()> = .None
+    /// unlink_edict(edict): SV_UnlinkEdict notification.
+    pub unlink_edict: Option<fn(u64) -> ()> = .None
+    /// trace(v1, v2, nomonsters, ent) -> TraceResult.
+    pub trace: Option<fn(Vec3, Vec3, bool, u64) -> TraceResult> = .None
+    /// walkmove(self, yaw, dist) -> SV_movestep result.
+    pub walkmove: Option<fn(u64, f32, f32) -> f32> = .None
+    /// droptofloor(self) -> DropResult.
+    pub droptofloor: Option<fn(u64) -> DropResult> = .None
+    /// checkbottom(edict) -> SV_CheckBottom.
+    pub checkbottom: Option<fn(u64) -> f32> = .None
+    /// pointcontents(point) -> SV_PointContents.
+    pub pointcontents: Option<fn(Vec3) -> f32> = .None
+    /// aim(edict, missilespeed) -> direction (absent: VM uses v_forward).
+    pub aim: Option<fn(u64, f32) -> Vec3> = .None
+    /// checkclient() -> edict number.
+    pub checkclient: Option<fn() -> u64> = .None
+    /// changelevel(level)
+    pub changelevel: Option<fn(str) -> ()> = .None
+    /// makestatic(modelindex, frame, colormap, skin, origin, angles)
+    pub makestatic: Option<fn(u64, u64, u64, u64, Vec3, Vec3) -> ()> = .None
+    /// write_message(dest MSG_*, kind WRITE_*, number, text)
+    pub write_message: Option<fn(u64, u64, f32, str) -> ()> = .None
+    /// movetogoal(self, goal, dist): SV_MoveToGoal (#67)
+    pub movetogoal: Option<fn(u64, u64, f32) -> ()> = .None
+    /// on_break(): debugger break() (#6).
+    pub on_break: Option<fn() -> ()> = .None
+    /// When true, print() appends the text to `log` (callbacks still fire).
+    pub log_enabled: bool = false
+    /// Captured print-family text (errors included) when log_enabled.
+    pub log: Vec<str> = Vec.new<str>()
+    /// Host-dependent calls seen by this table (notifications not counted).
+    pub requests: u64 = 0
+    /// Calls whose callback field was None (the safe default ran).
+    pub missing: u64 = 0
+}
+
+/// A host table with no callbacks and zero counters.
+pub fn host_empty() -> Host {
+    Host {}
+}
+
+impl HostOps for Host {
+    fn print(mut h: Host, kind: u64, client: u64, text: str) {
+        if h.log_enabled {
+            h.log.push(text.clone())
+        }
+        h.requests += 1
+        match h.print {
+            .Some(f) => f(kind, client, text),
+            .None => { h.missing += 1 }
+        }
+    }
+
+    fn sound(mut h: Host, edict: u64, channel: u64, sample: str, volume: u64, attenuation: f32) {
+        h.requests += 1
+        match h.sound {
+            .Some(f) => f(edict, channel, sample, volume, attenuation),
+            .None => { h.missing += 1 }
+        }
+    }
+
+    fn particle(mut h: Host, origin: Vec3, dir: Vec3, color: f32, count: f32) {
+        h.requests += 1
+        match h.particle {
+            .Some(f) => f(origin, dir, color, count),
+            .None => { h.missing += 1 }
+        }
+    }
+
+    fn ambientsound(mut h: Host, pos: Vec3, sample: str, volume: f32, attenuation: f32) {
+        h.requests += 1
+        match h.ambientsound {
+            .Some(f) => f(pos, sample, volume, attenuation),
+            .None => { h.missing += 1 }
+        }
+    }
+
+    fn lightstyle(mut h: Host, style: u64, value: str) {
+        h.requests += 1
+        match h.lightstyle {
+            .Some(f) => f(style, value),
+            .None => { h.missing += 1 }
+        }
+    }
+
+    fn stuffcmd(mut h: Host, client: u64, cmd: str) {
+        h.requests += 1
+        match h.stuffcmd {
+            .Some(f) => f(client, cmd),
+            .None => { h.missing += 1 }
+        }
+    }
+
+    fn localcmd(mut h: Host, cmd: str) {
+        h.requests += 1
+        match h.localcmd {
+            .Some(f) => f(cmd),
+            .None => { h.missing += 1 }
+        }
+    }
+
+    fn cvar(mut h: Host, name: str) -> f32 {
+        h.requests += 1
+        match h.cvar {
+            .Some(f) => f(name),
+            .None => { h.missing += 1; 0.0 }
+        }
+    }
+
+    fn cvar_set(mut h: Host, name: str, value: str) {
+        h.requests += 1
+        match h.cvar_set {
+            .Some(f) => f(name, value),
+            .None => { h.missing += 1 }
+        }
+    }
+
+    fn precache(mut h: Host, kind: u64, name: str) {
+        h.requests += 1
+        match h.precache {
+            .Some(f) => f(kind, name),
+            .None => { h.missing += 1 }
+        }
+    }
+
+    fn setmodel(mut h: Host, edict: u64, model: str) {
+        h.requests += 1
+        match h.setmodel {
+            .Some(f) => f(edict, model),
+            .None => { h.missing += 1 }
+        }
+    }
+
+    fn link_edict(mut h: Host, edict: u64) {
+        match h.link_edict {
+            .Some(f) => f(edict),
+            .None => {}
+        }
+    }
+
+    fn unlink_edict(mut h: Host, edict: u64) {
+        match h.unlink_edict {
+            .Some(f) => f(edict),
+            .None => {}
+        }
+    }
+
+    fn trace(mut h: Host, v1: Vec3, v2: Vec3, nomonsters: bool, ent: u64) -> TraceResult {
+        h.requests += 1
+        match h.trace {
+            .Some(f) => f(v1, v2, nomonsters, ent),
+            .None => {
+                h.missing += 1
+                TraceResult {
+                    allsolid: false
+                    startsolid: false
+                    fraction: 1.0
+                    endpos: v2
+                    plane_normal: Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+                    plane_dist: 0.0
+                    inwater: false
+                    inopen: false
+                    ent: 0
+                }
+            }
+        }
+    }
+
+    fn walkmove(mut h: Host, self_ed: u64, yaw: f32, dist: f32) -> f32 {
+        h.requests += 1
+        match h.walkmove {
+            .Some(f) => f(self_ed, yaw, dist),
+            .None => { h.missing += 1; 0.0 }
+        }
+    }
+
+    fn droptofloor(mut h: Host, edict: u64) -> DropResult {
+        h.requests += 1
+        match h.droptofloor {
+            .Some(f) => f(edict),
+            .None => {
+                h.missing += 1
+                DropResult { hit: false, origin: vec3_zero(), ground: 0 }
+            }
+        }
+    }
+
+    fn checkbottom(mut h: Host, edict: u64) -> f32 {
+        h.requests += 1
+        match h.checkbottom {
+            .Some(f) => f(edict),
+            .None => { h.missing += 1; 0.0 }
+        }
+    }
+
+    fn pointcontents(mut h: Host, point: Vec3) -> f32 {
+        h.requests += 1
+        match h.pointcontents {
+            .Some(f) => f(point),
+            .None => { h.missing += 1; 0.0 }
+        }
+    }
+
+    fn aim(mut h: Host, edict: u64, speed: f32) -> Option<Vec3> {
+        h.requests += 1
+        match h.aim {
+            .Some(f) => .Some(f(edict, speed)),
+            .None => { h.missing += 1; .None }
+        }
+    }
+
+    fn checkclient(mut h: Host) -> u64 {
+        h.requests += 1
+        match h.checkclient {
+            .Some(f) => f(),
+            .None => { h.missing += 1; 0 }
+        }
+    }
+
+    fn changelevel(mut h: Host, level: str) {
+        h.requests += 1
+        match h.changelevel {
+            .Some(f) => f(level),
+            .None => { h.missing += 1 }
+        }
+    }
+
+    fn makestatic(mut h: Host, modelindex: u64, frame: u64, colormap: u64, skin: u64, origin: Vec3, angles: Vec3) {
+        h.requests += 1
+        match h.makestatic {
+            .Some(f) => f(modelindex, frame, colormap, skin, origin, angles),
+            .None => { h.missing += 1 }
+        }
+    }
+
+    fn write_message(mut h: Host, dest: u64, kind: u64, num: f32, text: str) {
+        h.requests += 1
+        match h.write_message {
+            .Some(f) => f(dest, kind, num, text),
+            .None => { h.missing += 1 }
+        }
+    }
+
+    fn movetogoal(mut h: Host, self_ed: u64, goal: u64, dist: f32) {
+        h.requests += 1
+        match h.movetogoal {
+            .Some(f) => f(self_ed, goal, dist),
+            .None => { h.missing += 1 }
+        }
+    }
+
+    fn on_break(mut h: Host) {
+        h.requests += 1
+        match h.on_break {
+            .Some(f) => f(),
+            .None => { h.missing += 1 }
+        }
+    }
+}

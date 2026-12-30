@@ -3,7 +3,8 @@
 // Transliterated from WinQuake pr_exec.c (PR_ExecuteProgram / PR_Statement,
 // PR_EnterFunction / PR_LeaveFunction, PR_RunError) and the edict half of
 // pr_edict.c (ED_Alloc / ED_Free / ED_ClearEdict). Builtins live in
-// builtins.blood; the host boundary is `Host` there.
+// builtins.blood; the host boundary is the `HostOps` trait in host.blood,
+// passed to execute() as `mut host` (the VM is generic over the host).
 //
 // State layout:
 //   globals  Vec<u8>      numglobals words x 4 bytes (copy of the progs image)
@@ -173,8 +174,8 @@ pub enum VmError {
     AssignmentToWorld
     /// PF_Fixme slot, or a Quake2-only builtin in WinQuake's table.
     UnimplementedBuiltin(u64)
-    /// A PR_RunError / QC error() / objerror(): the text was sent to the
-    /// host print sink (kind PRINT_ERROR) and logged when logging is on.
+    /// A PR_RunError / QC error() / objerror(): the text was sent to
+    /// HostOps.print (kind PRINT_ERROR) first.
     ScriptError
     /// A required system global (self, time, v_forward, ...) is absent.
     MissingGlobal
@@ -401,8 +402,9 @@ priv fn lookup_syms(p: Progs) -> Syms {
 // The VM
 //=============================================================================
 
-/// Running QuakeC machine: owns the progs, the globals, the edict array, the
-/// call stack and the host callback table (builtins.blood).
+/// Running QuakeC machine: owns the progs, the globals, the edict array and
+/// the call stack. The host is not stored: every execute() takes it by `mut`
+/// reference (`HostOps`, host.blood).
 pub struct Vm {
     /// The loaded progs; the string table grows as temporary strings are
     /// created (`fresh_string`).
@@ -423,13 +425,9 @@ pub struct Vm {
     /// ss_active vs ss_loading: OP_ADDRESS rejects writes to the world only
     /// while active. Starts false (loading), like SV_SpawnServer.
     pub state_active: bool
-    /// Host callbacks; `.None` means every host-dependent builtin takes its
-    /// safe default and bumps `host_missing`.
-    pub host: Option<Host>
-    /// Calls to builtins that need a host callback (host present or not).
+    /// Calls to host-dependent builtins (the VM bumps it before each
+    /// HostOps method call; link/unlink notifications are not counted).
     pub host_requests: u64
-    /// Calls where the needed host callback was absent.
-    pub host_missing: u64
     /// Precache tables (sv.model_precache / sv.sound_precache), in order;
     /// setmodel and findradius-style lookups use them. modelindex is the
     /// position in `precache_models`.
@@ -441,10 +439,6 @@ pub struct Vm {
     pub trace: bool
     /// client_t.spawn_parms for PF_setspawnparms; the embedder fills it.
     pub spawn_parms: Vec<f32>
-    /// When true, print-family builtins append their text to `log`.
-    pub log_enabled: bool
-    /// Captured print-family output (error text included), when log_enabled.
-    pub log: Vec<str>
     /// The failing statement / function of the last execute() (C's
     /// pr_xstatement / pr_xfunction), preserved after a VmError.
     pub xstatement: i64
@@ -460,7 +454,7 @@ pub struct Vm {
 /// Create a VM for `progs`: copies the globals image, allocates MAX_EDICTS
 /// zeroed edict records, reserves slots 0..maxclients (world + client) as
 /// SV_SpawnServer does, resolves the symbol cache, and starts at time 1.0 in
-/// ss_loading with no host.
+/// ss_loading.
 pub fn Vm.new(move progs: Progs) -> Vm {
     let syms = lookup_syms(progs)
     let esz = progs.entity_size()
@@ -487,16 +481,12 @@ pub fn Vm.new(move progs: Progs) -> Vm {
         maxclients
         time: 1.0
         state_active: false
-        host: .None
         host_requests: 0
-        host_missing: 0
         precache_models: Vec.new<str>()
         precache_sounds: Vec.new<str>()
         changelevel_issued: false
         trace: false
         spawn_parms
-        log_enabled: false
-        log: Vec.new<str>()
         xstatement: 0
         xfunction: 0
         syms
@@ -533,16 +523,6 @@ pub fn Vm.set_time(mut v: Vm, t: f32) {
 /// ss_active flag: enables the "assignment to world entity" guard.
 pub fn Vm.set_active(mut v: Vm, active: bool) {
     v.state_active = active
-}
-
-/// Install the host callback table (takes ownership of it).
-pub fn Vm.set_host(mut v: Vm, move host: Host) {
-    v.host = .Some(host)
-}
-
-/// Remove the host (host-dependent builtins fall back to safe defaults again).
-pub fn Vm.clear_host(mut v: Vm) {
-    v.host = .None
 }
 
 /// Register a precached model before spawning (SV_SpawnServer puts the world
@@ -962,13 +942,15 @@ priv fn Vm.set_field_vec_if(mut v: Vm, field: Option<u64>, ed: u64, val: Vec3) {
     }
 }
 
-/// ED_Free: unlink (host notification), mark free, clear the same fields C
-/// zeroes, and stamp freetime = sv.time.
+/// ED_Free's VM half: mark free, clear the same fields C zeroes, and stamp
+/// freetime = sv.time. The SV_UnlinkEdict notification is the caller's: the
+/// builtins (remove, objerror, makestatic) call `host.unlink_edict(edict)`
+/// just before this; an embedder calling free_edict directly should do the
+/// same if it keeps link state.
 pub fn Vm.free_edict(mut v: Vm, edict: u64) -> () fails { VmError } {
     if edict >= v.max_edicts {
         fail VmError.BadEdict(edict)
     }
-    v.h_unlink(edict)
     v.free[edict] = true
     let f_model = v.syms.f_model
     let f_takedamage = v.syms.f_takedamage
@@ -1150,6 +1132,9 @@ priv fn Vm.load_field_vec(v: Vm, raw: u32, fu: u64) -> Vec3 fails { VmError } {
 
 /// Execute `func` with `self`/`other` edicts (numbers, 0 = world) and `args`
 /// placed in OFS_PARM0... Reading/returning the value is via QcResult.
+/// `host` receives the world-dependent builtin callbacks as `mut` reference
+/// (`HostOps`, host.blood); anything it does not override takes the trait's
+/// safe default.
 ///
 /// Mirrors PR_ExecuteProgram: runaway budget of 100000 statements per call,
 /// MAX_STACK_DEPTH 32 (error on the 32nd nested frame), LOCALSTACK_SIZE 2048
@@ -1157,8 +1142,15 @@ priv fn Vm.load_field_vec(v: Vm, raw: u32, fu: u64) -> Vec3 fails { VmError } {
 /// The call stack is cleared on entry, so a previous failure does not poison
 /// the next call; `xstatement`/`xfunction` keep pointing at the failure site
 /// until the next execute.
-pub fn Vm.execute(
+///
+/// CALL SITE: `vm.execute(mut host, func, self_edict, other_edict, args)`.
+/// Not re-entrant: `execute` clears the call stack on entry, and while it
+/// runs it holds both `vm` and `host` mutably, so a host callback cannot call
+/// `execute` again on the same VM. Defer nested QC calls (e.g. think/touch
+/// triggers) to a queue on the host and run them after execute returns.
+pub fn Vm.execute<H: HostOps>(
     mut v: Vm,
+    mut host: H,
     func: u64,
     self_edict: u64,
     other_edict: u64,
@@ -1516,7 +1508,7 @@ pub fn Vm.execute(
                     if id >= NUM_BUILTINS {
                         fail VmError.BadBuiltin(id)
                     }
-                    v.call_builtin(id, argc)?
+                    v.call_builtin(mut host, id, argc)?
                     continue(s + 1, runaway - 1)
                 } else {
                     let enter_c = v.enter_function(fi)?
