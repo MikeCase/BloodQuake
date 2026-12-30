@@ -40,7 +40,7 @@ Source slice from `id-Software/Quake` (WinQuake): `crc.c` (80), `wad.c` (158), F
 | M3 fs + pak | done |
 | M4 wire + report | done |
 
-Findings and metrics: `PILOT-REPORT.md`.
+Findings and metrics: `PILOT-REPORT.md`. Playable-game architecture: `PLAN-R5.md`.
 
 ## Run it
 
