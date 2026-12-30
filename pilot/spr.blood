@@ -1,0 +1,297 @@
+// Copyright (C) 1996-1997 Id Software, Inc.
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License
+// as published by the Free Software Foundation; either version 2
+// of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+//
+// See the GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program; if not, write to the Free Software
+// Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+//
+// Transliterated from id Software's WinQuake sprite loader (model.c
+// Mod_LoadSpriteModel/Mod_LoadSpriteFrame/Mod_LoadSpriteGroup and
+// spritegn.h). Owned Vecs replace hunk pointers; Sys_Error becomes SprError.
+// Header checks: ident "IDSP", SPRITE_VERSION 1 (spritegn.h:61; WinQuake
+// accepts only version 1), little-endian ints/floats, 8-bit pixels.
+
+namespace q1fs
+
+pub const IDSP: u32 = 0x50534449 // little-endian "IDSP"
+pub const SPRITE_VERSION: i32 = 1
+pub const SPR_HEADER_SIZE: u64 = 36
+pub const SPR_SINGLE: i32 = 0
+pub const SPR_GROUP: i32 = 1
+pub const SPR_VP_PARALLEL_UPRIGHT: i32 = 0
+pub const SPR_FACING_UPRIGHT: i32 = 1
+pub const SPR_VP_PARALLEL: i32 = 2
+pub const SPR_ORIENTED: i32 = 3
+pub const SPR_VP_PARALLEL_ORIENTED: i32 = 4
+pub const MAX_SPRITE_GROUP: u64 = 1024
+
+@derive(Copy, Eq, Show)
+pub enum SprError {
+    BadIdent
+    BadVersion
+    BadType
+    BadDims
+    BadFrameCount
+    BadFrameType
+    BadGroupCount
+    BadInterval
+    Truncated
+    FileNotFound
+}
+
+pub struct SprFrame {
+    pub origin: [i32; 2]
+    pub width: u32
+    pub height: u32
+    pub pixels: Vec<u8>
+}
+
+pub struct SprFrameEntry {
+    pub kind: u8
+    pub intervals: Vec<f32>
+    pub frames: Vec<SprFrame>
+}
+
+pub struct Spr {
+    pub version: i32
+    pub sprite_type: i32
+    pub boundingradius: f32
+    pub width: u64
+    pub height: u64
+    pub numframes: u64
+    pub beamlength: f32
+    pub synctype: i32
+    pub frames: Vec<SprFrameEntry>
+}
+
+priv fn spr_read_u32(s: [u8], at: u64) -> u32 {
+    s[at].to_u32()
+        | (s[at + 1].to_u32() << 8)
+        | (s[at + 2].to_u32() << 16)
+        | (s[at + 3].to_u32() << 24)
+}
+
+priv fn spr_read_i32(s: [u8], at: u64) -> i32 {
+    spr_read_u32(s, at).to_i32()
+}
+
+priv fn spr_read_f32(s: [u8], at: u64) -> f32 {
+    std.f32.from_bits(spr_read_u32(s, at))
+}
+
+priv fn spr_need(len: u64, pos: u64, n: u64) -> bool {
+    pos <= len && n <= len - pos
+}
+
+priv fn spr_need_mul(len: u64, pos: u64, count: u64, item: u64) -> bool {
+    if pos > len {
+        return false
+    }
+    if item == 0 {
+        return true
+    }
+    count <= (len - pos) / item
+}
+
+/// dspriteframe_t + width*height pixel bytes; returns (frame, next pos).
+priv fn spr_parse_frame(raw: [u8], pos: u64) -> (SprFrame, u64) fails { SprError } {
+    if !spr_need(raw.len(), pos, 16) {
+        fail SprError.Truncated
+    }
+    let ox = spr_read_i32(raw, pos)
+    let oy = spr_read_i32(raw, pos + 4)
+    let w_i = spr_read_i32(raw, pos + 8)
+    let h_i = spr_read_i32(raw, pos + 12)
+    if w_i <= 0 || h_i <= 0 {
+        fail SprError.BadDims
+    }
+    let w = w_i.to_u64()
+    let h = h_i.to_u64()
+    let size = w * h
+    let p = pos + 16
+    if !spr_need(raw.len(), p, size) {
+        fail SprError.Truncated
+    }
+    let pixels = raw[p..p + size].to_vec()
+    let frame = SprFrame {
+        origin: [ox, oy],
+        width: w_i.to_u32(),
+        height: h_i.to_u32(),
+        pixels,
+    }
+    (frame, p + size)
+}
+
+pub fn Spr.parse(move data: std.bytes.Bytes) -> Spr fails { SprError } {
+    let raw = data.view_of()
+    if raw.len() < SPR_HEADER_SIZE {
+        fail SprError.Truncated
+    }
+    if spr_read_u32(raw, 0) != IDSP {
+        fail SprError.BadIdent
+    }
+    let version = spr_read_i32(raw, 4)
+    if version != SPRITE_VERSION {
+        fail SprError.BadVersion
+    }
+    let sprite_type = spr_read_i32(raw, 8)
+    if sprite_type < SPR_VP_PARALLEL_UPRIGHT || sprite_type > SPR_VP_PARALLEL_ORIENTED {
+        fail SprError.BadType
+    }
+    let boundingradius = spr_read_f32(raw, 12)
+    let width_i = spr_read_i32(raw, 16)
+    let height_i = spr_read_i32(raw, 20)
+    let numframes_i = spr_read_i32(raw, 24)
+    let beamlength = spr_read_f32(raw, 28)
+    let synctype = spr_read_i32(raw, 32)
+
+    if width_i <= 0 || height_i <= 0 {
+        fail SprError.BadDims
+    }
+    if numframes_i < 1 {
+        fail SprError.BadFrameCount
+    }
+    let width = width_i.to_u64()
+    let height = height_i.to_u64()
+    let numframes = numframes_i.to_u64()
+    let len = raw.len()
+    let pos: u64 = SPR_HEADER_SIZE
+
+    let frames: Vec<SprFrameEntry> = Vec.with_capacity(numframes)
+    for _ in 0..numframes {
+        if !spr_need(len, pos, 4) {
+            fail SprError.Truncated
+        }
+        let kind_i = spr_read_i32(raw, pos)
+        pos += 4
+        if kind_i == SPR_SINGLE {
+            let pair = spr_parse_frame(raw, pos)?
+            let frame = pair.0
+            pos = pair.1
+            let pics: Vec<SprFrame> = []
+            pics.push(frame)
+            frames.push(SprFrameEntry { kind: 0, intervals: [], frames: pics })
+        } else if kind_i == SPR_GROUP {
+            if !spr_need(len, pos, 4) {
+                fail SprError.Truncated
+            }
+            let count_i = spr_read_i32(raw, pos)
+            pos += 4
+            if count_i < 1 || count_i.to_u64() > MAX_SPRITE_GROUP {
+                fail SprError.BadGroupCount
+            }
+            let count = count_i.to_u64()
+            if !spr_need_mul(len, pos, count, 4) {
+                fail SprError.Truncated
+            }
+            let intervals: Vec<f32> = Vec.with_capacity(count)
+            for _ in 0..count {
+                let iv = spr_read_f32(raw, pos)
+                if iv <= 0.0 {
+                    fail SprError.BadInterval
+                }
+                intervals.push(iv)
+                pos += 4
+            }
+            let pics: Vec<SprFrame> = Vec.with_capacity(count)
+            for _ in 0..count {
+                let pair = spr_parse_frame(raw, pos)?
+                pics.push(pair.0)
+                pos = pair.1
+            }
+            frames.push(SprFrameEntry { kind: 1, intervals, frames: pics })
+        } else {
+            fail SprError.BadFrameType
+        }
+    }
+
+    Spr {
+        version,
+        sprite_type,
+        boundingradius,
+        width,
+        height,
+        numframes,
+        beamlength,
+        synctype,
+        frames,
+    }
+}
+
+pub fn load_spr_file(mut fs: Fs, filename: str) -> Spr needs { std.sys.Fs } fails { FsError, HunkError, std.sys.IoError, SprError } {
+    let maybe = fs.load_hunk_file(filename)?
+    let .Some(buf) = maybe else {
+        fail SprError.FileNotFound
+    }
+    Spr.parse(std.bytes.Bytes.from_vec(move buf))?
+}
+
+//=============================================================================
+// Accessors
+//=============================================================================
+
+pub fn Spr.frame_count(s: Spr) -> u64 {
+    s.frames.len()
+}
+
+pub fn Spr.frame_kind(s: Spr, frame_index: u64) -> Option<u8> {
+    if frame_index >= s.frames.len() {
+        return .None
+    }
+    .Some(s.frames[frame_index].kind)
+}
+
+pub fn Spr.frame_intervals(s: Spr, frame_index: u64) -> Option<[f32]> {
+    if frame_index >= s.frames.len() {
+        return .None
+    }
+    .Some(s.frames[frame_index].intervals.view_of())
+}
+
+pub fn Spr.frame_image_count(s: Spr, frame_index: u64) -> Option<u64> {
+    if frame_index >= s.frames.len() {
+        return .None
+    }
+    .Some(s.frames[frame_index].frames.len())
+}
+
+pub fn Spr.image_pixels(s: Spr, frame_index: u64, image_index: u64) -> Option<[u8]> {
+    if frame_index >= s.frames.len() {
+        return .None
+    }
+    if image_index >= s.frames[frame_index].frames.len() {
+        return .None
+    }
+    .Some(s.frames[frame_index].frames[image_index].pixels.view_of())
+}
+
+pub fn Spr.image_dims(s: Spr, frame_index: u64, image_index: u64) -> Option<(u32, u32)> {
+    if frame_index >= s.frames.len() {
+        return .None
+    }
+    if image_index >= s.frames[frame_index].frames.len() {
+        return .None
+    }
+    let f = s.frames[frame_index].frames[image_index]
+    .Some((f.width, f.height))
+}
+
+pub fn Spr.image_origin(s: Spr, frame_index: u64, image_index: u64) -> Option<[i32; 2]> {
+    if frame_index >= s.frames.len() {
+        return .None
+    }
+    if image_index >= s.frames[frame_index].frames.len() {
+        return .None
+    }
+    .Some(s.frames[frame_index].frames[image_index].origin)
+}

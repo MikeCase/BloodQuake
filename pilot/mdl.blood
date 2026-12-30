@@ -1,0 +1,570 @@
+// Copyright (C) 1996-1997 Id Software, Inc.
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License
+// as published by the Free Software Foundation; either version 2
+// of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+//
+// See the GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program; if not, write to the Free Software
+// Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+//
+// Transliterated from id Software's WinQuake alias model loader
+// (model.c Mod_LoadAliasModel/Mod_LoadAliasFrame/Mod_LoadAliasGroup/
+// Mod_LoadAliasSkin/Mod_LoadAliasSkinGroup and modelgen.h). Owned Vecs replace
+// hunk pointers; Sys_Error becomes MdlError. Header checks match the C:
+// ident "IDPO", ALIAS_VERSION 6, little-endian ints/floats, byte vertices.
+// stverts keep the raw file s/t ints (gl_model.c keeps them raw; model.c's
+// software path shifts them <<16 into 16.16 in the in-memory header).
+
+namespace q1fs
+
+pub const IDPO: u32 = 0x4f504449 // little-endian "IDPO"
+pub const ALIAS_VERSION: i32 = 6
+pub const MDL_HEADER_SIZE: u64 = 84
+pub const ALIAS_SINGLE: i32 = 0
+pub const ALIAS_GROUP: i32 = 1
+pub const ALIAS_SKIN_SINGLE: i32 = 0
+pub const ALIAS_SKIN_GROUP: i32 = 1
+pub const ALIAS_ONSEAM: i32 = 0x0020
+pub const MAXALIASVERTS: u64 = 1024
+pub const MAXALIASTRIS: u64 = 2048
+pub const MAXALIASFRAMES: u64 = 256
+pub const MAX_SKINS: u64 = 32
+pub const MAX_LBM_HEIGHT: u64 = 480
+pub const MAX_GROUP_COUNT: u64 = 1024
+
+@derive(Copy, Eq, Show)
+pub enum MdlError {
+    BadIdent
+    BadVersion
+    Truncated
+    BadSkinCount
+    BadSkinWidth
+    BadSkinHeight
+    BadVertexCount
+    BadTriangleCount
+    BadFrameCount
+    BadSkinType
+    BadGroupCount
+    BadInterval
+    BadTriangleIndex
+    BadFrameType
+    FileNotFound
+}
+
+/// trivertx_t: three byte position components + lightnormal index.
+@derive(Copy, Eq, Show)
+pub struct TriVert {
+    pub v: [u8; 3]
+    pub lightnormalindex: u8
+}
+
+/// stvert_t (raw file values; gl_model.c stores raw s/t, software model.c
+/// shifts them left 16).
+@derive(Copy, Eq, Show)
+pub struct StVert {
+    pub onseam: i32
+    pub s: i32
+    pub t: i32
+}
+
+/// dtriangle_t / mtriangle_t.
+@derive(Copy, Eq, Show)
+pub struct MdlTriangle {
+    pub facesfront: i32
+    pub vertindex: [i32; 3]
+}
+
+/// One alias skin: single (kind 0, frames len 1) or animating group
+/// (kind 1, intervals len n == frames len n, matching model.c's
+/// Mod_LoadAliasSkinGroup interval loop).
+pub struct MdlSkin {
+    pub kind: u8
+    pub intervals: Vec<f32>
+    pub frames: Vec<Vec<u8>>
+}
+
+/// One pose: bbox bytes, frame name (bytes), and numverts trivertx_t.
+pub struct MdlPose {
+    pub bboxmin: TriVert
+    pub bboxmax: TriVert
+    pub name: [u8; 16]
+    pub verts: Vec<TriVert>
+}
+
+/// One top-level alias frame: single (kind 0, poses len 1) or group
+/// (kind 1, intervals len n == poses len n).
+pub struct MdlFrame {
+    pub kind: u8
+    pub bboxmin: TriVert
+    pub bboxmax: TriVert
+    pub name: [u8; 16]
+    pub intervals: Vec<f32>
+    pub poses: Vec<MdlPose>
+}
+
+pub struct Mdl {
+    pub version: i32
+    pub flags: i32
+    pub scale: [f32; 3]
+    pub scale_origin: [f32; 3]
+    pub boundingradius: f32
+    pub eyeposition: [f32; 3]
+    pub numskins: u64
+    pub skinwidth: u64
+    pub skinheight: u64
+    pub numverts: u64
+    pub numtris: u64
+    pub numframes: u64
+    pub synctype: i32
+    pub size: f32
+    pub skins: Vec<MdlSkin>
+    pub stverts: Vec<StVert>
+    pub triangles: Vec<MdlTriangle>
+    pub frames: Vec<MdlFrame>
+}
+
+//=============================================================================
+// Little-endian readers
+//=============================================================================
+
+priv fn mdl_read_u32(s: [u8], at: u64) -> u32 {
+    s[at].to_u32()
+        | (s[at + 1].to_u32() << 8)
+        | (s[at + 2].to_u32() << 16)
+        | (s[at + 3].to_u32() << 24)
+}
+
+priv fn mdl_read_i32(s: [u8], at: u64) -> i32 {
+    mdl_read_u32(s, at).to_i32()
+}
+
+priv fn mdl_read_f32(s: [u8], at: u64) -> f32 {
+    std.f32.from_bits(mdl_read_u32(s, at))
+}
+
+priv fn mdl_need(len: u64, pos: u64, n: u64) -> bool {
+    pos <= len && n <= len - pos
+}
+
+priv fn mdl_need_mul(len: u64, pos: u64, count: u64, item: u64) -> bool {
+    if pos > len {
+        return false
+    }
+    if item == 0 {
+        return true
+    }
+    count <= (len - pos) / item
+}
+
+priv fn mdl_copy_name(s: [u8], at: u64) -> [u8; 16] {
+    let name = [0u8; 16]
+    for i in 0..16u64 {
+        name[i] = s[at + i]
+    }
+    name
+}
+
+priv fn mdl_name_to_str(name: [u8; 16]) -> str {
+    let end: u64 = 0
+    while end < 16 && name[end] != 0 {
+        end += 1
+    }
+    std.text.from_utf8_lossy(name[0..end])
+}
+
+priv fn mdl_read_trivertx(s: [u8], at: u64) -> TriVert {
+    TriVert {
+        v: [s[at], s[at + 1], s[at + 2]],
+        lightnormalindex: s[at + 3],
+    }
+}
+
+/// Parses daliasframe_t + numverts trivertx_t; returns the pose and next pos.
+priv fn mdl_parse_pose(raw: [u8], pos: u64, numverts: u64) -> (MdlPose, u64) fails { MdlError } {
+    if !mdl_need(raw.len(), pos, 24) {
+        fail MdlError.Truncated
+    }
+    let bboxmin = mdl_read_trivertx(raw, pos)
+    let bboxmax = mdl_read_trivertx(raw, pos + 4)
+    let name = mdl_copy_name(raw, pos + 8)
+    let p = pos + 24
+    if !mdl_need_mul(raw.len(), p, numverts, 4) {
+        fail MdlError.Truncated
+    }
+    let verts: Vec<TriVert> = Vec.with_capacity(numverts)
+    for j in 0..numverts {
+        verts.push(mdl_read_trivertx(raw, p + j * 4))
+    }
+    let pose = MdlPose { bboxmin, bboxmax, name, verts }
+    (pose, p + numverts * 4)
+}
+
+//=============================================================================
+// Mod_LoadAliasModel
+//=============================================================================
+
+pub fn Mdl.parse(move data: std.bytes.Bytes) -> Mdl fails { MdlError } {
+    let raw = data.view_of()
+    if raw.len() < MDL_HEADER_SIZE {
+        fail MdlError.Truncated
+    }
+    if mdl_read_u32(raw, 0) != IDPO {
+        fail MdlError.BadIdent
+    }
+    let version = mdl_read_i32(raw, 4)
+    if version != ALIAS_VERSION {
+        fail MdlError.BadVersion
+    }
+
+    let scale = [mdl_read_f32(raw, 8), mdl_read_f32(raw, 12), mdl_read_f32(raw, 16)]
+    let scale_origin = [
+        mdl_read_f32(raw, 20),
+        mdl_read_f32(raw, 24),
+        mdl_read_f32(raw, 28),
+    ]
+    let boundingradius = mdl_read_f32(raw, 32)
+    let eyeposition = [
+        mdl_read_f32(raw, 36),
+        mdl_read_f32(raw, 40),
+        mdl_read_f32(raw, 44),
+    ]
+    let numskins_i = mdl_read_i32(raw, 48)
+    let skinwidth_i = mdl_read_i32(raw, 52)
+    let skinheight_i = mdl_read_i32(raw, 56)
+    let numverts_i = mdl_read_i32(raw, 60)
+    let numtris_i = mdl_read_i32(raw, 64)
+    let numframes_i = mdl_read_i32(raw, 68)
+    let synctype = mdl_read_i32(raw, 72)
+    let flags = mdl_read_i32(raw, 76)
+    let size = mdl_read_f32(raw, 80)
+
+    if numskins_i < 1 || numskins_i.to_u64() > MAX_SKINS {
+        fail MdlError.BadSkinCount
+    }
+    if skinwidth_i <= 0 || (skinwidth_i & 3) != 0 {
+        fail MdlError.BadSkinWidth
+    }
+    if skinheight_i <= 0 || skinheight_i.to_u64() > MAX_LBM_HEIGHT {
+        fail MdlError.BadSkinHeight
+    }
+    if numverts_i <= 0 || numverts_i.to_u64() > MAXALIASVERTS {
+        fail MdlError.BadVertexCount
+    }
+    if numtris_i <= 0 || numtris_i.to_u64() > MAXALIASTRIS {
+        fail MdlError.BadTriangleCount
+    }
+    if numframes_i < 1 || numframes_i.to_u64() > MAXALIASFRAMES {
+        fail MdlError.BadFrameCount
+    }
+
+    let numskins = numskins_i.to_u64()
+    let skinwidth = skinwidth_i.to_u64()
+    let skinheight = skinheight_i.to_u64()
+    let numverts = numverts_i.to_u64()
+    let numtris = numtris_i.to_u64()
+    let numframes = numframes_i.to_u64()
+    let skinsize = skinwidth * skinheight
+    let len = raw.len()
+    let pos: u64 = MDL_HEADER_SIZE
+
+    // skins: [type][single pixels] or [type=1][count][intervals][pixels...]
+    let skins: Vec<MdlSkin> = Vec.with_capacity(numskins)
+    for _ in 0..numskins {
+        if !mdl_need(len, pos, 4) {
+            fail MdlError.Truncated
+        }
+        let kind_i = mdl_read_i32(raw, pos)
+        pos += 4
+        if kind_i == ALIAS_SKIN_SINGLE {
+            if !mdl_need(len, pos, skinsize) {
+                fail MdlError.Truncated
+            }
+            let px = raw[pos..pos + skinsize].to_vec()
+            pos += skinsize
+            let frames: Vec<Vec<u8>> = []
+            frames.push(px)
+            skins.push(MdlSkin { kind: 0, intervals: [], frames })
+        } else if kind_i == ALIAS_SKIN_GROUP {
+            if !mdl_need(len, pos, 4) {
+                fail MdlError.Truncated
+            }
+            let count_i = mdl_read_i32(raw, pos)
+            pos += 4
+            if count_i < 1 || count_i.to_u64() > MAX_GROUP_COUNT {
+                fail MdlError.BadGroupCount
+            }
+            let count = count_i.to_u64()
+            if !mdl_need_mul(len, pos, count, 4) {
+                fail MdlError.Truncated
+            }
+            let intervals: Vec<f32> = Vec.with_capacity(count)
+            for _ in 0..count {
+                let iv = mdl_read_f32(raw, pos)
+                if iv <= 0.0 {
+                    fail MdlError.BadInterval
+                }
+                intervals.push(iv)
+                pos += 4
+            }
+            if !mdl_need_mul(len, pos, count, skinsize) {
+                fail MdlError.Truncated
+            }
+            let frames: Vec<Vec<u8>> = Vec.with_capacity(count)
+            for _ in 0..count {
+                frames.push(raw[pos..pos + skinsize].to_vec())
+                pos += skinsize
+            }
+            skins.push(MdlSkin { kind: 1, intervals, frames })
+        } else {
+            fail MdlError.BadSkinType
+        }
+    }
+
+    // stverts
+    if !mdl_need_mul(len, pos, numverts, 12) {
+        fail MdlError.Truncated
+    }
+    let stverts: Vec<StVert> = Vec.with_capacity(numverts)
+    for _ in 0..numverts {
+        stverts.push(StVert {
+            onseam: mdl_read_i32(raw, pos),
+            s: mdl_read_i32(raw, pos + 4),
+            t: mdl_read_i32(raw, pos + 8),
+        })
+        pos += 12
+    }
+
+    // triangles
+    if !mdl_need_mul(len, pos, numtris, 16) {
+        fail MdlError.Truncated
+    }
+    let triangles: Vec<MdlTriangle> = Vec.with_capacity(numtris)
+    for _ in 0..numtris {
+        let facesfront = mdl_read_i32(raw, pos)
+        let a = mdl_read_i32(raw, pos + 4)
+        let b = mdl_read_i32(raw, pos + 8)
+        let c = mdl_read_i32(raw, pos + 12)
+        pos += 16
+        if a < 0 || b < 0 || c < 0
+            || a.to_u64() >= numverts
+            || b.to_u64() >= numverts
+            || c.to_u64() >= numverts
+        {
+            fail MdlError.BadTriangleIndex
+        }
+        triangles.push(MdlTriangle { facesfront, vertindex: [a, b, c] })
+    }
+
+    // frames
+    let frames: Vec<MdlFrame> = Vec.with_capacity(numframes)
+    for _ in 0..numframes {
+        if !mdl_need(len, pos, 4) {
+            fail MdlError.Truncated
+        }
+        let kind_i = mdl_read_i32(raw, pos)
+        pos += 4
+        if kind_i == ALIAS_SINGLE {
+            let pair = mdl_parse_pose(raw, pos, numverts)?
+            let pose = pair.0
+            pos = pair.1
+            let poses: Vec<MdlPose> = []
+            let bmin = pose.bboxmin
+            let bmax = pose.bboxmax
+            let pname = pose.name
+            poses.push(pose)
+            frames.push(MdlFrame {
+                kind: 0,
+                bboxmin: bmin,
+                bboxmax: bmax,
+                name: pname,
+                intervals: [],
+                poses,
+            })
+        } else if kind_i == ALIAS_GROUP {
+            if !mdl_need(len, pos, 12) {
+                fail MdlError.Truncated
+            }
+            let count_i = mdl_read_i32(raw, pos)
+            let gbmin = mdl_read_trivertx(raw, pos + 4)
+            let gbmax = mdl_read_trivertx(raw, pos + 8)
+            pos += 12
+            if count_i < 1 || count_i.to_u64() > MAX_GROUP_COUNT {
+                fail MdlError.BadGroupCount
+            }
+            let count = count_i.to_u64()
+            if !mdl_need_mul(len, pos, count, 4) {
+                fail MdlError.Truncated
+            }
+            let intervals: Vec<f32> = Vec.with_capacity(count)
+            for _ in 0..count {
+                let iv = mdl_read_f32(raw, pos)
+                if iv <= 0.0 {
+                    fail MdlError.BadInterval
+                }
+                intervals.push(iv)
+                pos += 4
+            }
+            let poses: Vec<MdlPose> = Vec.with_capacity(count)
+            for _ in 0..count {
+                let pair = mdl_parse_pose(raw, pos, numverts)?
+                poses.push(pair.0)
+                pos = pair.1
+            }
+            let last_name = [0u8; 16]
+            if count > 0 {
+                last_name = poses[count - 1].name
+            }
+            frames.push(MdlFrame {
+                kind: 1,
+                bboxmin: gbmin,
+                bboxmax: gbmax,
+                name: last_name,
+                intervals,
+                poses,
+            })
+        } else {
+            fail MdlError.BadFrameType
+        }
+    }
+
+    Mdl {
+        version,
+        flags,
+        scale,
+        scale_origin,
+        boundingradius,
+        eyeposition,
+        numskins,
+        skinwidth,
+        skinheight,
+        numverts,
+        numtris,
+        numframes,
+        synctype,
+        size,
+        skins,
+        stverts,
+        triangles,
+        frames,
+    }
+}
+
+pub fn load_mdl_file(mut fs: Fs, filename: str) -> Mdl needs { std.sys.Fs } fails { FsError, HunkError, std.sys.IoError, MdlError } {
+    let maybe = fs.load_hunk_file(filename)?
+    let .Some(buf) = maybe else {
+        fail MdlError.FileNotFound
+    }
+    Mdl.parse(std.bytes.Bytes.from_vec(move buf))?
+}
+
+//=============================================================================
+// Accessors
+//=============================================================================
+
+pub fn Mdl.frame_count(m: Mdl) -> u64 {
+    m.frames.len()
+}
+
+pub fn Mdl.vertex_count(m: Mdl) -> u64 {
+    m.numverts
+}
+
+pub fn Mdl.triangle_count(m: Mdl) -> u64 {
+    m.numtris
+}
+
+pub fn Mdl.skin_count(m: Mdl) -> u64 {
+    m.skins.len()
+}
+
+pub fn Mdl.skin_frame_count(m: Mdl, skin_index: u64) -> Option<u64> {
+    if skin_index >= m.skins.len() {
+        return .None
+    }
+    .Some(m.skins[skin_index].frames.len())
+}
+
+pub fn Mdl.skin_pixels(m: Mdl, skin_index: u64, frame_index: u64) -> Option<[u8]> {
+    if skin_index >= m.skins.len() {
+        return .None
+    }
+    if frame_index >= m.skins[skin_index].frames.len() {
+        return .None
+    }
+    .Some(m.skins[skin_index].frames[frame_index].view_of())
+}
+
+pub fn Mdl.skin_intervals(m: Mdl, skin_index: u64) -> Option<[f32]> {
+    if skin_index >= m.skins.len() {
+        return .None
+    }
+    .Some(m.skins[skin_index].intervals.view_of())
+}
+
+pub fn Mdl.pose_count(m: Mdl, frame_index: u64) -> Option<u64> {
+    if frame_index >= m.frames.len() {
+        return .None
+    }
+    .Some(m.frames[frame_index].poses.len())
+}
+
+pub fn Mdl.frame_intervals(m: Mdl, frame_index: u64) -> Option<[f32]> {
+    if frame_index >= m.frames.len() {
+        return .None
+    }
+    .Some(m.frames[frame_index].intervals.view_of())
+}
+
+pub fn Mdl.frame_vertices(m: Mdl, frame_index: u64, pose_index: u64) -> Option<[TriVert]> {
+    if frame_index >= m.frames.len() {
+        return .None
+    }
+    if pose_index >= m.frames[frame_index].poses.len() {
+        return .None
+    }
+    .Some(m.frames[frame_index].poses[pose_index].verts.view_of())
+}
+
+pub fn Mdl.frame_name(m: Mdl, frame_index: u64) -> Option<str> {
+    if frame_index >= m.frames.len() {
+        return .None
+    }
+    .Some(mdl_name_to_str(m.frames[frame_index].name))
+}
+
+pub fn Mdl.pose_name(m: Mdl, frame_index: u64, pose_index: u64) -> Option<str> {
+    if frame_index >= m.frames.len() {
+        return .None
+    }
+    if pose_index >= m.frames[frame_index].poses.len() {
+        return .None
+    }
+    .Some(mdl_name_to_str(m.frames[frame_index].poses[pose_index].name))
+}
+
+/// Scaled vertex position for one pose: v * scale + scale_origin.
+pub fn Mdl.vertex_position(m: Mdl, frame_index: u64, pose_index: u64, vertex_index: u64) -> Option<[f32; 3]> {
+    if frame_index >= m.frames.len() {
+        return .None
+    }
+    if pose_index >= m.frames[frame_index].poses.len() {
+        return .None
+    }
+    if vertex_index >= m.frames[frame_index].poses[pose_index].verts.len() {
+        return .None
+    }
+    let tv = m.frames[frame_index].poses[pose_index].verts[vertex_index]
+    .Some([
+        tv.v[0].to_f32() * m.scale[0] + m.scale_origin[0],
+        tv.v[1].to_f32() * m.scale[1] + m.scale_origin[1],
+        tv.v[2].to_f32() * m.scale[2] + m.scale_origin[2],
+    ])
+}

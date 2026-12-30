@@ -1,0 +1,251 @@
+namespace q1fs
+
+// Synthetic SPR fixture: frame 0 single (2x2), frame 1 group of two frames.
+
+priv fn spt_f32(mut b: std.bytes.Bytes, v: f32) {
+    b.push_u32_le(std.f32.to_bits(v))
+}
+
+priv fn spt_i32(mut b: std.bytes.Bytes, v: i32) {
+    b.push_u32_le(v.to_u32())
+}
+
+priv fn spt_sprite() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    // dsprite_t
+    b.push_bytes([0x49, 0x44, 0x53, 0x50]) // "IDSP"
+    spt_i32(mut b, 1) // version
+    spt_i32(mut b, 3) // SPR_ORIENTED
+    spt_f32(mut b, 12.5) // boundingradius
+    spt_i32(mut b, 4) // width
+    spt_i32(mut b, 4) // height
+    spt_i32(mut b, 2) // numframes
+    spt_f32(mut b, 64.0) // beamlength
+    spt_i32(mut b, 0) // synctype
+
+    // frame 0: single
+    spt_i32(mut b, 0)
+    spt_i32(mut b, 1) // origin x
+    spt_i32(mut b, 2) // origin y
+    spt_i32(mut b, 2) // width
+    spt_i32(mut b, 2) // height
+    b.push_bytes([1, 2, 3, 4])
+
+    // frame 1: group count 2
+    spt_i32(mut b, 1)
+    spt_i32(mut b, 2)
+    spt_f32(mut b, 0.5)
+    spt_f32(mut b, 0.25)
+    // subframe 0: origin (3,4), 2x1, pixels [5,6]
+    spt_i32(mut b, 3)
+    spt_i32(mut b, 4)
+    spt_i32(mut b, 2)
+    spt_i32(mut b, 1)
+    b.push_bytes([5, 6])
+    // subframe 1: origin (-1,0), 3x2, pixels 7..12
+    spt_i32(mut b, -1)
+    spt_i32(mut b, 0)
+    spt_i32(mut b, 3)
+    spt_i32(mut b, 2)
+    b.push_bytes([7, 8, 9, 10, 11, 12])
+    b.into_vec()
+}
+
+priv fn spt_patch(raw: Vec<u8>, at: u64, v: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(raw.len())
+    b.push_bytes(raw.view_of())
+    b.put_u32_le(at, v)
+    b.into_vec()
+}
+
+test "single and grouped SPR frames decode dims, origins, pixels and intervals" {
+    let s = Spr.parse(std.bytes.Bytes.from_vec(spt_sprite()))?
+    assert s.version == 1
+    assert s.sprite_type == SPR_ORIENTED
+    assert s.boundingradius == 12.5
+    assert s.width == 4 && s.height == 4
+    assert s.numframes == 2
+    assert s.beamlength == 64.0
+    assert s.synctype == 0
+    assert Spr.frame_count(s) == 2
+    assert s.frames.len() == 2
+
+    // frame 0: single
+    assert Spr.frame_kind(s, 0) is .Some(0)
+    assert Spr.frame_image_count(s, 0) is .Some(1)
+    let iv0 = Spr.frame_intervals(s, 0)
+    let .Some(i0) = iv0 else {
+        assert false
+        return
+    }
+    assert i0.len() == 0
+    let p0 = Spr.image_pixels(s, 0, 0)
+    let .Some(px0) = p0 else {
+        assert false
+        return
+    }
+    assert px0.len() == 4 && px0[0] == 1 && px0[3] == 4
+    let d0 = Spr.image_dims(s, 0, 0)
+    let .Some(dims0) = d0 else {
+        assert false
+        return
+    }
+    assert dims0.0 == 2 && dims0.1 == 2
+    let o0 = Spr.image_origin(s, 0, 0)
+    let .Some(org0) = o0 else {
+        assert false
+        return
+    }
+    assert org0[0] == 1 && org0[1] == 2
+
+    // frame 1: group of two
+    assert Spr.frame_kind(s, 1) is .Some(1)
+    assert Spr.frame_image_count(s, 1) is .Some(2)
+    let iv1 = Spr.frame_intervals(s, 1)
+    let .Some(i1) = iv1 else {
+        assert false
+        return
+    }
+    assert i1.len() == 2 && i1[0] == 0.5 && i1[1] == 0.25
+    let p10 = Spr.image_pixels(s, 1, 0)
+    let .Some(px10) = p10 else {
+        assert false
+        return
+    }
+    assert px10.len() == 2 && px10[0] == 5 && px10[1] == 6
+    let d10 = Spr.image_dims(s, 1, 0)
+    let .Some(dims10) = d10 else {
+        assert false
+        return
+    }
+    assert dims10.0 == 2 && dims10.1 == 1
+    let o10 = Spr.image_origin(s, 1, 0)
+    let .Some(org10) = o10 else {
+        assert false
+        return
+    }
+    assert org10[0] == 3 && org10[1] == 4
+
+    let p11 = Spr.image_pixels(s, 1, 1)
+    let .Some(px11) = p11 else {
+        assert false
+        return
+    }
+    assert px11.len() == 6 && px11[0] == 7 && px11[5] == 12
+    let d11 = Spr.image_dims(s, 1, 1)
+    let .Some(dims11) = d11 else {
+        assert false
+        return
+    }
+    assert dims11.0 == 3 && dims11.1 == 2
+    let o11 = Spr.image_origin(s, 1, 1)
+    let .Some(org11) = o11 else {
+        assert false
+        return
+    }
+    assert org11[0] == -1 && org11[1] == 0
+
+    assert Spr.image_pixels(s, 1, 2).is_none()
+    assert Spr.frame_kind(s, 2).is_none()
+}
+
+test "SPR ident/version/type/dims/frame-type/group/interval errors" {
+    let r = try {
+        Spr.parse(std.bytes.Bytes.from_vec(spt_patch(spt_sprite(), 0, 0x58534449)))?
+        false
+    } catch {
+        SprError.BadIdent => true,
+        _ => ?,
+    }
+    assert r
+
+    // WinQuake spritegn.h has SPRITE_VERSION 1; version 2 is rejected.
+    let r2 = try {
+        Spr.parse(std.bytes.Bytes.from_vec(spt_patch(spt_sprite(), 4, 2)))?
+        false
+    } catch {
+        SprError.BadVersion => true,
+        _ => ?,
+    }
+    assert r2
+
+    let r3 = try {
+        Spr.parse(std.bytes.Bytes.from_vec(spt_patch(spt_sprite(), 8, 9)))?
+        false
+    } catch {
+        SprError.BadType => true,
+        _ => ?,
+    }
+    assert r3
+
+    // header width 0 at 16
+    let r4 = try {
+        Spr.parse(std.bytes.Bytes.from_vec(spt_patch(spt_sprite(), 16, 0)))?
+        false
+    } catch {
+        SprError.BadDims => true,
+        _ => ?,
+    }
+    assert r4
+
+    // frame 0 width 0 at offset 48
+    let r5 = try {
+        Spr.parse(std.bytes.Bytes.from_vec(spt_patch(spt_sprite(), 48, 0)))?
+        false
+    } catch {
+        SprError.BadDims => true,
+        _ => ?,
+    }
+    assert r5
+
+    // bad frame type at 36
+    let r6 = try {
+        Spr.parse(std.bytes.Bytes.from_vec(spt_patch(spt_sprite(), 36, 9)))?
+        false
+    } catch {
+        SprError.BadFrameType => true,
+        _ => ?,
+    }
+    assert r6
+
+    // group count 0 at 64
+    let r7 = try {
+        Spr.parse(std.bytes.Bytes.from_vec(spt_patch(spt_sprite(), 64, 0)))?
+        false
+    } catch {
+        SprError.BadGroupCount => true,
+        _ => ?,
+    }
+    assert r7
+
+    // group interval <= 0 at 68
+    let r8 = try {
+        Spr.parse(std.bytes.Bytes.from_vec(spt_patch(spt_sprite(), 68, 0)))?
+        false
+    } catch {
+        SprError.BadInterval => true,
+        _ => ?,
+    }
+    assert r8
+
+    let short = std.bytes.Bytes.zeroed(35)
+    let r9 = try {
+        Spr.parse(short)?
+        false
+    } catch {
+        SprError.Truncated => true,
+        _ => ?,
+    }
+    assert r9
+
+    let trunc = std.bytes.Bytes.from_vec(spt_sprite())
+    trunc.truncate(110)
+    let r10 = try {
+        Spr.parse(trunc)?
+        false
+    } catch {
+        SprError.Truncated => true,
+        _ => ?,
+    }
+    assert r10
+}

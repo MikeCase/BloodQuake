@@ -1,0 +1,436 @@
+namespace q1fs
+
+// Synthetic MDL fixtures: minimal 1-frame/1-skin/2-tri model plus a group
+// skin + group frame variant. Layout constants below are derived from the
+// fixture builders (header 84 bytes).
+
+priv fn mdt_f32(mut b: std.bytes.Bytes, v: f32) {
+    b.push_u32_le(std.f32.to_bits(v))
+}
+
+priv fn mdt_i32(mut b: std.bytes.Bytes, v: i32) {
+    b.push_u32_le(v.to_u32())
+}
+
+priv fn mdt_name16(mut b: std.bytes.Bytes, s: str) {
+    for i in 0..16u64 {
+        if i < s.len() {
+            b.push_byte(s.byte(i))
+        } else {
+            b.push_byte(0)
+        }
+    }
+}
+
+priv fn mdt_trivert(mut b: std.bytes.Bytes, v0: u8, v1: u8, v2: u8, ln: u8) {
+    b.push_bytes([v0, v1, v2, ln])
+}
+
+priv fn mdt_header(mut b: std.bytes.Bytes) {
+    b.push_bytes([0x49, 0x44, 0x50, 0x4f]) // "IDPO"
+    mdt_i32(mut b, 6)
+    mdt_f32(mut b, 2.0)
+    mdt_f32(mut b, 3.0)
+    mdt_f32(mut b, 4.0)
+    mdt_f32(mut b, 1.0)
+    mdt_f32(mut b, 1.0)
+    mdt_f32(mut b, 1.0)
+    mdt_f32(mut b, 10.0) // boundingradius
+    mdt_f32(mut b, 0.0)
+    mdt_f32(mut b, 0.0)
+    mdt_f32(mut b, 16.0)
+    mdt_i32(mut b, 1) // numskins
+    mdt_i32(mut b, 4) // skinwidth
+    mdt_i32(mut b, 4) // skinheight
+    mdt_i32(mut b, 3) // numverts
+    mdt_i32(mut b, 2) // numtris
+    mdt_i32(mut b, 1) // numframes
+    mdt_i32(mut b, 0) // synctype
+    mdt_i32(mut b, 0) // flags
+    mdt_f32(mut b, 11.0) // size
+}
+
+priv fn mdt_tail(mut b: std.bytes.Bytes) {
+    // stverts: (onseam, s, t)
+    mdt_i32(mut b, 0)
+    mdt_i32(mut b, 0)
+    mdt_i32(mut b, 0)
+    mdt_i32(mut b, 0)
+    mdt_i32(mut b, 3)
+    mdt_i32(mut b, 0)
+    mdt_i32(mut b, ALIAS_ONSEAM)
+    mdt_i32(mut b, 0)
+    mdt_i32(mut b, 3)
+    // 2 triangles
+    mdt_i32(mut b, 0x10)
+    mdt_i32(mut b, 0)
+    mdt_i32(mut b, 1)
+    mdt_i32(mut b, 2)
+    mdt_i32(mut b, 0)
+    mdt_i32(mut b, 2)
+    mdt_i32(mut b, 1)
+    mdt_i32(mut b, 0)
+}
+
+priv fn mdt_single() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    mdt_header(mut b)
+    // skin: single, 16 bytes
+    mdt_i32(mut b, 0)
+    for i in 0..16u64 {
+        b.push_byte(i.to_u8())
+    }
+    mdt_tail(mut b)
+    // frame: single
+    mdt_i32(mut b, 0)
+    // bboxmin (1,2,3) ln 4; bboxmax (4,5,6) ln 7; name
+    mdt_trivert(mut b, 1, 2, 3, 4)
+    mdt_trivert(mut b, 4, 5, 6, 7)
+    mdt_name16(mut b, "frame0")
+    // 3 verts
+    mdt_trivert(mut b, 0, 0, 0, 0)
+    mdt_trivert(mut b, 4, 0, 0, 1)
+    mdt_trivert(mut b, 0, 8, 0, 2)
+    b.into_vec()
+}
+
+priv fn mdt_group() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    mdt_header(mut b)
+    // group skin: type 1, count 2, intervals 0.5/0.25, 2 * 16 bytes
+    mdt_i32(mut b, 1)
+    mdt_i32(mut b, 2)
+    mdt_f32(mut b, 0.5)
+    mdt_f32(mut b, 0.25)
+    for _ in 0..16u64 {
+        b.push_byte(0x10)
+    }
+    for _ in 0..16u64 {
+        b.push_byte(0x20)
+    }
+    mdt_tail(mut b)
+    // group frame: type 1, count 2, group bbox (0,0,0..9,9,9), intervals 1.0/0.5
+    mdt_i32(mut b, 1)
+    mdt_i32(mut b, 2)
+    mdt_trivert(mut b, 0, 0, 0, 0)
+    mdt_trivert(mut b, 9, 9, 9, 0)
+    mdt_f32(mut b, 1.0)
+    mdt_f32(mut b, 0.5)
+    // pose 0
+    mdt_trivert(mut b, 1, 1, 1, 0)
+    mdt_trivert(mut b, 2, 2, 2, 0)
+    mdt_name16(mut b, "p0")
+    mdt_trivert(mut b, 0, 0, 0, 0)
+    mdt_trivert(mut b, 1, 0, 0, 0)
+    mdt_trivert(mut b, 0, 1, 0, 0)
+    // pose 1
+    mdt_trivert(mut b, 3, 3, 3, 0)
+    mdt_trivert(mut b, 4, 4, 4, 0)
+    mdt_name16(mut b, "p1")
+    mdt_trivert(mut b, 0, 0, 0, 1)
+    mdt_trivert(mut b, 2, 0, 0, 1)
+    mdt_trivert(mut b, 0, 2, 0, 1)
+    b.into_vec()
+}
+
+priv fn mdt_patch(raw: Vec<u8>, at: u64, v: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(raw.len())
+    b.push_bytes(raw.view_of())
+    b.put_u32_le(at, v)
+    b.into_vec()
+}
+
+test "single-frame MDL decodes header, skin, stverts, triangles, frame and vertex position" {
+    let m = Mdl.parse(std.bytes.Bytes.from_vec(mdt_single()))?
+    assert m.version == 6
+    assert m.flags == 0
+    assert m.scale[0] == 2.0 && m.scale[1] == 3.0 && m.scale[2] == 4.0
+    assert m.scale_origin[0] == 1.0 && m.scale_origin[2] == 1.0
+    assert m.boundingradius == 10.0
+    assert m.eyeposition[2] == 16.0
+    assert m.numskins == 1 && m.skinwidth == 4 && m.skinheight == 4
+    assert m.numverts == 3 && m.numtris == 2 && m.numframes == 1
+    assert m.size == 11.0
+    assert Mdl.frame_count(m) == 1
+    assert Mdl.vertex_count(m) == 3
+    assert Mdl.triangle_count(m) == 2
+    assert Mdl.skin_count(m) == 1
+
+    assert m.skins.len() == 1
+    assert m.skins[0].kind == 0
+    assert Mdl.skin_frame_count(m, 0) is .Some(1)
+    let pix = Mdl.skin_pixels(m, 0, 0)
+    let .Some(px) = pix else {
+        assert false
+        return
+    }
+    assert px.len() == 16
+    assert px[0] == 0 && px[15] == 15
+    let ivs = Mdl.skin_intervals(m, 0)
+    let .Some(iv) = ivs else {
+        assert false
+        return
+    }
+    assert iv.len() == 0
+    assert Mdl.skin_pixels(m, 0, 1).is_none()
+
+    assert m.stverts.len() == 3
+    assert m.stverts[0].onseam == 0 && m.stverts[0].s == 0 && m.stverts[0].t == 0
+    assert m.stverts[1].s == 3
+    assert m.stverts[2].onseam == ALIAS_ONSEAM && m.stverts[2].t == 3
+
+    assert m.triangles.len() == 2
+    assert m.triangles[0].facesfront == 0x10
+    assert m.triangles[0].vertindex[0] == 0 && m.triangles[0].vertindex[2] == 2
+    assert m.triangles[1].facesfront == 0
+    assert m.triangles[1].vertindex[0] == 2 && m.triangles[1].vertindex[2] == 0
+
+    assert m.frames.len() == 1
+    assert m.frames[0].kind == 0
+    assert Mdl.pose_count(m, 0) is .Some(1)
+    assert (Mdl.frame_name(m, 0) ?? "") == "frame0"
+    assert (Mdl.pose_name(m, 0, 0) ?? "") == "frame0"
+    assert m.frames[0].bboxmin.v[0] == 1 && m.frames[0].bboxmin.lightnormalindex == 4
+    assert m.frames[0].bboxmax.v[2] == 6 && m.frames[0].bboxmax.lightnormalindex == 7
+    let fv = Mdl.frame_vertices(m, 0, 0)
+    let .Some(fvs) = fv else {
+        assert false
+        return
+    }
+    assert fvs.len() == 3
+    assert fvs[1].v[0] == 4 && fvs[1].lightnormalindex == 1
+    assert fvs[2].v[1] == 8 && fvs[2].lightnormalindex == 2
+
+    // v * scale + scale_origin
+    let p0 = Mdl.vertex_position(m, 0, 0, 0)
+    let p1 = Mdl.vertex_position(m, 0, 0, 1)
+    let p2 = Mdl.vertex_position(m, 0, 0, 2)
+    let .Some(a) = p0 else {
+        assert false
+        return
+    }
+    let .Some(b) = p1 else {
+        assert false
+        return
+    }
+    let .Some(c) = p2 else {
+        assert false
+        return
+    }
+    assert a[0] == 1.0 && a[1] == 1.0 && a[2] == 1.0
+    assert b[0] == 9.0 && b[1] == 1.0 && b[2] == 1.0
+    assert c[0] == 1.0 && c[1] == 25.0 && c[2] == 1.0
+    assert Mdl.vertex_position(m, 0, 0, 3).is_none()
+}
+
+test "group-skin and group-frame MDL decodes intervals and multiple poses" {
+    let m = Mdl.parse(std.bytes.Bytes.from_vec(mdt_group()))?
+    assert m.skins.len() == 1
+    assert m.skins[0].kind == 1
+    assert Mdl.skin_frame_count(m, 0) is .Some(2)
+    let ivs = Mdl.skin_intervals(m, 0)
+    let .Some(iv) = ivs else {
+        assert false
+        return
+    }
+    assert iv.len() == 2 && iv[0] == 0.5 && iv[1] == 0.25
+    let pix0 = Mdl.skin_pixels(m, 0, 0)
+    let .Some(px0) = pix0 else {
+        assert false
+        return
+    }
+    let pix1 = Mdl.skin_pixels(m, 0, 1)
+    let .Some(px1) = pix1 else {
+        assert false
+        return
+    }
+    assert px0.len() == 16 && px0[0] == 0x10
+    assert px1.len() == 16 && px1[0] == 0x20
+
+    assert m.frames.len() == 1
+    assert m.frames[0].kind == 1
+    assert Mdl.pose_count(m, 0) is .Some(2)
+    let fivs = Mdl.frame_intervals(m, 0)
+    let .Some(fiv) = fivs else {
+        assert false
+        return
+    }
+    assert fiv.len() == 2 && fiv[0] == 1.0 && fiv[1] == 0.5
+    assert m.frames[0].bboxmin.v[0] == 0 && m.frames[0].bboxmax.v[0] == 9
+    assert (Mdl.pose_name(m, 0, 0) ?? "") == "p0"
+    assert (Mdl.pose_name(m, 0, 1) ?? "") == "p1"
+    // C's Mod_LoadAliasGroup copies each pose's name into the frame descriptor.
+    assert (Mdl.frame_name(m, 0) ?? "") == "p1"
+    let pos = Mdl.vertex_position(m, 0, 1, 1)
+    let .Some(pv) = pos else {
+        assert false
+        return
+    }
+    // pose 1 vert 1 = (2,0,0) -> (2*2+1, 0*3+1, 0*4+1)
+    assert pv[0] == 5.0 && pv[1] == 1.0 && pv[2] == 1.0
+}
+
+test "MDL header/ident/truncation errors" {
+    let bad_id = mdt_patch(mdt_single(), 0, 0x58504449) // "IDPX"
+    let r = try {
+        Mdl.parse(std.bytes.Bytes.from_vec(bad_id))?
+        false
+    } catch {
+        MdlError.BadIdent => true,
+        _ => ?,
+    }
+    assert r
+
+    let bad_ver = mdt_patch(mdt_single(), 4, 5)
+    let r2 = try {
+        Mdl.parse(std.bytes.Bytes.from_vec(bad_ver))?
+        false
+    } catch {
+        MdlError.BadVersion => true,
+        _ => ?,
+    }
+    assert r2
+
+    let short = std.bytes.Bytes.zeroed(83)
+    let r3 = try {
+        Mdl.parse(short)?
+        false
+    } catch {
+        MdlError.Truncated => true,
+        _ => ?,
+    }
+    assert r3
+
+    let trunc = std.bytes.Bytes.from_vec(mdt_single())
+    trunc.truncate(150)
+    let r4 = try {
+        Mdl.parse(trunc)?
+        false
+    } catch {
+        MdlError.Truncated => true,
+        _ => ?,
+    }
+    assert r4
+}
+
+test "MDL validation errors: counts, dims, skin/group/frame types, interval, triangle index" {
+    // skinwidth 6 not multiple of 4
+    let r = try {
+        Mdl.parse(std.bytes.Bytes.from_vec(mdt_patch(mdt_single(), 52, 6)))?
+        false
+    } catch {
+        MdlError.BadSkinWidth => true,
+        _ => ?,
+    }
+    assert r
+
+    // skinheight 0
+    let r2 = try {
+        Mdl.parse(std.bytes.Bytes.from_vec(mdt_patch(mdt_single(), 56, 0)))?
+        false
+    } catch {
+        MdlError.BadSkinHeight => true,
+        _ => ?,
+    }
+    assert r2
+
+    // numverts 0
+    let r3 = try {
+        Mdl.parse(std.bytes.Bytes.from_vec(mdt_patch(mdt_single(), 60, 0)))?
+        false
+    } catch {
+        MdlError.BadVertexCount => true,
+        _ => ?,
+    }
+    assert r3
+
+    // numtris 0
+    let r4 = try {
+        Mdl.parse(std.bytes.Bytes.from_vec(mdt_patch(mdt_single(), 64, 0)))?
+        false
+    } catch {
+        MdlError.BadTriangleCount => true,
+        _ => ?,
+    }
+    assert r4
+
+    // numframes 0
+    let r5 = try {
+        Mdl.parse(std.bytes.Bytes.from_vec(mdt_patch(mdt_single(), 68, 0)))?
+        false
+    } catch {
+        MdlError.BadFrameCount => true,
+        _ => ?,
+    }
+    assert r5
+
+    // numskins 0
+    let r6 = try {
+        Mdl.parse(std.bytes.Bytes.from_vec(mdt_patch(mdt_single(), 48, 0)))?
+        false
+    } catch {
+        MdlError.BadSkinCount => true,
+        _ => ?,
+    }
+    assert r6
+
+    // bad skin type at 84
+    let r7 = try {
+        Mdl.parse(std.bytes.Bytes.from_vec(mdt_patch(mdt_single(), 84, 2)))?
+        false
+    } catch {
+        MdlError.BadSkinType => true,
+        _ => ?,
+    }
+    assert r7
+
+    // group skin count 0 at 88 in group fixture
+    let r8 = try {
+        Mdl.parse(std.bytes.Bytes.from_vec(mdt_patch(mdt_group(), 88, 0)))?
+        false
+    } catch {
+        MdlError.BadGroupCount => true,
+        _ => ?,
+    }
+    assert r8
+
+    // group skin interval <= 0 at 92
+    let r9 = try {
+        Mdl.parse(std.bytes.Bytes.from_vec(mdt_patch(mdt_group(), 92, 0)))?
+        false
+    } catch {
+        MdlError.BadInterval => true,
+        _ => ?,
+    }
+    assert r9
+
+    // triangle 0 vertindex[0] = 9 (offset 140 + 4) in single fixture
+    let r10 = try {
+        Mdl.parse(std.bytes.Bytes.from_vec(mdt_patch(mdt_single(), 144, 9)))?
+        false
+    } catch {
+        MdlError.BadTriangleIndex => true,
+        _ => ?,
+    }
+    assert r10
+
+    // frame type 9 at 172 in single fixture
+    let r11 = try {
+        Mdl.parse(std.bytes.Bytes.from_vec(mdt_patch(mdt_single(), 172, 9)))?
+        false
+    } catch {
+        MdlError.BadFrameType => true,
+        _ => ?,
+    }
+    assert r11
+
+    // group frame count 0 at 204 in group fixture
+    let r12 = try {
+        Mdl.parse(std.bytes.Bytes.from_vec(mdt_patch(mdt_group(), 204, 0)))?
+        false
+    } catch {
+        MdlError.BadGroupCount => true,
+        _ => ?,
+    }
+    assert r12
+}
