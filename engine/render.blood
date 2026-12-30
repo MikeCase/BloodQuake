@@ -1,0 +1,395 @@
+// Copyright (C) 1996-1997 Id Software, Inc.
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License
+// as published by the Free Software Foundation; either version 2
+// of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+//
+// See the GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program; if not, write to the Free Software
+// Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+//
+// R3 groundwork: OpenGL 1.x fixed-function renderer — camera and matrices,
+// RGB8 texture upload, interleaved client-array mesh draw. No world/Quake
+// types here; window.blood drives it with a synthetic scene.
+
+namespace bqengine
+
+/// OpenGL 1.x compatibility symbols; linked via `-lGL` through the `gl*` glob.
+pub extern service Gl {
+    // state and info
+    fn get_string(name: u32) -> Option<std.ffi.CStr> = "glGetString"
+    fn get_error() -> u32 = "glGetError"
+    fn viewport(x: i32, y: i32, width: i32, height: i32) = "glViewport"
+    fn clear_color(r: f32, g: f32, b: f32, a: f32) = "glClearColor"
+    fn clear(mask: u32) = "glClear"
+    fn clear_depth(depth: f64) = "glClearDepth"
+    fn shade_model(mode: u32) = "glShadeModel"
+    fn enable(cap: u32) = "glEnable"
+    fn disable(cap: u32) = "glDisable"
+    fn depth_func(func: u32) = "glDepthFunc"
+    fn pixel_storei(pname: u32, param: i32) = "glPixelStorei"
+    fn matrix_mode(mode: u32) = "glMatrixMode"
+    fn load_identity() = "glLoadIdentity"
+    fn load_matrixf(@ptr m: [f32]) = "glLoadMatrixf"
+    fn frustum(left: f64, right: f64, bottom: f64, top: f64, near: f64, far: f64) = "glFrustum"
+    // textures
+    fn gen_textures(n: i32, @ptr mut ids: [u32]) = "glGenTextures"
+    fn delete_textures(n: i32, @ptr ids: [u32]) = "glDeleteTextures"
+    fn bind_texture(target: u32, texture: u32) = "glBindTexture"
+    fn tex_image_2d(target: u32, level: i32, internal_format: i32, width: i32, height: i32, border: i32, format: u32, kind: u32, @ptr pixels: [u8]) = "glTexImage2D"
+    fn tex_parameteri(target: u32, pname: u32, param: i32) = "glTexParameteri"
+    // client-side arrays and indexed draw
+    fn enable_client_state(array: u32) = "glEnableClientState"
+    fn disable_client_state(array: u32) = "glDisableClientState"
+    fn vertex_pointer(size: i32, kind: u32, stride: i32, @ptr pointer: [f32]) = "glVertexPointer"
+    fn tex_coord_pointer(size: i32, kind: u32, stride: i32, @ptr pointer: [f32]) = "glTexCoordPointer"
+    fn color_pointer(size: i32, kind: u32, stride: i32, @ptr pointer: [f32]) = "glColorPointer"
+    fn draw_arrays(mode: u32, first: i32, count: i32) = "glDrawArrays"
+    // immediate mode (R0 triangle demo)
+    fn begin(mode: u32) = "glBegin"
+    fn end() = "glEnd"
+    fn color3f(r: f32, g: f32, b: f32) = "glColor3f"
+    fn vertex2f(x: f32, y: f32) = "glVertex2f"
+    fn vertex3f(x: f32, y: f32, z: f32) = "glVertex3f"
+    fn tex_coord2f(u: f32, v: f32) = "glTexCoord2f"
+}
+
+// GL constants (GL/gl.h).
+pub const GL_COLOR_BUFFER_BIT: u32 = 0x4000
+pub const GL_DEPTH_BUFFER_BIT: u32 = 0x100
+pub const GL_VERSION: u32 = 0x1F02
+pub const GL_RENDERER: u32 = 0x1F01
+pub const GL_VENDOR: u32 = 0x1F00
+
+priv const GL_DEPTH_TEST: u32 = 0x0B71
+priv const GL_LEQUAL: u32 = 0x0203
+priv const GL_SMOOTH: u32 = 0x1D01
+priv const GL_TEXTURE_2D: u32 = 0x0DE1
+priv const GL_RGB: u32 = 0x1907
+priv const GL_UNSIGNED_BYTE: u32 = 0x1401
+priv const GL_FLOAT: u32 = 0x1406
+priv const GL_NEAREST: u32 = 0x2600
+priv const GL_REPEAT: u32 = 0x2901
+priv const GL_TEXTURE_MIN_FILTER: u32 = 0x2801
+priv const GL_TEXTURE_MAG_FILTER: u32 = 0x2800
+priv const GL_TEXTURE_WRAP_S: u32 = 0x2802
+priv const GL_TEXTURE_WRAP_T: u32 = 0x2803
+priv const GL_UNPACK_ALIGNMENT: u32 = 0x0CF5
+priv const GL_PROJECTION: u32 = 0x1701
+priv const GL_MODELVIEW: u32 = 0x1700
+priv const GL_VERTEX_ARRAY: u32 = 0x8074
+priv const GL_COLOR_ARRAY: u32 = 0x8076
+priv const GL_TEXTURE_COORD_ARRAY: u32 = 0x8078
+priv const GL_TRIANGLES: u32 = 0x0004
+
+/// Vertical field of view in radians: 74 deg, matching GLQuake's 90 deg horizontal
+/// at 4:3 (2*atan(tan(45) * 3/4) = 73.74 deg).
+pub const DEFAULT_FOV_Y: f32 = 1.2915436
+/// Near/far clip planes in Quake units (Quake's near plane is 4).
+pub const NEAR_PLANE: f32 = 4.0
+pub const FAR_PLANE: f32 = 4096.0
+/// Pitch clamp: 89 degrees, just short of straight up/down.
+pub const MAX_PITCH: f32 = 1.5533431
+
+/// First-person camera in Quake's Z-up right-handed world frame.
+/// `yaw` is radians: 0 looks along +X, positive yaw turns toward +Y (CCW from above).
+/// `pitch` is radians: positive looks up, clamped to ±MAX_PITCH.
+@derive(Copy) pub struct Camera {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub yaw: f32
+    pub pitch: f32
+}
+
+pub fn Camera.at(x: f32, y: f32, z: f32, yaw: f32, pitch: f32) -> Camera {
+    Camera { x, y, z, yaw, pitch }
+}
+
+/// Unit view forward vector (includes pitch).
+pub fn camera_forward(c: Camera) -> (f32, f32, f32) {
+    let (sp, cp) = std.f32.sin_cos(c.pitch)
+    let (sy, cy) = std.f32.sin_cos(c.yaw)
+    (cp * cy, cp * sy, sp)
+}
+
+/// Unit horizontal right vector: forward × world +Z.
+pub fn camera_right(c: Camera) -> (f32, f32, f32) {
+    let (sy, cy) = std.f32.sin_cos(c.yaw)
+    (sy, -cy, 0.0)
+}
+
+/// Unit up vector: right × forward.
+pub fn camera_up(c: Camera) -> (f32, f32, f32) {
+    let (sp, cp) = std.f32.sin_cos(c.pitch)
+    let (sy, cy) = std.f32.sin_cos(c.yaw)
+    (-sp * cy, -sp * sy, cp)
+}
+
+/// Mouse-look: `dx`/`dy` are SDL motion xrel/yrel in pixels, `sens` radians per pixel.
+/// Mouse right (+dx) turns right (yaw decreases); mouse down (+dy) looks down.
+pub fn Camera.apply_look(c: Camera, dx: f32, dy: f32, sens: f32) -> Camera {
+    Camera {
+        x: c.x
+        y: c.y
+        z: c.z
+        yaw: c.yaw - dx * sens
+        pitch: std.f32.clamp(c.pitch - dy * sens, -MAX_PITCH, MAX_PITCH)
+    }
+}
+
+/// Free-fly step: axes are -1..1; forward follows the view (including pitch),
+/// strafe is horizontal, vertical is world +Z.
+pub fn Camera.fly(c: Camera, forward_axis: f32, right_axis: f32, up_axis: f32, speed: f32, dt: f32) -> Camera {
+    let (fx, fy, fz) = camera_forward(c)
+    let (rx, ry, _) = camera_right(c)
+    let step = speed * dt
+    Camera {
+        x: c.x + (fx * forward_axis + rx * right_axis) * step
+        y: c.y + (fy * forward_axis + ry * right_axis) * step
+        z: c.z + (fz * forward_axis + up_axis) * step
+        yaw: c.yaw
+        pitch: c.pitch
+    }
+}
+
+/// Column-major 4x4 view matrix (world -> camera) for `glLoadMatrixf`.
+pub fn look_at_matrix(c: Camera) -> [f32; 16] {
+    let (fx, fy, fz) = camera_forward(c)
+    let (rx, ry, rz) = camera_right(c)
+    let (ux, uy, uz) = camera_up(c)
+    let tx = -(rx * c.x + ry * c.y + rz * c.z)
+    let ty = -(ux * c.x + uy * c.y + uz * c.z)
+    let tz = fx * c.x + fy * c.y + fz * c.z
+    [
+        rx, ux, -fx, 0.0,
+        ry, uy, -fy, 0.0,
+        rz, uz, -fz, 0.0,
+        tx, ty, tz, 1.0,
+    ]
+}
+
+/// Column-major 4x4 perspective-projection matrix for `glLoadMatrixf`.
+pub fn perspective_matrix(fov_y: f32, aspect: f32, near: f32, far: f32) -> [f32; 16] {
+    let (sp, cp) = std.f32.sin_cos(fov_y * 0.5)
+    let f = cp / sp
+    let d = near - far
+    [
+        f / aspect, 0.0, 0.0, 0.0,
+        0.0, f, 0.0, 0.0,
+        0.0, 0.0, (far + near) / d, -1.0,
+        0.0, 0.0, (2.0 * far * near) / d, 0.0,
+    ]
+}
+
+/// Longest frame delta (seconds) fed to movement; a hitch can't teleport the camera.
+pub const MAX_DT: f32 = 0.1
+
+/// Clamp a frame delta in seconds to [0, MAX_DT].
+pub fn clamp_dt(dt: f32) -> f32 {
+    std.f32.clamp(dt, 0.0, MAX_DT)
+}
+
+/// Per-frame 3D setup: viewport, depth test, and projection/view matrices from `camera`.
+/// The caller clears and draws after this.
+pub fn begin_frame_3d(camera: Camera, width: i32, height: i32) needs { Gl } {
+    Gl.viewport(0, 0, width, height)
+    Gl.enable(GL_DEPTH_TEST)
+    Gl.depth_func(GL_LEQUAL)
+    Gl.clear_depth(1.0)
+    Gl.shade_model(GL_SMOOTH)
+    Gl.enable(GL_TEXTURE_2D)
+    let aspect = width.to_f32() / height.to_f32()
+    let proj = perspective_matrix(DEFAULT_FOV_Y, aspect, NEAR_PLANE, FAR_PLANE)
+    Gl.matrix_mode(GL_PROJECTION)
+    Gl.load_matrixf(proj)
+    let view = look_at_matrix(camera)
+    Gl.matrix_mode(GL_MODELVIEW)
+    Gl.load_matrixf(view)
+}
+
+/// Upload an RGB8 image (`width*height*3` bytes, row-major, top row first) as a
+/// GL_TEXTURE_2D with nearest filtering and repeat wrapping. Returns the GL
+/// texture name, or 0 when the dimensions or pixel buffer are unusable.
+pub fn upload_texture(width: u64, height: u64, rgb: [u8]) -> u32 needs { Gl } {
+    if width == 0 || height == 0 || rgb.len() < width * height * 3 {
+        return 0
+    }
+    let ids: [u32; 1] = [0]
+    Gl.gen_textures(1, mut ids)
+    let id = ids[0]
+    Gl.bind_texture(GL_TEXTURE_2D, id)
+    // RGB rows are 3*width bytes: without alignment 1, widths where 3*w % 4 != 0 skew.
+    Gl.pixel_storei(GL_UNPACK_ALIGNMENT, 1)
+    Gl.tex_image_2d(GL_TEXTURE_2D, 0, GL_RGB.to_i32(), width.to_i32(), height.to_i32(), 0, GL_RGB, GL_UNSIGNED_BYTE, rgb)
+    Gl.tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST.to_i32())
+    Gl.tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST.to_i32())
+    Gl.tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT.to_i32())
+    Gl.tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT.to_i32())
+    Gl.bind_texture(GL_TEXTURE_2D, 0)
+    id
+}
+
+/// Delete a texture returned by `upload_texture` (0 is a no-op).
+pub fn delete_texture(id: u32) needs { Gl } {
+    if id == 0 {
+        return
+    }
+    let ids: [u32; 1] = [id]
+    Gl.delete_textures(1, ids)
+}
+
+/// Floats per interleaved vertex: x,y,z, u,v, r,g,b.
+pub const VERTEX_FLOATS: u64 = 8
+/// Interleaved vertex byte stride: 8 * sizeof(f32).
+pub const VERTEX_STRIDE: i32 = 32
+
+/// New empty interleaved mesh buffer (layout: `VERTEX_FLOATS` f32 per vertex,
+/// UV in texture space, RGB light colour in 0..1).
+pub fn new_mesh() -> Vec<f32> {
+    Vec.new<f32>()
+}
+
+/// Append one vertex: position, UV, RGB light colour.
+pub fn push_vertex(mut data: Vec<f32>, x: f32, y: f32, z: f32, u: f32, v: f32, r: f32, g: f32, b: f32) {
+    data.push(x)
+    data.push(y)
+    data.push(z)
+    data.push(u)
+    data.push(v)
+    data.push(r)
+    data.push(g)
+    data.push(b)
+}
+
+/// Append a quad (corners p0..p3, CCW seen from the visible side) as two
+/// triangles with per-corner UVs (0,0), (u_scale,0), (u_scale,v_scale),
+/// (0,v_scale) and one RGB light colour for all four corners.
+pub fn push_quad(mut data: Vec<f32>, p0: (f32, f32, f32), p1: (f32, f32, f32), p2: (f32, f32, f32), p3: (f32, f32, f32), u_scale: f32, v_scale: f32, r: f32, g: f32, b: f32) {
+    let (x0, y0, z0) = p0
+    let (x1, y1, z1) = p1
+    let (x2, y2, z2) = p2
+    let (x3, y3, z3) = p3
+    push_vertex(mut data, x0, y0, z0, 0.0, 0.0, r, g, b)
+    push_vertex(mut data, x1, y1, z1, u_scale, 0.0, r, g, b)
+    push_vertex(mut data, x2, y2, z2, u_scale, v_scale, r, g, b)
+    push_vertex(mut data, x0, y0, z0, 0.0, 0.0, r, g, b)
+    push_vertex(mut data, x2, y2, z2, u_scale, v_scale, r, g, b)
+    push_vertex(mut data, x3, y3, z3, 0.0, v_scale, r, g, b)
+}
+
+/// Draw an interleaved mesh as GL_TRIANGLES with client-side arrays
+/// (positions, UVs and RGB colours share one array, stride 32 bytes),
+/// against the currently bound texture. No-op on empty or ragged data.
+pub fn draw_mesh(data: [f32]) needs { Gl } {
+    let verts = data.len() / VERTEX_FLOATS
+    if verts == 0 || data.len() % VERTEX_FLOATS != 0 {
+        return
+    }
+    Gl.enable_client_state(GL_VERTEX_ARRAY)
+    Gl.enable_client_state(GL_TEXTURE_COORD_ARRAY)
+    Gl.enable_client_state(GL_COLOR_ARRAY)
+    Gl.vertex_pointer(3, GL_FLOAT, VERTEX_STRIDE, data)
+    Gl.tex_coord_pointer(2, GL_FLOAT, VERTEX_STRIDE, data[3..])
+    Gl.color_pointer(3, GL_FLOAT, VERTEX_STRIDE, data[5..])
+    Gl.draw_arrays(GL_TRIANGLES, 0, verts.to_i32())
+    Gl.disable_client_state(GL_COLOR_ARRAY)
+    Gl.disable_client_state(GL_TEXTURE_COORD_ARRAY)
+    Gl.disable_client_state(GL_VERTEX_ARRAY)
+}
+
+/// Bind `texture` and draw `data` (see `draw_mesh`).
+pub fn draw_textured_mesh(texture: u32, data: [f32]) needs { Gl } {
+    Gl.bind_texture(GL_TEXTURE_2D, texture)
+    draw_mesh(data)
+}
+
+priv fn near(a: f32, b: f32) -> bool {
+    let d = a - b
+    d < 0.001 && d > -0.001
+}
+
+priv fn dot3(a: (f32, f32, f32), b: (f32, f32, f32)) -> f32 {
+    let (ax, ay, az) = a
+    let (bx, by, bz) = b
+    ax * bx + ay * by + az * bz
+}
+
+priv fn len3(a: (f32, f32, f32)) -> f32 {
+    std.f32.pow(dot3(a, a), 0.5)
+}
+
+test "camera_basis" {
+    // yaw 0 looks +X, right is -Y, up is +Z.
+    let c0 = Camera.at(0.0, 0.0, 0.0, 0.0, 0.0)
+    let (fx, fy, fz) = camera_forward(c0)
+    assert near(fx, 1.0) && near(fy, 0.0) && near(fz, 0.0)
+    let (rx, ry, rz) = camera_right(c0)
+    assert near(rx, 0.0) && near(ry, -1.0) && near(rz, 0.0)
+    let (ux, uy, uz) = camera_up(c0)
+    assert near(ux, 0.0) && near(uy, 0.0) && near(uz, 1.0)
+
+    // Arbitrary yaw/pitch: mutually orthonormal unit vectors.
+    let c = Camera.at(1.5, -2.5, 7.0, 0.7, -0.4)
+    let f = camera_forward(c)
+    let r = camera_right(c)
+    let u = camera_up(c)
+    assert near(len3(f), 1.0) && near(len3(r), 1.0) && near(len3(u), 1.0)
+    assert near(dot3(f, r), 0.0) && near(dot3(f, u), 0.0) && near(dot3(r, u), 0.0)
+    // Pitch up tilts forward toward +Z and up toward -X-ish.
+    let up = Camera.at(0.0, 0.0, 0.0, 0.0, 1.0)
+    let (pfx, _, pfz) = camera_forward(up)
+    assert pfx > 0.0 && pfz > 0.0
+}
+
+test "camera_look_and_clamp" {
+    let c0 = Camera.at(0.0, 0.0, 0.0, 0.0, 0.0)
+    let c1 = c0.apply_look(100.0, 0.0, 0.002)
+    assert near(c1.yaw, -0.2) && near(c1.pitch, 0.0)
+    let c2 = c0.apply_look(0.0, 100.0, 0.002)
+    assert near(c2.pitch, -0.2)
+    let hi = c0.apply_look(0.0, -100000.0, 0.002)
+    assert near(hi.pitch, MAX_PITCH)
+    let lo = c0.apply_look(0.0, 100000.0, 0.002)
+    assert near(lo.pitch, -MAX_PITCH)
+    assert clamp_dt(0.5) == MAX_DT && clamp_dt(-1.0) == 0.0 && near(clamp_dt(0.016), 0.016)
+}
+
+test "camera_fly" {
+    let c0 = Camera.at(0.0, 0.0, 0.0, 0.0, 0.0)
+    let moved = c0.fly(1.0, 0.0, 0.0, 100.0, 0.1)
+    assert near(moved.x, 10.0) && near(moved.y, 0.0) && near(moved.z, 0.0)
+    let strafed = c0.fly(0.0, 1.0, 0.0, 100.0, 0.1)
+    assert near(strafed.x, 0.0) && near(strafed.y, -10.0)
+    let risen = c0.fly(0.0, 0.0, 1.0, 100.0, 0.1)
+    assert near(risen.z, 10.0)
+}
+
+test "matrices" {
+    // Camera at (0,0,32) yaw PI looks down -X: a point 10 ahead maps to camera z=-10.
+    let c = Camera.at(0.0, 0.0, 32.0, std.f32.PI, 0.0)
+    let m = look_at_matrix(c)
+    let wx = -10.0
+    let wy = 0.0
+    let wz = 32.0
+    let cx = m[0] * wx + m[4] * wy + m[8] * wz + m[12]
+    let cy = m[1] * wx + m[5] * wy + m[9] * wz + m[13]
+    let cz = m[2] * wx + m[6] * wy + m[10] * wz + m[14]
+    assert near(cx, 0.0) && near(cy, 0.0) && near(cz, -10.0)
+    assert near(m[15], 1.0) && near(m[3], 0.0) && near(m[7], 0.0) && near(m[11], 0.0)
+
+    // 90 deg vertical fov, aspect 1: focal term is 1, near/far land on the standard entries.
+    let p = perspective_matrix(std.f32.PI * 0.5, 1.0, 4.0, 4096.0)
+    assert near(p[0], 1.0) && near(p[5], 1.0) && near(p[11], -1.0) && near(p[15], 0.0)
+    assert near(p[10], (4096.0 + 4.0) / (4.0 - 4096.0))
+    assert near(p[14], (2.0 * 4096.0 * 4.0) / (4.0 - 4096.0))
+    let p2 = perspective_matrix(std.f32.PI * 0.5, 2.0, 4.0, 4096.0)
+    assert near(p2[0], 0.5) && near(p2[5], 1.0)
+}

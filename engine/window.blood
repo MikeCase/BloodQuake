@@ -15,9 +15,10 @@
 // along with this program; if not, write to the Free Software
 // Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 //
-// R0 smoke: SDL2 window + OpenGL 1.x compatibility context through direct
-// extern service declarations (no C shim), render N frames of a fixed-function
-// triangle and exit cleanly.
+// SDL2 window, event loop and free-fly input for the R3 3D renderer; GL calls
+// live behind the `Gl` extern service in render.blood. Modes: `--demo-3d`
+// (default, synthetic textured box with free-fly camera) and `--demo-triangle`
+// (R0 2D triangle).
 
 namespace bqengine
 
@@ -32,7 +33,7 @@ namespace bqengine
     bytes: [u8; 56]
 }
 
-/// SDL2 symbols used by the R0 smoke window; linked via `-lSDL2`.
+/// SDL2 symbols used by the window, input and timing; linked via `-lSDL2`.
 pub extern service Sdl {
     fn init(flags: u32) -> i32 = "SDL_Init"
     fn quit() = "SDL_Quit"
@@ -45,28 +46,17 @@ pub extern service Sdl {
     fn gl_set_swap_interval(interval: i32) -> i32 = "SDL_GL_SetSwapInterval"
     fn gl_swap_window(window: SdlWindow) = "SDL_GL_SwapWindow"
     fn poll_event(mut event: SdlEvent) -> i32 = "SDL_PollEvent"
+    fn set_relative_mouse_mode(enabled: i32) -> i32 = "SDL_SetRelativeMouseMode"
+    fn get_ticks64() -> u64 = "SDL_GetTicks64"
 }
 
-/// OpenGL 1.x compatibility symbols used by the R0 smoke draw; linked via `-lGL`.
-pub extern service Gl {
-    fn get_string(name: u32) -> Option<std.ffi.CStr> = "glGetString"
-    fn get_error() -> u32 = "glGetError"
-    fn viewport(x: i32, y: i32, width: i32, height: i32) = "glViewport"
-    fn clear_color(r: f32, g: f32, b: f32, a: f32) = "glClearColor"
-    fn clear(mask: u32) = "glClear"
-    fn begin(mode: u32) = "glBegin"
-    fn end() = "glEnd"
-    fn color3f(r: f32, g: f32, b: f32) = "glColor3f"
-    fn vertex2f(x: f32, y: f32) = "glVertex2f"
-}
-
-/// Window size for the smoke run.
+/// Window size for the run.
 pub const WIDTH: i32 = 640
 pub const HEIGHT: i32 = 480
 /// Default frame count when `--frames N` is omitted.
 pub const DEFAULT_FRAMES: u64 = 120
 
-// SDL2 constants (SDL_init.h / SDL_video.h / SDL_events.h / SDL_keycode.h).
+// SDL2 constants (SDL_init.h / SDL_video.h / SDL_events.h / SDL_keycode.h / SDL_scancode.h).
 priv const SDL_INIT_VIDEO: u32 = 0x20
 priv const SDL_WINDOW_OPENGL: u32 = 0x2
 priv const SDL_WINDOW_SHOWN: u32 = 0x4
@@ -75,29 +65,85 @@ priv const SDL_GL_DOUBLEBUFFER: i32 = 5
 priv const SDL_GL_DEPTH_SIZE: i32 = 6
 priv const SDL_QUIT: u32 = 0x100
 priv const SDL_KEYDOWN: u32 = 0x300
+priv const SDL_KEYUP: u32 = 0x301
+priv const SDL_MOUSEMOTION: u32 = 0x400
 priv const SDLK_ESCAPE: u32 = 27
+priv const SDL_SCANCODE_A: u32 = 4
+priv const SDL_SCANCODE_D: u32 = 7
+priv const SDL_SCANCODE_S: u32 = 22
+priv const SDL_SCANCODE_W: u32 = 26
+priv const SDL_SCANCODE_ESCAPE: u32 = 41
+priv const SDL_SCANCODE_SPACE: u32 = 44
+priv const SDL_SCANCODE_LCTRL: u32 = 224
+priv const SDL_SCANCODE_LSHIFT: u32 = 225
 
-// OpenGL 1.x constants (GL/gl.h).
-priv const GL_COLOR_BUFFER_BIT: u32 = 0x4000
-priv const GL_DEPTH_BUFFER_BIT: u32 = 0x100
-priv const GL_TRIANGLES: u32 = 0x4
-priv const GL_VENDOR: u32 = 0x1F00
-priv const GL_RENDERER: u32 = 0x1F01
-priv const GL_VERSION: u32 = 0x1F02
+// Free-fly tuning.
+priv const MOUSE_SENS: f32 = 0.0022
+priv const FLY_SPEED: f32 = 320.0
+priv const FLY_FAST_SPEED: f32 = 960.0
 
-/// Parse `[--frames N]` from the argument list; missing or malformed keeps the default.
-pub fn parse_frames(args: [str]) -> u64 {
-    let frames = DEFAULT_FRAMES
+/// Which synthetic scene to show.
+@derive(Copy, Eq) pub enum DemoMode { Demo3d, Triangle }
+
+/// Parsed command-line options. `grid` is the demo floor's tile count per side
+/// (`--demo-grid N`), handy for timing larger vertex counts.
+@derive(Copy) pub struct Options {
+    pub frames: u64 = DEFAULT_FRAMES
+    pub mode: DemoMode = .Demo3d
+    pub vsync: bool = true
+    pub grid: u64 = 4
+}
+
+/// Parse `[--frames N] [--demo-3d | --demo-triangle] [--novsync] [--demo-grid N]`.
+pub fn parse_options(args: [str]) -> Options {
+    let opts = Options {}
     let i: u64 = 0
     while i < args.len() {
         if args[i] == "--frames" && i + 1 < args.len() {
-            frames = std.num.parse_u64(args[i + 1]) ?? DEFAULT_FRAMES
+            opts.frames = std.num.parse_u64(args[i + 1]) ?? DEFAULT_FRAMES
+            i += 2
+        } else if args[i] == "--demo-triangle" {
+            opts.mode = .Triangle
+            i += 1
+        } else if args[i] == "--demo-3d" {
+            opts.mode = .Demo3d
+            i += 1
+        } else if args[i] == "--novsync" {
+            opts.vsync = false
+            i += 1
+        } else if args[i] == "--demo-grid" && i + 1 < args.len() {
+            opts.grid = std.num.parse_u64(args[i + 1]) ?? 4
             i += 2
         } else {
             i += 1
         }
     }
-    frames
+    opts
+}
+
+/// Keys held between SDL keydown/keyup events.
+@derive(Copy) priv struct Keys {
+    forward: bool = false
+    back: bool = false
+    left: bool = false
+    right: bool = false
+    up: bool = false
+    down: bool = false
+    fast: bool = false
+}
+
+@derive(Copy) priv struct LoopStats {
+    presented: u64
+    elapsed_ms: u64
+    gl_error: u32
+    relative_mouse: i32
+}
+
+priv struct DemoScene {
+    floor_tex: u32
+    wall_tex: u32
+    floor: Vec<f32>
+    walls: Vec<f32>
 }
 
 priv fn sdl_error() -> str needs { Sdl } {
@@ -120,6 +166,12 @@ priv fn out_line(mut out: std.bytes.Bytes, label: str, value: str) {
     out.push_byte('\n')
 }
 
+priv fn out_u64(mut out: std.bytes.Bytes, label: str, value: u64) {
+    out.push_str(label)
+    out.push_u64(value)
+    out.push_byte('\n')
+}
+
 priv fn out_fail(mut out: std.bytes.Bytes, what: str, err: str) {
     out.push_str("FAIL: ")
     out.push_str(what)
@@ -133,10 +185,23 @@ priv fn event_u32(event: SdlEvent, at: u64) -> u32 {
     b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
 }
 
-priv fn draw_scene() needs { Gl } {
+priv fn axis(on: bool, off: bool) -> f32 {
+    if on && !off {
+        1.0
+    } else if off && !on {
+        -1.0
+    } else {
+        0.0
+    }
+}
+
+/// R0 2D triangle (fixed-function immediate mode, no depth).
+priv fn draw_triangle() needs { Gl } {
     Gl.viewport(0, 0, WIDTH, HEIGHT)
     Gl.clear_color(0.08, 0.10, 0.16, 1.0)
     Gl.clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
+    Gl.matrix_mode(GL_MODELVIEW)
+    Gl.load_identity()
     Gl.begin(GL_TRIANGLES)
     Gl.color3f(0.95, 0.25, 0.20)
     Gl.vertex2f(0.0, 0.7)
@@ -147,27 +212,169 @@ priv fn draw_scene() needs { Gl } {
     Gl.end()
 }
 
-/// Present `frames` frames; stops early on SDL_QUIT or Escape. Returns frames presented.
-priv fn render_loop(window: SdlWindow, frames: u64) -> u64 needs { Sdl, Gl } {
+priv fn checker_rgb(width: u64, height: u64, cell: u64, a: (u8, u8, u8), b: (u8, u8, u8)) -> Vec<u8> {
+    let (ar, ag, ab) = a
+    let (br, bg, bb) = b
+    let px: Vec<u8> = Vec.with_capacity(width * height * 3)
+    let y: u64 = 0
+    while y < height {
+        let x: u64 = 0
+        while x < width {
+            if ((x / cell) + (y / cell)) % 2 == 0 {
+                px.push(ar)
+                px.push(ag)
+                px.push(ab)
+            } else {
+                px.push(br)
+                px.push(bg)
+                px.push(bb)
+            }
+            x += 1
+        }
+        y += 1
+    }
+    px
+}
+
+/// Synthetic test box: `grid`x`grid` tiled checkerboard floor at z=0 (shaded
+/// brighter toward the back wall to exercise per-vertex light colours) and four
+/// checker walls at ±256 with distinct tints.
+priv fn build_demo_scene(grid: u64) -> DemoScene needs { Gl } {
+    let g = if grid == 0 { 1 } else { grid }
+    let floor_rgb = checker_rgb(64, 64, 8, (56, 58, 64), (132, 134, 140))
+    let wall_rgb = checker_rgb(64, 64, 16, (110, 52, 40), (196, 170, 124))
+    let floor_tex = upload_texture(64, 64, floor_rgb.view_of())
+    let wall_tex = upload_texture(64, 64, wall_rgb.view_of())
+
+    let floor = new_mesh()
+    let tile: f32 = 512.0 / g.to_f32()
+    let last: f32 = if g > 1 { (g - 1).to_f32() } else { 1.0 }
+    let j: u64 = 0
+    while j < g {
+        let i: u64 = 0
+        while i < g {
+            let x0: f32 = -256.0 + i.to_f32() * tile
+            let y0: f32 = -256.0 + j.to_f32() * tile
+            let x1 = x0 + tile
+            let y1 = y0 + tile
+            let light: f32 = 0.45 + 0.55 * (i.to_f32() / last)
+            push_quad(mut floor, (x0, y0, 0.0), (x1, y0, 0.0), (x1, y1, 0.0), (x0, y1, 0.0), 2.0, 2.0, light, light, light * 0.95)
+            i += 1
+        }
+        j += 1
+    }
+
+    let walls = new_mesh()
+    // back wall x = -256 (the camera starts facing it): warm white
+    push_quad(mut walls, (-256.0, -256.0, 0.0), (-256.0, 256.0, 0.0), (-256.0, 256.0, 256.0), (-256.0, -256.0, 256.0), 4.0, 2.0, 1.0, 0.93, 0.82)
+    // side walls y = -256 and y = +256: cool dim
+    push_quad(mut walls, (-256.0, -256.0, 0.0), (256.0, -256.0, 0.0), (256.0, -256.0, 256.0), (-256.0, -256.0, 256.0), 4.0, 2.0, 0.62, 0.68, 0.85)
+    push_quad(mut walls, (256.0, 256.0, 0.0), (-256.0, 256.0, 0.0), (-256.0, 256.0, 256.0), (256.0, 256.0, 256.0), 4.0, 2.0, 0.62, 0.68, 0.85)
+    // wall behind the camera x = +256
+    push_quad(mut walls, (256.0, 256.0, 0.0), (256.0, -256.0, 0.0), (256.0, -256.0, 256.0), (256.0, 256.0, 256.0), 4.0, 2.0, 0.72, 0.72, 0.72)
+
+    DemoScene { floor_tex, wall_tex, floor, walls }
+}
+
+/// Run the selected demo for `opts.frames` frames; stops early on SDL_QUIT or
+/// Escape. Returns frame count, elapsed milliseconds and the last GL error.
+priv fn run_loop(window: SdlWindow, opts: Options) -> LoopStats needs { Sdl, Gl } {
     let presented: u64 = 0
+    let start_ms = Sdl.get_ticks64()
     let running = true
-    while presented < frames && running {
+
+    if opts.mode is .Triangle {
+        while running && presented < opts.frames {
+            let event = SdlEvent { bytes: [0; 56] }
+            while Sdl.poll_event(mut event) != 0 {
+                let kind = event_u32(event, 0)
+                if kind == SDL_QUIT || (kind == SDL_KEYDOWN && event_u32(event, 20) == SDLK_ESCAPE) {
+                    running = false
+                }
+            }
+            if running {
+                draw_triangle()
+                Sdl.gl_swap_window(window)
+                presented += 1
+            }
+        }
+        return LoopStats {
+            presented
+            elapsed_ms: Sdl.get_ticks64() - start_ms
+            gl_error: Gl.get_error()
+            relative_mouse: 0
+        }
+    }
+
+    let scene = build_demo_scene(opts.grid)
+    let relative_mouse = Sdl.set_relative_mouse_mode(1)
+    defer Sdl.set_relative_mouse_mode(0)
+    let camera = Camera.at(0.0, 0.0, 32.0, std.f32.PI, -0.10)
+    let keys = Keys {}
+    let mouse_dx: f32 = 0.0
+    let mouse_dy: f32 = 0.0
+    let last_ms = Sdl.get_ticks64()
+
+    while running && presented < opts.frames {
+        mouse_dx = 0.0
+        mouse_dy = 0.0
         let event = SdlEvent { bytes: [0; 56] }
         while Sdl.poll_event(mut event) != 0 {
             let kind = event_u32(event, 0)
             if kind == SDL_QUIT {
                 running = false
-            } else if kind == SDL_KEYDOWN && event_u32(event, 20) == SDLK_ESCAPE {
-                running = false
+            } else if kind == SDL_KEYDOWN || kind == SDL_KEYUP {
+                let down = kind == SDL_KEYDOWN
+                let sc = event_u32(event, 16)
+                if down && sc == SDL_SCANCODE_ESCAPE {
+                    running = false
+                } else if sc == SDL_SCANCODE_W {
+                    keys.forward = down
+                } else if sc == SDL_SCANCODE_S {
+                    keys.back = down
+                } else if sc == SDL_SCANCODE_A {
+                    keys.left = down
+                } else if sc == SDL_SCANCODE_D {
+                    keys.right = down
+                } else if sc == SDL_SCANCODE_SPACE {
+                    keys.up = down
+                } else if sc == SDL_SCANCODE_LCTRL {
+                    keys.down = down
+                } else if sc == SDL_SCANCODE_LSHIFT {
+                    keys.fast = down
+                }
+            } else if kind == SDL_MOUSEMOTION {
+                // SDL_MouseMotionEvent: xrel at byte 28, yrel at byte 32 (Sint32).
+                mouse_dx += event_u32(event, 28).to_i32().to_f32()
+                mouse_dy += event_u32(event, 32).to_i32().to_f32()
             }
         }
-        if running {
-            draw_scene()
-            Sdl.gl_swap_window(window)
-            presented += 1
-        }
+
+        let now_ms = Sdl.get_ticks64()
+        let dt = clamp_dt((now_ms - last_ms).to_f32() * 0.001)
+        last_ms = now_ms
+
+        camera = camera.apply_look(mouse_dx, mouse_dy, MOUSE_SENS)
+        let speed = if keys.fast { FLY_FAST_SPEED } else { FLY_SPEED }
+        camera = camera.fly(axis(keys.forward, keys.back), axis(keys.right, keys.left), axis(keys.up, keys.down), speed, dt)
+
+        Gl.clear_color(0.05, 0.06, 0.09, 1.0)
+        begin_frame_3d(camera, WIDTH, HEIGHT)
+        Gl.clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
+        draw_textured_mesh(scene.wall_tex, scene.walls.view_of())
+        draw_textured_mesh(scene.floor_tex, scene.floor.view_of())
+        Sdl.gl_swap_window(window)
+        presented += 1
     }
-    presented
+
+    delete_texture(scene.wall_tex)
+    delete_texture(scene.floor_tex)
+    LoopStats {
+        presented
+        elapsed_ms: Sdl.get_ticks64() - start_ms
+        gl_error: Gl.get_error()
+        relative_mouse
+    }
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
@@ -178,7 +385,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError
 
 priv fn run() -> u8 needs { Sdl, Gl, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
     let out = std.bytes.Bytes.new()
-    let frames = parse_frames(std.os.args().view_of())
+    let opts = parse_options(std.os.args().view_of())
 
     if Sdl.init(SDL_INIT_VIDEO) != 0 {
         out_fail(mut out, "SDL_Init", sdl_error())
@@ -199,7 +406,7 @@ priv fn run() -> u8 needs { Sdl, Gl, std.sys.Stdio, std.sys.Env } fails { std.sy
     }
 
     let flags = SDL_WINDOW_OPENGL | SDL_WINDOW_SHOWN
-    let maybe_window = Sdl.create_window(c"BloodQuake R0", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, WIDTH, HEIGHT, flags)
+    let maybe_window = Sdl.create_window(c"BloodQuake", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, WIDTH, HEIGHT, flags)
     let .Some(window) = maybe_window else {
         out_fail(mut out, "SDL_CreateWindow", sdl_error())
         std.sys.Stdio.write_out(out.view_of())?
@@ -217,39 +424,52 @@ priv fn run() -> u8 needs { Sdl, Gl, std.sys.Stdio, std.sys.Env } fails { std.sy
     defer Sdl.gl_delete_context(context)
     out_line(mut out, "gl context: ", "created")
 
-    let swap_rc = Sdl.gl_set_swap_interval(1)
-    out.push_str("swap interval: 1 (rc=")
+    let swap_interval: i32 = if opts.vsync { 1 } else { 0 }
+    let swap_rc = Sdl.gl_set_swap_interval(swap_interval)
+    out.push_str("swap interval: ")
+    out.push_i64(swap_interval.to_i64())
+    out.push_str(" (rc=")
     out.push_i64(swap_rc.to_i64())
     out.push_str(")\n")
+    out_line(mut out, "mode: ", if opts.mode is .Triangle { "--demo-triangle" } else { "--demo-3d" })
 
     out_line(mut out, "GL_VENDOR: ", gl_string(GL_VENDOR))
     out_line(mut out, "GL_RENDERER: ", gl_string(GL_RENDERER))
     out_line(mut out, "GL_VERSION: ", gl_string(GL_VERSION))
 
-    let presented = render_loop(window, frames)
+    let stats = run_loop(window, opts)
     out.push_str("frames presented: ")
-    out.push_u64(presented)
+    out.push_u64(stats.presented)
     out.push_str("/")
-    out.push_u64(frames)
+    out.push_u64(opts.frames)
     out.push_str("\n")
-
-    let err = Gl.get_error()
-    out.push_str("glGetError: ")
-    out.push_u64(err.to_u64())
-    out.push_str("\n")
+    out_u64(mut out, "elapsed_ms: ", stats.elapsed_ms)
+    if stats.presented > 0 {
+        out_u64(mut out, "avg_frame_us: ", stats.elapsed_ms * 1000 / stats.presented)
+    }
+    if stats.elapsed_ms > 0 {
+        out_u64(mut out, "fps: ", stats.presented * 1000 / stats.elapsed_ms)
+    }
+    out_u64(mut out, "relative_mouse: ", stats.relative_mouse.to_u64())
+    out_u64(mut out, "glGetError: ", stats.gl_error.to_u64())
 
     std.sys.Stdio.write_out(out.view_of())?
     0
 }
 
-test "frames_args" {
-    assert parse_frames([]) == DEFAULT_FRAMES
-    let a: Vec<str> = ["--frames", "7"]
-    assert parse_frames(a.view_of()) == 7
-    let b: Vec<str> = ["--frames"]
-    assert parse_frames(b.view_of()) == DEFAULT_FRAMES
+test "options_args" {
+    let def = parse_options([])
+    assert def.frames == DEFAULT_FRAMES && def.mode is .Demo3d && def.vsync
+    let a: Vec<str> = ["--frames", "7", "--demo-triangle"]
+    let oa = parse_options(a.view_of())
+    assert oa.frames == 7 && oa.mode is .Triangle && oa.vsync
+    let b: Vec<str> = ["--novsync", "--demo-3d", "--frames", "300"]
+    let ob = parse_options(b.view_of())
+    assert ob.frames == 300 && ob.mode is .Demo3d && !ob.vsync
     let c: Vec<str> = ["--frames", "nope"]
-    assert parse_frames(c.view_of()) == DEFAULT_FRAMES
+    assert parse_options(c.view_of()).frames == DEFAULT_FRAMES
     let d: Vec<str> = ["--other", "--frames", "3"]
-    assert parse_frames(d.view_of()) == 3
+    assert parse_options(d.view_of()).frames == 3
+    let e: Vec<str> = ["--demo-grid", "64"]
+    assert parse_options(e.view_of()).grid == 64
 }
