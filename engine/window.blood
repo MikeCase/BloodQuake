@@ -15,10 +15,10 @@
 // along with this program; if not, write to the Free Software
 // Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 //
-// SDL2 window, event loop and free-fly input for the R3 3D renderer; GL calls
-// live behind the `Gl` extern service in render.blood. Modes: `--demo-3d`
-// (default, synthetic textured box with free-fly camera) and `--demo-triangle`
-// (R0 2D triangle).
+// SDL2 window, event loop and free-fly input for the BloodQuake renderer.
+// Modes: a Quake id1 dir/pak renders the real world (`--map`, default e1m1),
+// `--demo-3d` (default with no path) shows the synthetic checker box and
+// `--demo-triangle` keeps the R0 2D triangle.
 
 namespace bqengine
 
@@ -50,11 +50,15 @@ pub extern service Sdl {
     fn get_ticks64() -> u64 = "SDL_GetTicks64"
 }
 
-/// Window size for the run.
-pub const WIDTH: i32 = 640
-pub const HEIGHT: i32 = 480
-/// Default frame count when `--frames N` is omitted.
-pub const DEFAULT_FRAMES: u64 = 120
+/// Window size for the run (4:3; the projection aspect follows these).
+pub const WIDTH: i32 = 1024
+pub const HEIGHT: i32 = 768
+/// Frame limit when `--frames N` is omitted: 0 means interactive (run until
+/// Esc / window close). Only an explicit `--frames N` with N > 0 auto-quits.
+pub const DEFAULT_FRAMES: u64 = 0
+
+/// Usage text printed for `--help` or a missing id1 target.
+pub const USAGE: str = "usage: bqengine <id1-dir|pak> [--map e1m1] [--frames N] [--novsync] [--spawn x,y,z,yaw]\n       bqengine [--demo-3d | --demo-triangle] [--frames N] [--novsync] [--demo-grid N]\n  --frames N   quit after N frames (default: run until Esc or window close)\n  controls: WASD move, mouse look, Space/Ctrl up/down, Shift fast, Esc quit (or close window)\n"
 
 // SDL2 constants (SDL_init.h / SDL_video.h / SDL_events.h / SDL_keycode.h / SDL_scancode.h).
 priv const SDL_INIT_VIDEO: u32 = 0x20
@@ -82,41 +86,68 @@ priv const MOUSE_SENS: f32 = 0.0022
 priv const FLY_SPEED: f32 = 320.0
 priv const FLY_FAST_SPEED: f32 = 960.0
 
-/// Which synthetic scene to show.
-@derive(Copy, Eq) pub enum DemoMode { Demo3d, Triangle }
+/// Which scene to show.
+@derive(Copy, Eq) pub enum DemoMode { Demo3d, Triangle, World }
 
-/// Parsed command-line options. `grid` is the demo floor's tile count per side
-/// (`--demo-grid N`), handy for timing larger vertex counts.
-@derive(Copy) pub struct Options {
+/// Parsed command-line options. `target` is an id1 directory or a `.pak` file
+/// (non-empty selects World mode unless a `--demo-*` flag overrides it).
+/// Not `@derive(Copy)` because it holds `str` fields.
+pub struct Options {
     pub frames: u64 = DEFAULT_FRAMES
     pub mode: DemoMode = .Demo3d
     pub vsync: bool = true
     pub grid: u64 = 4
+    pub target: str = ""
+    pub map: str = "e1m1"
+    pub spawn: str = ""
+    pub help: bool = false
 }
 
-/// Parse `[--frames N] [--demo-3d | --demo-triangle] [--novsync] [--demo-grid N]`.
+/// Parse `[<id1-dir|pak>] [--map NAME] [--spawn x,y,z,yaw] [--frames N]
+/// [--demo-3d | --demo-triangle] [--novsync] [--demo-grid N] [--help]`.
 pub fn parse_options(args: [str]) -> Options {
     let opts = Options {}
+    let explicit_mode = false
     let i: u64 = 0
     while i < args.len() {
-        if args[i] == "--frames" && i + 1 < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            opts.help = true
+            i += 1
+        } else if a == "--frames" && i + 1 < args.len() {
             opts.frames = std.num.parse_u64(args[i + 1]) ?? DEFAULT_FRAMES
             i += 2
-        } else if args[i] == "--demo-triangle" {
+        } else if a == "--map" && i + 1 < args.len() {
+            opts.map = args[i + 1].clone()
+            i += 2
+        } else if a == "--spawn" && i + 1 < args.len() {
+            opts.spawn = args[i + 1].clone()
+            i += 2
+        } else if a == "--demo-triangle" {
             opts.mode = .Triangle
+            explicit_mode = true
             i += 1
-        } else if args[i] == "--demo-3d" {
+        } else if a == "--demo-3d" {
             opts.mode = .Demo3d
+            explicit_mode = true
             i += 1
-        } else if args[i] == "--novsync" {
+        } else if a == "--novsync" {
             opts.vsync = false
             i += 1
-        } else if args[i] == "--demo-grid" && i + 1 < args.len() {
+        } else if a == "--demo-grid" && i + 1 < args.len() {
             opts.grid = std.num.parse_u64(args[i + 1]) ?? 4
             i += 2
+        } else if a.starts_with("-") {
+            i += 1
+        } else if opts.target.len() == 0 {
+            opts.target = a.clone()
+            i += 1
         } else {
             i += 1
         }
+    }
+    if opts.target.len() > 0 && !explicit_mode {
+        opts.mode = .World
     }
     opts
 }
@@ -139,11 +170,12 @@ pub fn parse_options(args: [str]) -> Options {
     relative_mouse: i32
 }
 
-priv struct DemoScene {
-    floor_tex: u32
-    wall_tex: u32
-    floor: Vec<f32>
-    walls: Vec<f32>
+priv fn mode_name(mode: DemoMode) -> str {
+    match mode {
+        .Demo3d => "--demo-3d"
+        .Triangle => "--demo-triangle"
+        .World => "world"
+    }
 }
 
 priv fn sdl_error() -> str needs { Sdl } {
@@ -177,7 +209,8 @@ priv fn out_fail(mut out: std.bytes.Bytes, what: str, err: str) {
     out.push_str(what)
     out.push_str(": ")
     out.push_str(err)
-    out.push_byte('\n')
+    out.push_str("\n")
+    out.push_str(USAGE)
 }
 
 priv fn event_u32(event: SdlEvent, at: u64) -> u32 {
@@ -239,7 +272,7 @@ priv fn checker_rgb(width: u64, height: u64, cell: u64, a: (u8, u8, u8), b: (u8,
 /// Synthetic test box: `grid`x`grid` tiled checkerboard floor at z=0 (shaded
 /// brighter toward the back wall to exercise per-vertex light colours) and four
 /// checker walls at ±256 with distinct tints.
-priv fn build_demo_scene(grid: u64) -> DemoScene needs { Gl } {
+priv fn build_demo_scene(grid: u64) -> Scene needs { Gl } {
     let g = if grid == 0 { 1 } else { grid }
     let floor_rgb = checker_rgb(64, 64, 8, (56, 58, 64), (132, 134, 140))
     let wall_rgb = checker_rgb(64, 64, 16, (110, 52, 40), (196, 170, 124))
@@ -273,49 +306,66 @@ priv fn build_demo_scene(grid: u64) -> DemoScene needs { Gl } {
     // wall behind the camera x = +256
     push_quad(mut walls, (256.0, 256.0, 0.0), (256.0, -256.0, 0.0), (256.0, -256.0, 256.0), (256.0, 256.0, 256.0), 4.0, 2.0, 0.72, 0.72, 0.72)
 
-    DemoScene { floor_tex, wall_tex, floor, walls }
+    let batches: Vec<DrawBatch> = Vec.with_capacity(2)
+    batches.push(DrawBatch { texture: wall_tex, mesh: walls })
+    batches.push(DrawBatch { texture: floor_tex, mesh: floor })
+    let texture_ids: Vec<u32> = Vec.with_capacity(2)
+    texture_ids.push(wall_tex)
+    texture_ids.push(floor_tex)
+    Scene {
+        batches
+        texture_ids
+        spawn: Spawn { x: 0.0, y: 0.0, z: 32.0, yaw: std.f32.PI, pitch: -0.10 }
+    }
 }
 
-/// Run the selected demo for `opts.frames` frames; stops early on SDL_QUIT or
-/// Escape. Returns frame count, elapsed milliseconds and the last GL error.
-priv fn run_loop(window: SdlWindow, opts: Options) -> LoopStats needs { Sdl, Gl } {
+/// True once `limit` frames were presented; `limit == 0` means unlimited.
+priv fn frame_done(presented: u64, limit: u64) -> bool {
+    limit > 0 && presented >= limit
+}
+
+/// R0 triangle loop: quit on SDL_QUIT / Escape or after `opts.frames` (if > 0).
+priv fn run_triangle_loop(window: SdlWindow, opts: Options) -> LoopStats needs { Sdl, Gl } {
     let presented: u64 = 0
     let start_ms = Sdl.get_ticks64()
     let running = true
-
-    if opts.mode is .Triangle {
-        while running && presented < opts.frames {
-            let event = SdlEvent { bytes: [0; 56] }
-            while Sdl.poll_event(mut event) != 0 {
-                let kind = event_u32(event, 0)
-                if kind == SDL_QUIT || (kind == SDL_KEYDOWN && event_u32(event, 20) == SDLK_ESCAPE) {
-                    running = false
-                }
-            }
-            if running {
-                draw_triangle()
-                Sdl.gl_swap_window(window)
-                presented += 1
+    while running && !frame_done(presented, opts.frames) {
+        let event = SdlEvent { bytes: [0; 56] }
+        while Sdl.poll_event(mut event) != 0 {
+            let kind = event_u32(event, 0)
+            if kind == SDL_QUIT || (kind == SDL_KEYDOWN && event_u32(event, 20) == SDLK_ESCAPE) {
+                running = false
             }
         }
-        return LoopStats {
-            presented
-            elapsed_ms: Sdl.get_ticks64() - start_ms
-            gl_error: Gl.get_error()
-            relative_mouse: 0
+        if running {
+            draw_triangle()
+            Sdl.gl_swap_window(window)
+            presented += 1
         }
     }
+    LoopStats {
+        presented
+        elapsed_ms: Sdl.get_ticks64() - start_ms
+        gl_error: Gl.get_error()
+        relative_mouse: 0
+    }
+}
 
-    let scene = build_demo_scene(opts.grid)
+/// Free-fly 3D loop over `scene` batches; runs until SDL_QUIT/Escape or, when
+/// `opts.frames > 0`, after that many frames. Frees the scene's GL textures on exit.
+priv fn run_3d_loop(window: SdlWindow, opts: Options, move scene: Scene) -> LoopStats needs { Sdl, Gl } {
+    let presented: u64 = 0
+    let start_ms = Sdl.get_ticks64()
     let relative_mouse = Sdl.set_relative_mouse_mode(1)
     defer Sdl.set_relative_mouse_mode(0)
-    let camera = Camera.at(0.0, 0.0, 32.0, std.f32.PI, -0.10)
+    let camera = Camera.at(scene.spawn.x, scene.spawn.y, scene.spawn.z, scene.spawn.yaw, scene.spawn.pitch)
     let keys = Keys {}
     let mouse_dx: f32 = 0.0
     let mouse_dy: f32 = 0.0
     let last_ms = Sdl.get_ticks64()
+    let running = true
 
-    while running && presented < opts.frames {
+    while running && !frame_done(presented, opts.frames) {
         mouse_dx = 0.0
         mouse_dy = 0.0
         let event = SdlEvent { bytes: [0; 56] }
@@ -361,14 +411,18 @@ priv fn run_loop(window: SdlWindow, opts: Options) -> LoopStats needs { Sdl, Gl 
         Gl.clear_color(0.05, 0.06, 0.09, 1.0)
         begin_frame_3d(camera, WIDTH, HEIGHT)
         Gl.clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
-        draw_textured_mesh(scene.wall_tex, scene.walls.view_of())
-        draw_textured_mesh(scene.floor_tex, scene.floor.view_of())
+        let batch_count = scene.batches.len()
+        for bi in 0..batch_count {
+            draw_textured_mesh(scene.batches[bi].texture, scene.batches[bi].mesh.view_of())
+        }
         Sdl.gl_swap_window(window)
         presented += 1
     }
 
-    delete_texture(scene.wall_tex)
-    delete_texture(scene.floor_tex)
+    let tex_count = scene.texture_ids.len()
+    for ti in 0..tex_count {
+        delete_texture(scene.texture_ids[ti])
+    }
     LoopStats {
         presented
         elapsed_ms: Sdl.get_ticks64() - start_ms
@@ -377,15 +431,22 @@ priv fn run_loop(window: SdlWindow, opts: Options) -> LoopStats needs { Sdl, Gl 
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, q1fs.FsError, q1fs.HunkError, q1fs.BspError, q1fs.PaletteError, SceneError } {
     provide { Sdl, Gl } {
         run()?
     }
 }
 
-priv fn run() -> u8 needs { Sdl, Gl, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+priv fn run() -> u8 needs { Sdl, Gl, std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, q1fs.FsError, q1fs.HunkError, q1fs.BspError, q1fs.PaletteError, SceneError } {
     let out = std.bytes.Bytes.new()
     let opts = parse_options(std.os.args().view_of())
+
+    if opts.help {
+        let msg = std.bytes.Bytes.new()
+        msg.push_str(USAGE)
+        std.sys.Stdio.write_out(msg.view_of())?
+        return 0
+    }
 
     if Sdl.init(SDL_INIT_VIDEO) != 0 {
         out_fail(mut out, "SDL_Init", sdl_error())
@@ -431,17 +492,48 @@ priv fn run() -> u8 needs { Sdl, Gl, std.sys.Stdio, std.sys.Env } fails { std.sy
     out.push_str(" (rc=")
     out.push_i64(swap_rc.to_i64())
     out.push_str(")\n")
-    out_line(mut out, "mode: ", if opts.mode is .Triangle { "--demo-triangle" } else { "--demo-3d" })
+    out_line(mut out, "mode: ", mode_name(opts.mode))
 
     out_line(mut out, "GL_VENDOR: ", gl_string(GL_VENDOR))
     out_line(mut out, "GL_RENDERER: ", gl_string(GL_RENDERER))
     out_line(mut out, "GL_VERSION: ", gl_string(GL_VERSION))
 
-    let stats = run_loop(window, opts)
+    let stats = if opts.mode is .World {
+        if !std.sys.Fs.exists(opts.target)? {
+            out_fail(mut out, "target not found", opts.target)
+            std.sys.Stdio.write_out(out.view_of())?
+            return 1
+        }
+        let map_file = normalize_map(opts.map)
+        let (scene, wstats) = load_world_scene(opts.target, map_file)?
+        if opts.spawn.len() > 0 {
+            match parse_spawn_override(opts.spawn) {
+                .Some(ov) => {
+                    scene.spawn = ov
+                }
+                .None => {
+                    out.push_str("warning: malformed --spawn, keeping map spawn\n")
+                }
+            }
+        }
+        append_world_stats(mut out, wstats, map_file)
+        append_spawn(mut out, scene.spawn)
+        run_3d_loop(window, opts, move scene)
+    } else if opts.mode is .Triangle {
+        run_triangle_loop(window, opts)
+    } else {
+        let scene = build_demo_scene(opts.grid)
+        run_3d_loop(window, opts, move scene)
+    }
+
     out.push_str("frames presented: ")
     out.push_u64(stats.presented)
-    out.push_str("/")
-    out.push_u64(opts.frames)
+    if opts.frames > 0 {
+        out.push_str("/")
+        out.push_u64(opts.frames)
+    } else {
+        out.push_str(" (interactive, no frame limit: Esc/window close ends it)")
+    }
     out.push_str("\n")
     out_u64(mut out, "elapsed_ms: ", stats.elapsed_ms)
     if stats.presented > 0 {
@@ -458,8 +550,13 @@ priv fn run() -> u8 needs { Sdl, Gl, std.sys.Stdio, std.sys.Env } fails { std.sy
 }
 
 test "options_args" {
+    // Interactive by default: no frame limit unless --frames N (N > 0) is given.
     let def = parse_options([])
-    assert def.frames == DEFAULT_FRAMES && def.mode is .Demo3d && def.vsync
+    assert def.frames == 0 && def.mode is .Demo3d && def.vsync && def.target.len() == 0
+    assert !frame_done(0, 0) && !frame_done(1000000, 0)
+    assert frame_done(7, 7) && !frame_done(6, 7) && frame_done(8, 7)
+    let z: Vec<str> = ["--frames", "0"]
+    assert parse_options(z.view_of()).frames == 0 && !frame_done(99999, parse_options(z.view_of()).frames)
     let a: Vec<str> = ["--frames", "7", "--demo-triangle"]
     let oa = parse_options(a.view_of())
     assert oa.frames == 7 && oa.mode is .Triangle && oa.vsync
@@ -472,4 +569,14 @@ test "options_args" {
     assert parse_options(d.view_of()).frames == 3
     let e: Vec<str> = ["--demo-grid", "64"]
     assert parse_options(e.view_of()).grid == 64
+    let f: Vec<str> = ["id1", "--map", "e1m2", "--frames", "5"]
+    let of = parse_options(f.view_of())
+    assert of.mode is .World && of.frames == 5 && of.target == "id1" && of.map == "e1m2"
+    let g: Vec<str> = ["id1/PAK0.PAK"]
+    let og = parse_options(g.view_of())
+    assert og.mode is .World && og.target == "id1/PAK0.PAK" && og.map == "e1m1"
+    let h: Vec<str> = ["--help"]
+    assert parse_options(h.view_of()).help
+    let k: Vec<str> = ["id1", "--demo-triangle"]
+    assert parse_options(k.view_of()).mode is .Triangle
 }

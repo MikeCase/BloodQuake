@@ -2,6 +2,9 @@ Package {
     name: "bqengine"
     version: "0.1.0"
     entry: "bqengine.main"
+    deps: [
+        Dep { name: "q1fs", source: .Path { path: "../pilot" } }
+    ]
     ffi: .Some { value: Ffi {
         symbols: ["SDL_*", "gl*"]
         linux: Link {

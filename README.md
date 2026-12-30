@@ -21,7 +21,7 @@ with WASD + mouse from `e1m1.bsp` in the user's PAK0.
 | R0 smoke | done — `bqengine` opens SDL2+GL 4.6 window, presents frames |
 | R1 BSP loader | done — `bsp.blood`: BSP29 + miptex + palette (`e1m1`: 5516 faces, 81 textures) |
 | R2 world geometry | done — `world.blood`: e1m1 → 81 textures, 68 batches, 15,670 tris, per-vertex lightmap colour |
-| R3 renderer + camera | render e1m1, free-fly camera, quit — first light |
+| R3 renderer + camera | done — `bqengine <id1-dir>` renders e1m1, free-fly camera (WASD, mouse, Space/Ctrl, Shift, Esc) |
 | R4 models | MDL alias/sprite loader + renderer |
 | R5 game | QuakeC VM (`progs.dat`), server physics/edicts |
 | R6 player | input, movement, collision, weapons, triggers |
@@ -41,6 +41,19 @@ Source slice from `id-Software/Quake` (WinQuake): `crc.c` (80), `wad.c` (158), F
 | M4 wire + report | done |
 
 Findings and metrics: `PILOT-REPORT.md`.
+
+## Run it
+
+```bash
+export PATH="$HOME/.blood/bin:$PATH"
+cd engine
+blood build
+./bqengine "$HOME/nvme1/SteamLibrary/steamapps/common/Quake/id1"
+```
+
+`bqengine <id1-dir|pak> [--map e1m1] [--spawn x,y,z,yaw_deg] [--frames N] [--novsync]`
+— free-fly camera: WASD, mouse look, Space/Ctrl up/down, Shift fast, Esc quits. Only the BSP
+world is drawn (no entities, models, collision, sound, or game logic yet).
 
 ## License
 

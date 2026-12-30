@@ -1,0 +1,380 @@
+// Copyright (C) 1996-1997 Id Software, Inc.
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License
+// as published by the Free Software Foundation; either version 2
+// of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+//
+// See the GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program; if not, write to the Free Software
+// Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+//
+// R3b world loading: q1fs packs + BSP + palette -> GL texture ids and
+// interleaved mesh buffers, plus the info_player_start camera spawn.
+
+namespace bqengine
+
+/// Camera pose in Quake world units (Z up, eye height already applied).
+/// `yaw` radians: 0 looks +X, positive toward +Y; `pitch` radians, positive up.
+@derive(Copy) pub struct Spawn {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub yaw: f32
+    pub pitch: f32
+}
+
+/// One drawable batch: GL texture name + interleaved mesh (`VERTEX_FLOATS` f32
+/// per vertex: x,y,z,u,v,r,g,b with colour in 0..1).
+pub struct DrawBatch {
+    pub texture: u32
+    pub mesh: Vec<f32>
+}
+
+/// GL-ready scene: draw batches, GL texture names to free, and the camera spawn.
+pub struct Scene {
+    pub batches: Vec<DrawBatch>
+    pub texture_ids: Vec<u32>
+    pub spawn: Spawn
+}
+
+/// Reporting counters collected while loading.
+pub struct WorldStats {
+    pub packs: u64
+    pub bsp_version: i32
+    pub bsp_faces: u64
+    pub bsp_planes: u64
+    pub bsp_vertices: u64
+    pub bsp_texinfos: u64
+    pub bsp_textures: u64
+    pub bsp_entity_bytes: u64
+    pub textures: u64
+    pub batches: u64
+    pub vertices: u64
+    pub triangles: u64
+}
+
+/// Load-time failures that are not q1fs errors.
+@derive(Copy, Show) pub enum SceneError {
+    NoPacks
+}
+
+/// Eye height above the entity origin (Quake player view offset).
+pub const EYE_HEIGHT: f32 = 22.0
+
+/// `"e1m1"` -> `"maps/e1m1.bsp"`; `"e1m1.bsp"` -> `"maps/e1m1.bsp"`;
+/// a name with a `/` (e.g. `"maps/e1m1.bsp"`) is passed through.
+pub fn normalize_map(name: str) -> str {
+    if name.contains("/") {
+        return name.clone()
+    }
+    let out = "maps/"
+    out.push(name)
+    if !name.ends_with(".bsp") {
+        out.push(".bsp")
+    }
+    out
+}
+
+/// True when `path` ends in `.pak` (case-insensitive).
+pub fn is_pak_target(path: str) -> bool {
+    if path.len() < 4 {
+        return false
+    }
+    let start = path.len() - 4
+    if path.byte(start) != '.' {
+        return false
+    }
+    let c1 = lower_byte(path.byte(start + 1))
+    let c2 = lower_byte(path.byte(start + 2))
+    let c3 = lower_byte(path.byte(start + 3))
+    c1 == 'p' && c2 == 'a' && c3 == 'k'
+}
+
+priv fn lower_byte(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+/// Parse `x,y,z[,yaw_deg]` into a camera pose (yaw in degrees, pitch 0).
+pub fn parse_spawn_override(s: str) -> Option<Spawn> {
+    let parts = s.split(",")
+    if parts.len() < 3 {
+        return .None
+    }
+    let x = std.num.parse_f64(parts[0].trim()) ?? 0.0
+    let y = std.num.parse_f64(parts[1].trim()) ?? 0.0
+    let z = std.num.parse_f64(parts[2].trim()) ?? 0.0
+    let yaw_deg = if parts.len() > 3 { std.num.parse_f64(parts[3].trim()) ?? 0.0 } else { 0.0 }
+    .Some(Spawn {
+        x: x.to_f32()
+        y: y.to_f32()
+        z: z.to_f32()
+        yaw: yaw_deg.to_f32() * std.f32.PI / 180.0
+        pitch: 0.0
+    })
+}
+
+/// Parse the `info_player_start` entity out of `Bsp.entities`; falls back to
+/// (0, 0, 64) facing +X when the map has none (or a malformed entry).
+pub fn parse_spawn(entities: str) -> Spawn {
+    let blocks = entities.split("{")
+    for bi in 0..blocks.len() {
+        let toks = blocks[bi].split("\"")
+        // Tokens alternate: ..., key, spacer, value, spacer, key, ... so a
+        // quoted key/value pair sits at indices (k, k + 2), stepping by 4.
+        let classname: str = ""
+        let origin: str = ""
+        let angle: str = ""
+        let k: u64 = 1
+        while k + 2 < toks.len() {
+            let key = toks[k]
+            let val = toks[k + 2]
+            if key == "classname" {
+                classname = val.clone()
+            } else if key == "origin" {
+                origin = val.clone()
+            } else if key == "angle" {
+                angle = val.clone()
+            }
+            k += 4
+        }
+        if classname == "info_player_start" {
+            return spawn_from_entity(origin, angle)
+        }
+    }
+    Spawn { x: 0.0, y: 0.0, z: 64.0, yaw: 0.0, pitch: 0.0 }
+}
+
+priv fn spawn_from_entity(origin: str, angle: str) -> Spawn {
+    let xs = parse_floats(origin)
+    let ox: f32 = xs.get(0) ?? 0.0
+    let oy: f32 = xs.get(1) ?? 0.0
+    let oz: f32 = xs.get(2) ?? 0.0
+    let deg: f32 = parse_yaw_deg(angle)
+    Spawn {
+        x: ox
+        y: oy
+        z: oz + EYE_HEIGHT
+        yaw: deg * std.f32.PI / 180.0
+        pitch: 0.0
+    }
+}
+
+/// Quake entity `angle` value in degrees; -1 (up) / -2 (down) and junk become 0.
+priv fn parse_yaw_deg(angle: str) -> f32 {
+    let t = angle.trim()
+    if t.len() == 0 {
+        return 0.0
+    }
+    let v = (std.num.parse_f64(t) ?? 0.0).to_f32()
+    if v < 0.0 { 0.0 } else { v }
+}
+
+priv fn parse_floats(s: str) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let parts = s.split(" ")
+    for i in 0..parts.len() {
+        let p = parts[i].trim()
+        if p.len() > 0 {
+            match try { std.num.parse_f64(p)? } {
+                .Ok(v) => out.push(v.to_f32())
+                .Err(_) => {}
+            }
+        }
+    }
+    out
+}
+
+/// Populate `fs` from `target`: a single `.pak` file, or an id1 directory
+/// (directory search path plus every `pakN.pak` / `PAKN.PAK`). `Fs.add_game_dir`
+/// only probes lowercase paks, so retail Linux installs (PAK0.PAK) fall through
+/// to an explicit both-case probe. Returns the number of packs loaded.
+pub fn load_packs(mut fs: q1fs.Fs, target: str) -> u64 needs { std.sys.Fs } fails { q1fs.FsError, std.sys.IoError } {
+    if is_pak_target(target) {
+        match q1fs.com_load_pack_file(target)? {
+            .Some(pack) => {
+                fs.add_pack(move pack)
+            }
+            .None => {}
+        }
+        return fs.num_packs()
+    }
+
+    fs.add_game_dir(target)?
+    if fs.num_packs() > 0 {
+        return fs.num_packs()
+    }
+
+    loop (i: u64 = 0) {
+        let lower = target.clone()
+        lower.push("/pak")
+        lower.push_u64(i)
+        lower.push(".pak")
+        let upper = target.clone()
+        upper.push("/PAK")
+        upper.push_u64(i)
+        upper.push(".PAK")
+        let found = false
+        match q1fs.com_load_pack_file(lower)? {
+            .Some(pack) => {
+                fs.add_pack(move pack)
+                found = true
+            }
+            .None => {}
+        }
+        match q1fs.com_load_pack_file(upper)? {
+            .Some(pack) => {
+                fs.add_pack(move pack)
+                found = true
+            }
+            .None => {}
+        }
+        if !found {
+            break
+        }
+        continue(i + 1)
+    }
+    fs.num_packs()
+}
+
+/// Load the map from `target` (id1 dir or .pak), upload every texture once and
+/// convert every batch to the 8-float interleaved mesh layout.
+pub fn load_world_scene(target: str, map_file: str) -> (Scene, WorldStats) needs { std.sys.Fs, Gl } fails { q1fs.FsError, q1fs.HunkError, q1fs.BspError, q1fs.PaletteError, std.sys.IoError, SceneError } {
+    let fs = q1fs.Fs.new(4 * 1024 * 1024)
+    let packs = load_packs(mut fs, target)?
+    if packs == 0 {
+        fail SceneError.NoPacks
+    }
+    let bsp = q1fs.load_bsp_file(mut fs, map_file)?
+    let palette = q1fs.load_palette(mut fs, "gfx/palette.lmp")?
+    let spawn = parse_spawn(bsp.entities)
+    let stats_counts = WorldStats {
+        packs
+        bsp_version: bsp.version
+        bsp_faces: bsp.faces.len()
+        bsp_planes: bsp.planes.len()
+        bsp_vertices: bsp.vertices.len()
+        bsp_texinfos: bsp.texinfos.len()
+        bsp_textures: bsp.textures.len()
+        bsp_entity_bytes: bsp.entities.len()
+        textures: 0
+        batches: 0
+        vertices: 0
+        triangles: 0
+    }
+
+    let world = q1fs.build_world(bsp, palette)
+    let tex_count = world.textures.len()
+    let texture_ids: Vec<u32> = Vec.with_capacity(tex_count)
+    for ti in 0..tex_count {
+        let w = world.textures[ti].width
+        let h = world.textures[ti].height
+        let rgb = world.textures[ti].rgb.view_of()
+        texture_ids.push(upload_texture(w, h, rgb))
+    }
+
+    let batch_count = world.batches.len()
+    let batches: Vec<DrawBatch> = Vec.with_capacity(batch_count)
+    let total_verts: u64 = 0
+    for bi in 0..batch_count {
+        let tex_index = world.batches[bi].texture
+        let tid: u32 = if tex_index < texture_ids.len() { texture_ids[tex_index] } else { 0 }
+        let vs = world.batches[bi].vertices.view_of()
+        let mesh: Vec<f32> = Vec.with_capacity(vs.len() * VERTEX_FLOATS)
+        for vi in 0..vs.len() {
+            let v = vs[vi]
+            push_vertex(mut mesh, v.x, v.y, v.z, v.u, v.v, v.r.to_f32() / 255.0, v.g.to_f32() / 255.0, v.b.to_f32() / 255.0)
+        }
+        total_verts += vs.len()
+        batches.push(DrawBatch { texture: tid, mesh })
+    }
+
+    let stats = WorldStats {
+        packs: stats_counts.packs
+        bsp_version: stats_counts.bsp_version
+        bsp_faces: stats_counts.bsp_faces
+        bsp_planes: stats_counts.bsp_planes
+        bsp_vertices: stats_counts.bsp_vertices
+        bsp_texinfos: stats_counts.bsp_texinfos
+        bsp_textures: stats_counts.bsp_textures
+        bsp_entity_bytes: stats_counts.bsp_entity_bytes
+        textures: tex_count
+        batches: batch_count
+        vertices: total_verts
+        triangles: total_verts / 3
+    }
+    (Scene { batches, texture_ids, spawn }, stats)
+}
+
+/// Append the loading summary to `out` (pure formatting; no services).
+pub fn append_world_stats(mut out: std.bytes.Bytes, s: WorldStats, map_file: str) {
+    out.push_str("map: ")
+    out.push_str(map_file)
+    out.push_byte('\n')
+    out.push_str("packs: ")
+    out.push_u64(s.packs)
+    out.push_str(" bsp_ver: ")
+    out.push_i64(s.bsp_version.to_i64())
+    out.push_str(" planes: ")
+    out.push_u64(s.bsp_planes)
+    out.push_str(" verts: ")
+    out.push_u64(s.bsp_vertices)
+    out.push_str(" faces: ")
+    out.push_u64(s.bsp_faces)
+    out.push_str(" texinfos: ")
+    out.push_u64(s.bsp_texinfos)
+    out.push_str(" bsp_textures: ")
+    out.push_u64(s.bsp_textures)
+    out.push_str(" entity_bytes: ")
+    out.push_u64(s.bsp_entity_bytes)
+    out.push_byte('\n')
+    out.push_str("textures: ")
+    out.push_u64(s.textures)
+    out.push_str(" batches: ")
+    out.push_u64(s.batches)
+    out.push_str(" vertices: ")
+    out.push_u64(s.vertices)
+    out.push_str(" triangles: ")
+    out.push_u64(s.triangles)
+    out.push_byte('\n')
+}
+
+/// Append the chosen spawn pose to `out`.
+pub fn append_spawn(mut out: std.bytes.Bytes, sp: Spawn) {
+    let yaw_deg = sp.yaw * 180.0 / std.f32.PI
+    out.push_str("spawn: x=${sp.x} y=${sp.y} z=${sp.z} yaw_deg=${yaw_deg} (yaw_rad=${sp.yaw})\n")
+}
+
+test "spawn_parsing" {
+    let ents = "{\n\"classname\" \"worldspawn\"\n\"wad\" \"gfx/base.wad\"\n}\n{\n\"origin\" \"1024 -512 24\"\n\"classname\" \"info_player_start\"\n\"angle\" \"90\"\n}\n{\n\"classname\" \"info_null\"\n}\n"
+    let sp = parse_spawn(ents)
+    assert sp.x == 1024.0 && sp.y == -512.0 && sp.z == 46.0
+    assert sp.pitch == 0.0
+    // yaw 90 deg = PI/2 rad: looks toward +Y.
+    assert sp.yaw > 1.5707 && sp.yaw < 1.5709
+    // No info_player_start -> fallback.
+    let none = parse_spawn("{\n\"classname\" \"worldspawn\"\n}\n")
+    assert none.z == 64.0 && none.yaw == 0.0
+    // Missing angle defaults to 0; -1 (up) is treated as 0.
+    let noangle = parse_spawn("{\n\"classname\" \"info_player_start\"\n\"origin\" \"10 20 30\"\n}\n")
+    assert noangle.x == 10.0 && noangle.y == 20.0 && noangle.z == 52.0 && noangle.yaw == 0.0
+    let up = parse_spawn("{\n\"classname\" \"info_player_start\"\n\"origin\" \"0 0 24\"\n\"angle\" \"-1\"\n}\n")
+    assert up.yaw == 0.0
+}
+
+test "map_and_spawn_args" {
+    assert normalize_map("e1m1").eq("maps/e1m1.bsp")
+    assert normalize_map("e1m1.bsp").eq("maps/e1m1.bsp")
+    assert normalize_map("maps/e1m3.bsp").eq("maps/e1m3.bsp")
+    assert is_pak_target("id1/PAK0.PAK") && is_pak_target("x/pak1.pak") && !is_pak_target("id1")
+    let ov = parse_spawn_override("100,200,32,90") ?? Spawn { x: 0.0, y: 0.0, z: 0.0, yaw: 0.0, pitch: 0.0 }
+    assert ov.x == 100.0 && ov.y == 200.0 && ov.z == 32.0
+    assert ov.yaw > 1.5707 && ov.yaw < 1.5709
+    assert parse_spawn_override("bogus") is .None
+}
