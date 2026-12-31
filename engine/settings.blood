@@ -1,0 +1,227 @@
+// Copyright (C) 1996-1997 Id Software, Inc.
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License
+// as published by the Free Software Foundation; either version 2
+// of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+//
+// See the GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program; if not, write to the Free Software
+// Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+//
+// R7b engine settings: mouse sensitivity + inverted mouse Y, edited from the
+// Options menu and the console, persisted to `bloodquake.cfg` in the engine's
+// working directory as `key=value` lines. Loading never fails (missing or
+// malformed values fall back to defaults).
+
+namespace bqengine
+
+/// Settings file, relative to the engine's working directory.
+pub const SETTINGS_PATH: str = "bloodquake.cfg"
+/// Base mouse-look sensitivity in Quake degrees per pixel (before `sens`).
+pub const LOOK_DEG_PER_PX: f32 = 0.15
+pub const SENS_MIN: f32 = 0.05
+pub const SENS_MAX: f32 = 2.0
+pub const SENS_STEP: f32 = 0.05
+
+/// Player-tunable settings (Options menu / console / bloodquake.cfg).
+@derive(Copy) pub struct Settings {
+    /// Mouse sensitivity multiplier: effective = LOOK_DEG_PER_PX * sens.
+    pub sens: f32 = 1.0
+    /// Invert mouse Y (invert: mouse up looks down).
+    pub invert: bool = false
+}
+
+/// Round to hundredths and clamp to SENS_MIN..SENS_MAX (0.05..2.0).
+pub fn clamp_sens(v: f32) -> f32 {
+    let r = (v * 100.0 + 0.5).to_i64().to_f32() / 100.0
+    std.f32.clamp(r, SENS_MIN, SENS_MAX)
+}
+
+/// Format a sensitivity with two decimals ("1.00", "0.05", "1.35").
+pub fn fmt_sens(v: f32) -> str {
+    let n = (v * 100.0 + 0.5).to_i64()
+    let whole = n / 100
+    let frac = n % 100
+    let s = std.text.show(whole)
+    s.push(".")
+    if frac < 10 {
+        s.push("0")
+    }
+    s.push(std.text.show(frac))
+    s
+}
+
+/// "true"/"false" for logs.
+pub fn bool_text(b: bool) -> str {
+    if b {
+        "true"
+    } else {
+        "false"
+    }
+}
+
+/// "On"/"Off" for the Options menu.
+pub fn invert_label(invert: bool) -> str {
+    if invert {
+        "On"
+    } else {
+        "Off"
+    }
+}
+
+/// Mouse-look delta in Quake degrees for one frame of relative motion
+/// `(dx, dy)` pixels: pitch += dy * 0.15 * sens * (invert ? -1 : 1)
+/// (mouse down / dy > 0 looks down normally), yaw -= dx * 0.15 * sens.
+pub fn look_delta(s: Settings, dx: f32, dy: f32) -> (f32, f32) {
+    let k = LOOK_DEG_PER_PX * s.sens
+    let sign: f32 = if s.invert {
+        -1.0
+    } else {
+        1.0
+    }
+    (dy * k * sign, -dx * k)
+}
+
+/// Serialize settings to the `bloodquake.cfg` text (`sensitivity=1.00` and
+/// `invertmouse=0|1`, one per line).
+pub fn settings_text(s: Settings) -> str {
+    let t = "sensitivity="
+    t.push(fmt_sens(s.sens))
+    t.push("\ninvertmouse=")
+    if s.invert {
+        t.push("1")
+    } else {
+        t.push("0")
+    }
+    t.push("\n")
+    t
+}
+
+/// Parse `bloodquake.cfg` text. Unknown keys and malformed values are ignored;
+/// missing keys keep the defaults. Accepts `sensitivity`/`m_sensitivity` and
+/// `invertmouse`/`invert` with 1/0/true/false/on/off.
+pub fn parse_settings(text: str) -> Settings {
+    let s = Settings {}
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.len() > 0 && line.byte(0) != 35u8 {
+            let eq = line.find("=") ?? line.len()
+            if eq < line.len() {
+                let key = line[0..eq].trim()
+                let val = line[eq + 1..].trim()
+                if key == "sensitivity" || key == "m_sensitivity" {
+                    let v_opt: Option<f32> = try {
+                        .Some(std.num.parse_f64(val)?.to_f32())
+                    } catch {
+                        std.Malformed { .. } => .None
+                    }
+                    match v_opt {
+                        .Some(v) => {
+                            s.sens = clamp_sens(v)
+                        }
+                        .None => {}
+                    }
+                } else if key == "invertmouse" || key == "invert" {
+                    if val == "1" || val == "true" || val == "on" || val == "yes" {
+                        s.invert = true
+                    } else if val == "0" || val == "false" || val == "off" || val == "no" {
+                        s.invert = false
+                    }
+                }
+            }
+        }
+    }
+    s
+}
+
+/// Load settings from `bloodquake.cfg` (cwd). Missing file, read errors or a
+/// non-UTF-8/odd file yield defaults (or whatever valid lines parse) silently.
+pub fn load_settings() -> Settings needs { std.sys.Fs } {
+    let d = Settings {}
+    if !(std.sys.Fs.exists(SETTINGS_PATH) ?? false) {
+        return d
+    }
+    let txt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(SETTINGS_PATH)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    match txt {
+        .Some(t) => parse_settings(t)
+        .None => d
+    }
+}
+
+/// Write settings to `bloodquake.cfg` (cwd). Returns false on a write error
+/// (never fails the caller).
+pub fn save_settings(s: Settings) -> bool needs { std.sys.Fs } {
+    let t = settings_text(s)
+    let ok = try {
+        std.sys.write_text(SETTINGS_PATH, t)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    ok
+}
+
+/// "sensitivity=1.00 invertmouse=false" one-line description for logs.
+pub fn settings_line(s: Settings) -> str {
+    let t = "sensitivity="
+    t.push(fmt_sens(s.sens))
+    t.push(" invertmouse=")
+    t.push(bool_text(s.invert))
+    t
+}
+
+test "settings_parse_format" {
+    let d = Settings {}
+    assert d.sens == 1.0 && !d.invert
+    // Round trip.
+    let s0 = Settings { sens: 1.35, invert: true }
+    let txt = settings_text(s0)
+    assert txt == "sensitivity=1.35\ninvertmouse=1\n"
+    let p = parse_settings(txt)
+    assert p.sens == 1.35 && p.invert
+    // Alternate keys, comments, blank lines, junk.
+    let alt = "# comment\n\n  m_sensitivity = 0.5 \ninvert=on\nbogus\nx=1\nsensitivity=abc\n"
+    let p2 = parse_settings(alt)
+    assert p2.sens == 0.5 && p2.invert
+    // Clamp out-of-range values.
+    assert parse_settings("sensitivity=9\n").sens == 2.0
+    assert parse_settings("sensitivity=0.001\n").sens == 0.05
+    assert parse_settings("invertmouse=off\n").invert == false
+    // Formatting.
+    assert fmt_sens(1.0) == "1.00" && fmt_sens(0.05) == "0.05" && fmt_sens(1.35) == "1.35" && fmt_sens(2.0) == "2.00"
+    // clamp_sens rounds to hundredths.
+    assert clamp_sens(1.234) == 1.23 && clamp_sens(1.236) == 1.24 && clamp_sens(0.0) == 0.05
+    assert settings_line(Settings { sens: 0.5, invert: true }) == "sensitivity=0.50 invertmouse=true"
+    assert invert_label(true) == "On" && invert_label(false) == "Off"
+}
+
+test "settings_look_delta" {
+    // Default: 0.15 deg/px, mouse down (dy > 0) looks down (pitch +), right turns right (yaw -).
+    let s = Settings {}
+    let (dp, dy) = look_delta(s, 10.0, 10.0)
+    assert dp == 1.5 && dy == -1.5
+    // Sensitivity scales both axes.
+    let s2 = Settings { sens: 2.0, invert: false }
+    let (dp2, dy2) = look_delta(s2, 10.0, 10.0)
+    assert dp2 == 3.0 && dy2 == -3.0
+    // Invert flips pitch only.
+    let s3 = Settings { sens: 1.0, invert: true }
+    let (dp3, dy3) = look_delta(s3, 10.0, 10.0)
+    assert dp3 == -1.5 && dy3 == -1.5
+    // Pure horizontal motion never changes pitch.
+    let (dp4, dy4) = look_delta(s3, 4.0, 0.0)
+    assert dp4 == 0.0 && dy4 == -0.6
+}

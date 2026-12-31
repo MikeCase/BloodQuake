@@ -27,7 +27,7 @@ with WASD + mouse from `e1m1.bsp` in the user's PAK0.
 | R4 models | done — MDL/sprite/submodel rendering via ModelStore + snapshot |
 | R5 game | done — QuakeC VM, spawn, entity physics, touch/think, movers, monsters step |
 | R6 player | done — input, movement, jump, weapons fire, triggers/doors; `--play` |
-| R7 polish | mostly done — HUD, sound, pickups, map change, menus; left: temp-entity fx/particles, interpolation/bob, music, save/load, console, multiplayer |
+| R7 polish | done except rendering parity — HUD, sound, fx, save/load, console, options, debug overlay, skill/main menu, map change; net = stub. Left: per-pixel lightmaps/filtering/sky/turb (GL parity), dlights, view roll, interpolation, music (CD tracks), multiplayer |
 
 ## Pilot scope
 
@@ -60,15 +60,30 @@ Default with a target is the playable game — it starts at the main menu (New G
 ```
 
 WASD, mouse look, Shift run, Space jump, LMB fire, 1–8 weapon impulse, F11/Alt+Enter fullscreen,
-Esc pause menu (Resume / Restart Map / Fullscreen / Main Menu / Quit). HUD with sbar face, health,
-armor, ammo and crosshair; SDL audio mixer for sounds and ambient loops; map change on exits.
-`--play-input "walk=120,jump=8,fire=20"` / `--frames N` skip the menu for automated checks.
+Esc pause menu (Resume / Save Game / Load Game / Restart Map / Options / Fullscreen / Main Menu /
+Quit), F5 quicksave / F9 quickload (`quicksave.bqs`), `~` console, F3 debug overlay (compact → full).
+HUD with sbar face, health, armor, ammo and crosshair; SDL audio mixer for sounds and ambient loops;
+temp-entity particles/beams; map change on exits; big main menu + skill selection + Options
+(mouse sensitivity, invert, fullscreen) persisted to `bloodquake.cfg`.
+
+Console commands: `map <name>`, `restart`, `quit`/`exit`, `fullscreen`, `save`, `load`,
+`sensitivity <v>`, `invertmouse`, `clear`, `help`, plus Quake's `god`, `notarget`, `noclip`,
+`kill`, `give <item> [n]`, `impulse <n>`.
+
+`--play-input "walk=120,jump=8,fire=20"` / `--frames N` / `--console-cmd "..."` /
+`--debug-overlay` / `--fx-demo` / `--window-pos x,y` skip the menu for automated checks.
+
+Networking is a deliberate stub for now: `--listen [port]`, `--connect host[:port]`,
+`--net-status` report single-player-only and exit; `engine/net.blood` documents the future
+protocol seam. Quake protocol multiplayer comes after Blood stabilizes.
 
 Noclip world viewer (no weapons, no game logic): `bqengine <id1-dir|pak> --freefly [--map e1m1] [--spawn x,y,z,yaw_deg]`.
 
-Known gaps in play mode: temp-entity effects/particles and dlights not rendered; no frame
-interpolation between QC animation frames, no weapon bob/view kick; no music/save/load/console;
-menus are minimal (New Game + skill, Fullscreen, Quit; no options/multiplayer); single-player only.
+Known gaps in play mode: rendering is the simplified fixed-function pass (per-vertex lightmap
+colour, nearest filtering/no mipmaps, sky/liquids as plain textures, no lightstyle animation or
+dlights); no frame interpolation between QC animation frames, no view roll; no music (Quake's
+soundtrack is CD tracks, not in the pak); demo playback; menus are keyboard-only; single-player
+only (networking stub).
 
 ## License
 

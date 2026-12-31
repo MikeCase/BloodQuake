@@ -61,6 +61,10 @@ namespace bqengine
 pub const AUDIO_S16SYS: u16 = 0x8010
 /// `SDL_INIT_AUDIO` (SDL_init.h): audio is a subsystem opened on demand.
 pub const SDL_INIT_AUDIO: u32 = 0x10
+/// `SDL_TEXTINPUT` event type (SDL_events.h): SDL_TextInputEvent is
+/// `{ Uint32 type; Uint32 timestamp; Uint32 windowID; char text[32]; }`, so
+/// the UTF-8 text bytes start at event byte 12.
+pub const SDL_TEXTINPUT: u32 = 0x303
 
 /// SDL2 symbols used by the window, input and timing; linked via `-lSDL2`.
 pub extern service Sdl {
@@ -84,6 +88,8 @@ pub extern service Sdl {
     fn get_window_size(window: SdlWindow, @ptr mut w: [i32], @ptr mut h: [i32]) = "SDL_GetWindowSize"
     fn set_window_size(window: SdlWindow, w: i32, h: i32) = "SDL_SetWindowSize"
     fn set_window_position(window: SdlWindow, x: i32, y: i32) -> i32 = "SDL_SetWindowPosition"
+    fn start_text_input() = "SDL_StartTextInput"
+    fn stop_text_input() = "SDL_StopTextInput"
     // audio (SDL_audio.h): queued audio, NULL callback; no SDL_AudioSpec callback
     fn open_audio_device(device: Option<std.ffi.Ptr<()>>, iscapture: i32, desired: SdlAudioSpec, mut obtained: SdlAudioSpec, allowed_changes: i32) -> u32 = "SDL_OpenAudioDevice"
     fn pause_audio_device(dev: u32, pause_on: i32) = "SDL_PauseAudioDevice"
@@ -101,7 +107,7 @@ pub const HEIGHT: i32 = 768
 pub const DEFAULT_FRAMES: u64 = 0
 
 /// Usage text printed for `--help` or a missing id1 target.
-pub const USAGE: str = "usage: bqengine <id1-dir|pak> [--map e1m1] [--frames N] [--novsync] [--fullscreen] [--play-input \"walk=N,jump=N,fire=N\"]\n       bqengine <id1-dir|pak> --freefly [--map e1m1] [--spawn x,y,z,yaw] [--frames N] [--novsync] [--fullscreen]\n       bqengine [--demo-3d | --demo-triangle] [--frames N] [--novsync] [--fullscreen] [--demo-grid N]\n  <id1-dir|pak> plays Quake (QuakeC game + player) by default\n  --freefly    noclip world viewer instead of playing (no weapons, no game logic)\n  --play       explicit form of the default playable mode\n  --fullscreen start in fullscreen desktop (F11 or Alt+Enter toggles, resizable window)\n  --play-look \"pitch,yaw\"  start play looking at these Quake view angles (degrees, pitch negative = up)\n  --main-menu  start at the main menu even with --frames/--play-input (New Game -> skill)\n  --mute       disable audio (events are not processed)\n  --changelevel-to MAP --changelevel-after N  debug: changelevel to MAP at frame N\n  --window-pos x,y  place the window at desktop pixel x,y right after creation (e.g. 3840,0 for a\n               second monitor; fullscreen then lands on that monitor too)\n  --fx-demo    debug: fire one of every TempEnt + a particle burst ahead at frame 20 (play mode)\n  --save-at N  debug: write quicksave.bqs at frame N (play mode)\n  --load-at N  debug: load quicksave.bqs at frame N (play mode)\n  --play-input scripted input for automated checks, fixed order: walk frames (forwardmove=200),\n               jump frames (jump button), fire frames (attack button); e.g. \"walk=120,jump=8,fire=20\"\n  --menu-at N  debug: open the pause menu at frame N (play mode)\n  --toggle-fullscreen-after N  debug: toggle fullscreen once at frame N and print sizes (play mode)\n  --frames N   quit after N frames (default: run until window close / menu Quit)\n  play controls: WASD move, mouse look, Space jump, LMB fire/use, 1..8 impulse, Shift run\n               Esc pause menu, F5 quicksave, F9 quickload, F11 / Alt+Enter fullscreen\n  free-fly controls: WASD move, mouse look, Space/Ctrl up/down, Shift fast, Esc quit, F11 / Alt+Enter fullscreen\n"
+pub const USAGE: str = "usage: bqengine <id1-dir|pak> [--map e1m1] [--frames N] [--novsync] [--fullscreen] [--play-input \"walk=N,jump=N,fire=N\"]\n       bqengine <id1-dir|pak> --freefly [--map e1m1] [--spawn x,y,z,yaw] [--frames N] [--novsync] [--fullscreen]\n       bqengine [--demo-3d | --demo-triangle] [--frames N] [--novsync] [--fullscreen] [--demo-grid N]\n  <id1-dir|pak> plays Quake (QuakeC game + player) by default\n  --freefly    noclip world viewer instead of playing (no weapons, no game logic)\n  --play       explicit form of the default playable mode\n  --fullscreen start in fullscreen desktop (F11 or Alt+Enter toggles, resizable window)\n  --play-look \"pitch,yaw\"  start play looking at these Quake view angles (degrees, pitch negative = up)\n  --main-menu  start at the main menu even with --frames/--play-input (New Game -> skill)\n  --mute       disable audio (events are not processed)\n  --changelevel-to MAP --changelevel-after N  debug: changelevel to MAP at frame N\n  --window-pos x,y  place the window at desktop pixel x,y right after creation (e.g. 3840,0 for a\n               second monitor; fullscreen then lands on that monitor too)\n  --console-cmd \"cmd1,cmd2\"  debug: run console commands one per frame from frame 2 (play mode)\n  --listen [PORT]  networking STUB: request a Quake listen server (default port 26000); prints a\n               notice and exits 1 — netplay is not implemented in this build\n  --connect HOST[:PORT]  networking STUB: request a client connection (default port 26000);\n               prints a notice and exits 1\n  --net-status print the networking stub status line and exit 0\n  --debug-overlay  start with the F3 debug overlay on (compact page; F3 cycles compact/full/off)\n  --fx-demo    debug: fire one of every TempEnt + a particle burst ahead at frame 20 (play mode)\n  --save-at N  debug: write quicksave.bqs at frame N (play mode)\n  --load-at N  debug: load quicksave.bqs at frame N (play mode)\n  --play-input scripted input for automated checks, fixed order: walk frames (forwardmove=200),\n               jump frames (jump button), fire frames (attack button); e.g. \"walk=120,jump=8,fire=20\"\n  --menu-at N  debug: open the pause menu at frame N (play mode)\n  --toggle-fullscreen-after N  debug: toggle fullscreen once at frame N and print sizes (play mode)\n  --frames N   quit after N frames (default: run until window close / menu Quit)\n  play controls: WASD move, mouse look, Space jump, LMB fire/use, 1..8 impulse, Shift run\n               ` console, F3 debug overlay, Esc pause menu, F5 quicksave, F9 quickload,\n               F11 / Alt+Enter fullscreen\n  console: ` or ~ opens/closes; type a command (help, map e1m2, give shells, god, sensitivity 1.2,\n           invertmouse, save, load, fullscreen, restart, quit); Up/Down history\n  options: Esc/menu -> Options: Mouse Sensitivity (Left/Right), Invert Mouse Y, Fullscreen, Back;\n           saved to bloodquake.cfg in the working directory\n  free-fly controls: WASD move, mouse look, Space/Ctrl up/down, Shift fast, Esc quit, F11 / Alt+Enter fullscreen\n"
 
 // SDL2 constants (SDL_init.h / SDL_video.h / SDL_events.h / SDL_keycode.h / SDL_scancode.h).
 priv const SDL_INIT_VIDEO: u32 = 0x20
@@ -167,6 +173,12 @@ pub struct Options {
     pub save_at: u64 = 0
     pub load_at: u64 = 0
     pub window_pos: str = ""
+    pub console_cmd: str = ""
+    pub debug_overlay: bool = false
+    pub net_listen: bool = false
+    pub net_port: u16 = 0
+    pub net_connect: str = ""
+    pub net_status: bool = false
     pub help: bool = false
 }
 
@@ -254,6 +266,44 @@ pub fn parse_options(args: [str]) -> Options {
             i += 2
         } else if a == "--changelevel-after" && i + 1 < args.len() {
             opts.changelevel_after = std.num.parse_u64(args[i + 1]) ?? 0
+            i += 2
+        } else if a == "--console-cmd" && i + 1 < args.len() {
+            opts.console_cmd = args[i + 1].clone()
+            i += 2
+        } else if a == "--debug-overlay" {
+            opts.debug_overlay = true
+            i += 1
+        } else if a == "--net-status" {
+            opts.net_status = true
+            i += 1
+        } else if a == "--listen" {
+            opts.net_listen = true
+            opts.net_port = NET_DEFAULT_PORT
+            if i + 1 < args.len() {
+                let p_opt: Option<u64> = try {
+                    .Some(std.num.parse_u64(args[i + 1])?)
+                } catch {
+                    std.Malformed { .. } => .None
+                    std.Overflow { .. } => .None
+                }
+                match p_opt {
+                    .Some(pv) => {
+                        if pv > 0 && pv <= 65535 {
+                            opts.net_port = pv.to_u16()
+                            i += 2
+                        } else {
+                            i += 1
+                        }
+                    }
+                    .None => {
+                        i += 1
+                    }
+                }
+            } else {
+                i += 1
+            }
+        } else if a == "--connect" && i + 1 < args.len() {
+            opts.net_connect = args[i + 1].clone()
             i += 2
         } else if a == "--window-pos" && i + 1 < args.len() {
             opts.window_pos = args[i + 1].clone()
@@ -676,6 +726,26 @@ priv fn run() -> u8 needs { Sdl, Gl, std.sys.Fs, std.sys.Stdio, std.sys.Env } fa
         return 0
     }
 
+    // Networking stub: --net-status answers for scripts; --listen/--connect
+    // refuse loudly before any window/SDL work and exit 1.
+    if opts.net_status {
+        let msg = std.bytes.Bytes.new()
+        msg.push_str(net_status_line())
+        msg.push_byte('\n')
+        std.sys.Stdio.write_out(msg.view_of())?
+        return 0
+    }
+    if opts.net_listen || opts.net_connect.len() > 0 {
+        let cfg = net_config(opts.net_listen, opts.net_port, opts.net_connect)
+        out.push_str(net_stub_line())
+        out.push_byte('\n')
+        out.push_str("networking: requested ")
+        out.push_str(net_mode_text(cfg))
+        out.push_str(" — ignored, single-player only\n")
+        std.sys.Stdio.write_out(out.view_of())?
+        return 1
+    }
+
     if Sdl.init(SDL_INIT_VIDEO) != 0 {
         out_fail(mut out, "SDL_Init", sdl_error())
         std.sys.Stdio.write_out(out.view_of())?
@@ -859,4 +929,27 @@ test "options_args" {
     let wp = parse_window_pos("3840,0")
     assert wp is .Some(p) && p.0 == 3840 && p.1 == 0
     assert parse_window_pos("nope").is_none()
+    // Console debug flag + networking stub flags.
+    let f7: Vec<str> = ["id1", "--console-cmd", "god,give shells,map e1m2"]
+    assert parse_options(f7.view_of()).console_cmd == "god,give shells,map e1m2"
+    let n0 = parse_options([])
+    assert !n0.net_listen && !n0.net_status && n0.net_port == 0 && n0.net_connect.len() == 0
+    let n1: Vec<str> = ["id1", "--listen"]
+    let on1 = parse_options(n1.view_of())
+    assert on1.net_listen && on1.net_port == 26000 && on1.mode is .Play
+    let n2: Vec<str> = ["id1", "--listen", "26001"]
+    let on2 = parse_options(n2.view_of())
+    assert on2.net_listen && on2.net_port == 26001 && on2.target == "id1"
+    let n3: Vec<str> = ["--listen", "id1"]
+    let on3 = parse_options(n3.view_of())
+    assert on3.net_listen && on3.net_port == 26000 && on3.target == "id1"
+    let n4: Vec<str> = ["--connect", "127.0.0.1:26000"]
+    let on4 = parse_options(n4.view_of())
+    assert on4.net_connect == "127.0.0.1:26000" && !on4.net_listen
+    let n5: Vec<str> = ["--net-status"]
+    assert parse_options(n5.view_of()).net_status
+    let f8: Vec<str> = ["id1", "--debug-overlay"]
+    let of8 = parse_options(f8.view_of())
+    assert of8.debug_overlay && of8.mode is .Play && !of8.help
+    assert !parse_options([]).debug_overlay
 }

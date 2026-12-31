@@ -25,17 +25,21 @@ namespace bqengine
 pub const MENU_PAUSE: u8 = 0
 pub const MENU_MAIN: u8 = 1
 pub const MENU_SKILL: u8 = 2
+pub const MENU_OPTIONS: u8 = 3
 /// Number of skill entries (0 Easy, 1 Medium, 2 Hard, 3 Nightmare).
 pub const SKILL_COUNT: u64 = 4
 
-/// Number of items in menu `kind`: pause 7 (Resume, Save Game, Load Game,
-/// Restart Map, Fullscreen, Main Menu, Quit), main 3 (New Game, Fullscreen,
-/// Quit), skill 4.
+/// Number of items in menu `kind`: pause 8 (Resume, Save Game, Load Game,
+/// Restart Map, Options, Fullscreen, Main Menu, Quit), main 4 (New Game,
+/// Options, Fullscreen, Quit), options 4 (Mouse Sensitivity, Invert Mouse Y,
+/// Fullscreen, Back), skill 4.
 pub fn menu_count(kind: u8) -> u64 {
     if kind == MENU_PAUSE {
-        7
+        8
     } else if kind == MENU_MAIN {
-        3
+        4
+    } else if kind == MENU_OPTIONS {
+        4
     } else {
         SKILL_COUNT
     }
@@ -53,10 +57,12 @@ pub fn menu_label(kind: u8, i: u64) -> str {
         } else if i == 3 {
             "Restart Map"
         } else if i == 4 {
-            "Fullscreen"
+            "Options"
         } else if i == 5 {
-            "Main Menu"
+            "Fullscreen"
         } else if i == 6 {
+            "Main Menu"
+        } else if i == 7 {
             "Quit"
         } else {
             ""
@@ -65,9 +71,23 @@ pub fn menu_label(kind: u8, i: u64) -> str {
         if i == 0 {
             "New Game"
         } else if i == 1 {
-            "Fullscreen"
+            "Options"
         } else if i == 2 {
+            "Fullscreen"
+        } else if i == 3 {
             "Quit"
+        } else {
+            ""
+        }
+    } else if kind == MENU_OPTIONS {
+        if i == 0 {
+            "Mouse Sensitivity"
+        } else if i == 1 {
+            "Invert Mouse Y"
+        } else if i == 2 {
+            "Fullscreen"
+        } else if i == 3 {
+            "Back"
         } else {
             ""
         }
@@ -86,12 +106,40 @@ pub fn menu_label(kind: u8, i: u64) -> str {
     }
 }
 
+/// Current value text shown after an Options item label ("" for plain items):
+/// "1.00" for Mouse Sensitivity, "On"/"Off" for Invert Mouse Y.
+pub fn options_value(i: u64, sens: f32, invert: bool) -> str {
+    if i == 0 {
+        fmt_sens(sens)
+    } else if i == 1 {
+        invert_label(invert)
+    } else {
+        ""
+    }
+}
+
+/// Label of menu `kind` item `i`, with the live value appended for Options
+/// rows ("Mouse Sensitivity: 1.00", "Invert Mouse Y: Off").
+pub fn menu_row_label(kind: u8, i: u64, sens: f32, invert: bool) -> str {
+    let l = menu_label(kind, i)
+    if kind == MENU_OPTIONS {
+        let v = options_value(i, sens, invert)
+        if v.len() > 0 {
+            l.push(": ")
+            l.push(v)
+        }
+    }
+    l
+}
+
 /// Subtitle under the "BloodQuake" title for menu `kind`.
 pub fn menu_subtitle(kind: u8) -> str {
     if kind == MENU_PAUSE {
         "Paused"
     } else if kind == MENU_MAIN {
         "Main Menu"
+    } else if kind == MENU_OPTIONS {
+        "Options"
     } else {
         "Select Skill"
     }
@@ -119,6 +167,12 @@ pub fn text_width(text: str, scale: f32) -> f32 {
 /// font texel; `screen_w/h` is the drawable size. White vertex colour so the
 /// conchars palette colours show through under GL_MODULATE.
 pub fn append_text_2d(mut mesh: Vec<f32>, text: str, x: f32, y: f32, scale: f32, screen_w: f32, screen_h: f32) {
+    append_text_2d_rgb(mut mesh, text, x, y, scale, screen_w, screen_h, 1.0, 1.0, 1.0)
+}
+
+/// Same as `append_text_2d` with a per-text colour (vertex colour, multiplied
+/// with the conchars palette under GL_MODULATE): e.g. red for error lines.
+pub fn append_text_2d_rgb(mut mesh: Vec<f32>, text: str, x: f32, y: f32, scale: f32, screen_w: f32, screen_h: f32, r: f32, g: f32, b: f32) {
     let cx = x
     let cy = y
     let step = 8.0 * scale
@@ -133,12 +187,12 @@ pub fn append_text_2d(mut mesh: Vec<f32>, text: str, x: f32, y: f32, scale: f32,
         let x1 = (cx + step) / screen_w * 2.0 - 1.0
         let y0 = 1.0 - cy / screen_h * 2.0
         let y1 = 1.0 - (cy + step) / screen_h * 2.0
-        push_vertex(mut mesh, x0, y0, 0.0, gx, gy, 1.0, 1.0, 1.0)
-        push_vertex(mut mesh, x1, y0, 0.0, gx + du, gy, 1.0, 1.0, 1.0)
-        push_vertex(mut mesh, x1, y1, 0.0, gx + du, gy + du, 1.0, 1.0, 1.0)
-        push_vertex(mut mesh, x0, y0, 0.0, gx, gy, 1.0, 1.0, 1.0)
-        push_vertex(mut mesh, x1, y1, 0.0, gx + du, gy + du, 1.0, 1.0, 1.0)
-        push_vertex(mut mesh, x0, y1, 0.0, gx, gy + du, 1.0, 1.0, 1.0)
+        push_vertex(mut mesh, x0, y0, 0.0, gx, gy, r, g, b)
+        push_vertex(mut mesh, x1, y0, 0.0, gx + du, gy, r, g, b)
+        push_vertex(mut mesh, x1, y1, 0.0, gx + du, gy + du, r, g, b)
+        push_vertex(mut mesh, x0, y0, 0.0, gx, gy, r, g, b)
+        push_vertex(mut mesh, x1, y1, 0.0, gx + du, gy + du, r, g, b)
+        push_vertex(mut mesh, x0, y1, 0.0, gx, gy + du, r, g, b)
         cx += step
         i += 1
     }
@@ -154,7 +208,7 @@ pub fn append_text_centered(mut mesh: Vec<f32>, text: str, cx_center: f32, y: f3
 /// "BloodQuake" title, subtitle, items, controls hints). `font_tex` is the
 /// conchars RGBA texture (0 -> bars only); `screen_w/h` is the GL drawable
 /// size; `mesh` is a caller-owned scratch buffer.
-pub fn draw_menu(font_tex: u32, kind: u8, selected: u64, screen_w: i32, screen_h: i32, mut mesh: Vec<f32>) needs { Gl } {
+pub fn draw_menu(font_tex: u32, kind: u8, selected: u64, screen_w: i32, screen_h: i32, sens: f32, invert: bool, mut mesh: Vec<f32>) needs { Gl } {
     let sw = screen_w.to_f32()
     let sh = screen_h.to_f32()
     let cx = sw * 0.5
@@ -182,13 +236,15 @@ pub fn draw_menu(font_tex: u32, kind: u8, selected: u64, screen_w: i32, screen_h
         append_text_centered(mut mesh, menu_subtitle(kind), cx, title_y + title_scale * 8.0 + 16.0, hint_scale, sw, sh)
         for i in 0..count {
             let y = items_y0 + i.to_f32() * item_step
-            append_text_centered(mut mesh, menu_label(kind, i), cx, y, item_scale, sw, sh)
+            append_text_centered(mut mesh, menu_row_label(kind, i, sens, invert), cx, y, item_scale, sw, sh)
         }
         if kind == MENU_PAUSE {
             append_text_centered(mut mesh, "WASD move   Mouse look   Space jump   LMB fire   Shift run", cx, sh - 100.0, hint_scale, sw, sh)
             append_text_centered(mut mesh, "Esc resume   Enter choose   F5 save   F9 load   F11 fullscreen", cx, sh - 70.0, hint_scale, sw, sh)
         } else if kind == MENU_MAIN {
             append_text_centered(mut mesh, "Up/Down select   Enter choose   F11 fullscreen", cx, sh - 80.0, hint_scale, sw, sh)
+        } else if kind == MENU_OPTIONS {
+            append_text_centered(mut mesh, "Up/Down select   Left/Right adjust   Esc back", cx, sh - 80.0, hint_scale, sw, sh)
         } else {
             append_text_centered(mut mesh, "Esc back   Up/Down select   Enter start", cx, sh - 80.0, hint_scale, sw, sh)
         }
@@ -198,14 +254,24 @@ pub fn draw_menu(font_tex: u32, kind: u8, selected: u64, screen_w: i32, screen_h
 }
 
 test "menu_math" {
-    assert menu_count(MENU_PAUSE) == 7 && menu_count(MENU_MAIN) == 3 && menu_count(MENU_SKILL) == 4
+    assert menu_count(MENU_PAUSE) == 8 && menu_count(MENU_MAIN) == 4 && menu_count(MENU_OPTIONS) == 4 && menu_count(MENU_SKILL) == 4
     assert menu_label(MENU_PAUSE, 0).eq("Resume") && menu_label(MENU_PAUSE, 1).eq("Save Game") && menu_label(MENU_PAUSE, 2).eq("Load Game")
-    assert menu_label(MENU_PAUSE, 3).eq("Restart Map") && menu_label(MENU_PAUSE, 4).eq("Fullscreen")
-    assert menu_label(MENU_PAUSE, 5).eq("Main Menu") && menu_label(MENU_PAUSE, 6).eq("Quit")
-    assert menu_label(MENU_MAIN, 0).eq("New Game") && menu_label(MENU_MAIN, 1).eq("Fullscreen") && menu_label(MENU_MAIN, 2).eq("Quit")
+    assert menu_label(MENU_PAUSE, 3).eq("Restart Map") && menu_label(MENU_PAUSE, 4).eq("Options") && menu_label(MENU_PAUSE, 5).eq("Fullscreen")
+    assert menu_label(MENU_PAUSE, 6).eq("Main Menu") && menu_label(MENU_PAUSE, 7).eq("Quit")
+    assert menu_label(MENU_MAIN, 0).eq("New Game") && menu_label(MENU_MAIN, 1).eq("Options") && menu_label(MENU_MAIN, 2).eq("Fullscreen")
+    assert menu_label(MENU_MAIN, 3).eq("Quit")
+    assert menu_label(MENU_OPTIONS, 0).eq("Mouse Sensitivity") && menu_label(MENU_OPTIONS, 1).eq("Invert Mouse Y")
+    assert menu_label(MENU_OPTIONS, 2).eq("Fullscreen") && menu_label(MENU_OPTIONS, 3).eq("Back")
     assert menu_label(MENU_SKILL, 0).eq("Easy") && menu_label(MENU_SKILL, 3).eq("Nightmare")
-    assert menu_subtitle(MENU_SKILL).eq("Select Skill")
-    assert menu_move(0, -1, 7) == 6 && menu_move(6, 1, 7) == 0 && menu_move(1, 1, 7) == 2
+    assert menu_subtitle(MENU_SKILL).eq("Select Skill") && menu_subtitle(MENU_OPTIONS).eq("Options")
+    assert options_value(0, 1.0, false).eq("1.00") && options_value(1, 1.0, true).eq("On") && options_value(1, 1.0, false).eq("Off")
+    assert options_value(2, 1.0, true).eq("")
+    assert menu_row_label(MENU_OPTIONS, 0, 0.5, false).eq("Mouse Sensitivity: 0.50")
+    assert menu_row_label(MENU_OPTIONS, 1, 0.5, true).eq("Invert Mouse Y: On")
+    assert menu_row_label(MENU_OPTIONS, 3, 0.5, true).eq("Back")
+    assert menu_row_label(MENU_MAIN, 1, 0.5, true).eq("Options")
+    assert menu_move(0, -1, 8) == 7 && menu_move(7, 1, 8) == 0 && menu_move(1, 1, 8) == 2
+    assert menu_move(0, -1, 4) == 3 && menu_move(3, 1, 4) == 0
     assert menu_move(0, 1, 3) == 1 && menu_move(2, 1, 3) == 0
     assert menu_move(0, -1, 4) == 3 && menu_move(3, 1, 4) == 0
     assert text_width("AB", 3.0) == 48.0

@@ -1,0 +1,448 @@
+// Copyright (C) 1996-1997 Id Software, Inc.
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License
+// as published by the Free Software Foundation; either version 2
+// of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+//
+// See the GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program; if not, write to the Free Software
+// Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+//
+// R7b in-game debug overlay: F3 cycles off -> compact -> full -> off (the
+// `--debug-overlay` flag starts on compact). Lines are built into strings
+// (`overlay_lines`, unit-tested) and drawn top-left of the drawable with the
+// conchars font over small translucent dark backings; a nonzero glGetError is
+// shown as a red `!! GL ERROR <n>` line. Purely read-only: no input capture.
+
+namespace bqengine
+
+/// Overlay pages (F3 cycles through them).
+pub const OVERLAY_OFF: u8 = 0
+pub const OVERLAY_COMPACT: u8 = 1
+pub const OVERLAY_FULL: u8 = 2
+
+/// Next overlay page: off -> compact -> full -> off.
+pub fn overlay_cycle(page: u8) -> u8 {
+    if page == OVERLAY_OFF {
+        OVERLAY_COMPACT
+    } else if page == OVERLAY_COMPACT {
+        OVERLAY_FULL
+    } else {
+        OVERLAY_OFF
+    }
+}
+
+pub fn overlay_page_name(page: u8) -> str {
+    if page == OVERLAY_FULL {
+        "full"
+    } else if page == OVERLAY_COMPACT {
+        "compact"
+    } else {
+        "off"
+    }
+}
+
+/// Smoothed frame timing breakdown (EMA, k = 0.08) + instant/smoothed FPS.
+@derive(Copy) pub struct PerfStats {
+    pub fps: f32 = 0.0
+    pub fps_instant: f32 = 0.0
+    pub frame_ms: f32 = 0.0
+    pub step_us: f32 = 0.0
+    pub snap_us: f32 = 0.0
+    pub draw_us: f32 = 0.0
+    pub swap_us: f32 = 0.0
+    pub other_us: f32 = 0.0
+}
+
+pub fn PerfStats.new() -> PerfStats {
+    PerfStats {}
+}
+
+/// Feed one frame's nanosecond timings (`std.perf.now_ns()` deltas): total
+/// frame, game step, snapshot+logs, draw (world/entities/fx/HUD), swap; the
+/// remainder is `other_us` (events/input/console/etc.).
+pub fn PerfStats.sample(mut p: PerfStats, frame_ns: u64, step_ns: u64, snap_ns: u64, draw_ns: u64, swap_ns: u64) {
+    let k: f32 = 0.08
+    let frame_us = frame_ns.to_f32() * 0.001
+    let step_us = step_ns.to_f32() * 0.001
+    let snap_us = snap_ns.to_f32() * 0.001
+    let draw_us = draw_ns.to_f32() * 0.001
+    let swap_us = swap_ns.to_f32() * 0.001
+    let raw_other = frame_us - step_us - snap_us - draw_us - swap_us
+    let other_us = if raw_other < 0.0 { 0.0 } else { raw_other }
+    p.step_us += (step_us - p.step_us) * k
+    p.snap_us += (snap_us - p.snap_us) * k
+    p.draw_us += (draw_us - p.draw_us) * k
+    p.swap_us += (swap_us - p.swap_us) * k
+    p.other_us += (other_us - p.other_us) * k
+    p.frame_ms += (frame_us * 0.001 - p.frame_ms) * k
+    p.fps_instant = if frame_us > 0.0 { 1000000.0 / frame_us } else { 0.0 }
+    p.fps += (p.fps_instant - p.fps) * k
+}
+
+/// Sample data for one overlay draw (collected in run_play each frame).
+pub struct DebugInfo {
+    pub fps: f32
+    pub fps_instant: f32
+    pub frame_ms: f32
+    pub step_us: f32
+    pub snap_us: f32
+    pub draw_us: f32
+    pub swap_us: f32
+    pub other_us: f32
+    pub vsync: bool
+    pub drawable_w: i32
+    pub drawable_h: i32
+    pub fullscreen: bool
+    pub px: f32
+    pub py: f32
+    pub pz: f32
+    pub pitch: f32
+    pub yaw: f32
+    pub speed: f32
+    pub onground: bool
+    pub health: f32
+    pub armor: f32
+    pub ammo: f32
+    pub weapon: f32
+    pub weaponframe: f32
+    pub vm_frame: u32
+    pub map: str
+    pub skill: i32
+    pub time: f32
+    pub faulted: bool
+    pub qc_errors: u64
+    pub stat_frames: u64
+    pub qc_calls: u64
+    pub thinks: u64
+    pub touches: u64
+    pub impacts: u64
+    pub ent_brush: u64
+    pub ent_bsp: u64
+    pub ent_alias: u64
+    pub ent_sprite: u64
+    pub ent_ph: u64
+    pub ent_total: u64
+    pub drawn_brush: u64
+    pub drawn_bsp: u64
+    pub drawn_alias: u64
+    pub drawn_sprite: u64
+    pub drawn_ph: u64
+    pub edicts: u64
+    pub models: u64
+    pub model_version: u64
+    pub world_textures: u64
+    pub world_batches: u64
+    pub world_verts: u64
+    pub world_tris: u64
+    pub scene_textures: u64
+    pub fx_alive: u64
+    pub fx_max: u64
+    pub fx_tempents: u64
+    pub fx_particles: u64
+    pub fx_beams: u64
+    pub fx_spawned: u64
+    pub fx_dropped: u64
+    pub gl_error: u32
+    pub gl_version: str
+    pub gl_renderer: str
+    pub audio_state: str
+    pub audio_voices: u64
+    pub audio_events: u64
+    pub audio_started: u64
+    pub audio_decoded: u64
+    pub audio_queued: u64
+    pub screen: str
+    pub console_open: bool
+    pub sens: f32
+    pub invert: bool
+}
+
+// -- tiny float formatters (no printf in Blood) ------------------------------
+
+/// Round to an integer string ("100", "-2").
+pub fn fmt0(v: f32) -> str {
+    let neg = v < -0.5
+    let a = if neg { -v } else { v }
+    let n = (a + 0.5).to_i64()
+    let s = if neg { "-" } else { "" }
+    s.push(std.text.show(n))
+    s
+}
+
+/// One decimal ("32.4", "-0.5").
+pub fn fmt1(v: f32) -> str {
+    let neg = v < -0.05
+    let a = if neg { -v } else { v }
+    let n = (a * 10.0 + 0.5).to_i64()
+    let s = if neg { "-" } else { "" }
+    s.push(std.text.show(n / 10))
+    s.push(".")
+    s.push(std.text.show(n % 10))
+    s
+}
+
+/// Two decimals ("16.67", "4.48").
+pub fn fmt2(v: f32) -> str {
+    let neg = v < -0.005
+    let a = if neg { -v } else { v }
+    let n = (a * 100.0 + 0.5).to_i64()
+    let s = if neg { "-" } else { "" }
+    s.push(std.text.show(n / 100))
+    s.push(".")
+    let f = n % 100
+    if f < 10 {
+        s.push("0")
+    }
+    s.push(std.text.show(f))
+    s
+}
+
+/// First line of a line list starting with "!!" is an error (drawn red).
+pub fn overlay_line_is_error(line: str) -> bool {
+    line.len() >= 2 && line.byte(0) == 33 && line.byte(1) == 33
+}
+
+/// Build the overlay text lines for `page` (OVERLAY_COMPACT = 13 lines, plus a
+/// leading `!! GL ERROR <n>` line when glGetError is nonzero; OVERLAY_FULL adds
+/// 3 more: GL strings, world geometry totals, game stats counters).
+pub fn overlay_lines(page: u8, d: DebugInfo) -> Vec<str> {
+    let out: Vec<str> = []
+    if page == OVERLAY_OFF {
+        return out
+    }
+    let pg = overlay_page_name(page)
+    out.push("BLOODQUAKE DEBUG [$pg]  F3: next page")
+    if d.gl_error != 0 {
+        out.push("!! GL ERROR ${d.gl_error}")
+    }
+    out.push("fps ${fmt1(d.fps)} (now ${fmt1(d.fps_instant)}) frame ${fmt2(d.frame_ms)} ms vsync=${bool_text(d.vsync)}")
+    out.push("us/frame game ${fmt0(d.step_us)} snap ${fmt0(d.snap_us)} draw ${fmt0(d.draw_us)} swap ${fmt0(d.swap_us)} other ${fmt0(d.other_us)}")
+    out.push("drawable ${d.drawable_w}x${d.drawable_h} fullscreen=${bool_text(d.fullscreen)} screen=${d.screen} console=${bool_text(d.console_open)}")
+    out.push("pos ${fmt1(d.px)} ${fmt1(d.py)} ${fmt1(d.pz)} ang ${fmt1(d.pitch)} ${fmt1(d.yaw)} spd ${fmt1(d.speed)} gnd=${bool_text(d.onground)}")
+    out.push("hp ${fmt0(d.health)} armor ${fmt0(d.armor)} ammo ${fmt0(d.ammo)} weapon ${fmt0(d.weapon)} wframe ${fmt0(d.weaponframe)} vmframe ${d.vm_frame}")
+    out.push("map ${d.map} skill ${d.skill} time ${fmt2(d.time)} faulted=${bool_text(d.faulted)} qc_errors ${d.qc_errors}")
+    out.push("snapshot ${d.ent_total} b${d.ent_brush} bsp${d.ent_bsp} al${d.ent_alias} sp${d.ent_sprite} ph${d.ent_ph} edicts ${d.edicts}")
+    out.push("drawn ${d.drawn_brush}/${d.drawn_bsp}/${d.drawn_alias}/${d.drawn_sprite} ph${d.drawn_ph} models ${d.models} v${d.model_version}")
+    out.push("fx alive ${d.fx_alive} max ${d.fx_max} spawned ${d.fx_spawned} dropped ${d.fx_dropped}")
+    out.push("fx tempents ${d.fx_tempents} particles ${d.fx_particles} beams ${d.fx_beams}")
+    out.push("audio ${d.audio_state} voices ${d.audio_voices}/24 ev ${d.audio_events} start ${d.audio_started} dec ${d.audio_decoded} q ${d.audio_queued}B")
+    out.push("sens ${fmt_sens(d.sens)} invert=${bool_text(d.invert)}")
+    if page == OVERLAY_FULL {
+        out.push("GL ${d.gl_version} | ${d.gl_renderer}")
+        out.push("world tex ${d.world_textures} bat ${d.world_batches} verts ${d.world_verts} tris ${d.world_tris} ids ${d.scene_textures}")
+        out.push("stats frames ${d.stat_frames} calls ${d.qc_calls} thinks ${d.thinks} touches ${d.touches} impacts ${d.impacts}")
+    }
+    out
+}
+
+/// Draw the overlay at the drawable's top-left: one small translucent dark
+/// backing quad per line, then all lines as one conchars mesh (`mesh` is a
+/// caller-owned scratch buffer). Error lines ("!!") are drawn in red.
+pub fn draw_debug_overlay(font_tex: u32, page: u8, d: DebugInfo, screen_w: i32, screen_h: i32, mut mesh: Vec<f32>) needs { Gl } {
+    let lines = overlay_lines(page, d)
+    if lines.len() == 0 {
+        return
+    }
+    let sw = screen_w.to_f32()
+    let sh = screen_h.to_f32()
+    let scale: f32 = 2.0
+    let line_h = 8.0 * scale + 6.0
+    let x0: f32 = 8.0
+    let y0: f32 = 8.0
+    let pad: f32 = 4.0
+    begin_2d_overlay()
+    // Backings (black 55%) — one small quad per line so the world shows through.
+    for i in 0..lines.len() {
+        let ly = y0 + i.to_f32() * line_h
+        let w = text_width(lines[i], scale) + pad * 2.0
+        let bx0 = x0 / sw * 2.0 - 1.0
+        let bx1 = (x0 + w) / sw * 2.0 - 1.0
+        let by0 = 1.0 - ly / sh * 2.0
+        let by1 = 1.0 - (ly + 8.0 * scale + 2.0) / sh * 2.0
+        draw_solid_quad(bx0, by1, bx1, by0, 0.0, 0.0, 0.0, 0.55)
+    }
+    if font_tex != 0 {
+        mesh.clear()
+        for i in 0..lines.len() {
+            let ly = y0 + i.to_f32() * line_h
+            if overlay_line_is_error(lines[i]) {
+                append_text_2d_rgb(mut mesh, lines[i], x0 + pad, ly + 1.0, scale, sw, sh, 1.0, 0.25, 0.2)
+            } else {
+                append_text_2d_rgb(mut mesh, lines[i], x0 + pad, ly + 1.0, scale, sw, sh, 1.0, 1.0, 1.0)
+            }
+        }
+        draw_textured_2d(font_tex, mesh.view_of())
+    }
+    end_2d_overlay()
+}
+
+//=============================================================================
+// Tests
+//=============================================================================
+
+priv fn dbg_test_info() -> DebugInfo {
+    DebugInfo {
+        fps: 60.0
+        fps_instant: 59.5
+        frame_ms: 16.67
+        step_us: 1200.0
+        snap_us: 200.0
+        draw_us: 3400.0
+        swap_us: 100.0
+        other_us: 400.0
+        vsync: true
+        drawable_w: 1024
+        drawable_h: 768
+        fullscreen: false
+        px: 480.0
+        py: 32.4
+        pz: 46.0
+        pitch: 0.0
+        yaw: 90.0
+        speed: 200.0
+        onground: true
+        health: 100.0
+        armor: 0.0
+        ammo: 24.0
+        weapon: 1.0
+        weaponframe: 0.0
+        vm_frame: 0
+        map: "e1m1"
+        skill: 1
+        time: 4.48
+        faulted: false
+        qc_errors: 0
+        stat_frames: 400
+        qc_calls: 12345
+        thinks: 678
+        touches: 90
+        impacts: 45
+        ent_brush: 29
+        ent_bsp: 20
+        ent_alias: 29
+        ent_sprite: 0
+        ent_ph: 0
+        ent_total: 78
+        drawn_brush: 29
+        drawn_bsp: 20
+        drawn_alias: 29
+        drawn_sprite: 0
+        drawn_ph: 0
+        edicts: 352
+        models: 100
+        model_version: 100
+        world_textures: 81
+        world_batches: 60
+        world_verts: 44256
+        world_tris: 14752
+        scene_textures: 81
+        fx_alive: 120
+        fx_max: 120
+        fx_tempents: 6
+        fx_particles: 0
+        fx_beams: 0
+        fx_spawned: 120
+        fx_dropped: 0
+        gl_error: 0
+        gl_version: "4.6.0"
+        gl_renderer: "Test GPU"
+        audio_state: "on"
+        audio_voices: 3
+        audio_events: 8
+        audio_started: 7
+        audio_decoded: 7
+        audio_queued: 1200
+        screen: "closed"
+        console_open: false
+        sens: 1.0
+        invert: false
+    }
+}
+
+test "debug_overlay_lines" {
+    // Page cycle: off -> compact -> full -> off.
+    assert OVERLAY_OFF == 0 && OVERLAY_COMPACT == 1 && OVERLAY_FULL == 2
+    assert overlay_cycle(OVERLAY_OFF) == OVERLAY_COMPACT
+    assert overlay_cycle(OVERLAY_COMPACT) == OVERLAY_FULL
+    assert overlay_cycle(OVERLAY_FULL) == OVERLAY_OFF
+    assert overlay_cycle(250) == OVERLAY_OFF
+    assert overlay_page_name(OVERLAY_COMPACT) == "compact" && overlay_page_name(OVERLAY_FULL) == "full"
+
+    let d = dbg_test_info()
+    // Off page has no lines.
+    assert overlay_lines(OVERLAY_OFF, d).len() == 0
+    // Compact: 13 lines, no error line.
+    let c = overlay_lines(OVERLAY_COMPACT, d)
+    assert c.len() == 13
+    assert c[0] == "BLOODQUAKE DEBUG [compact]  F3: next page"
+    assert c[1] == "fps 60.0 (now 59.5) frame 16.67 ms vsync=true"
+    assert c[2] == "us/frame game 1200 snap 200 draw 3400 swap 100 other 400"
+    assert c[3] == "drawable 1024x768 fullscreen=false screen=closed console=false"
+    assert c[4] == "pos 480.0 32.4 46.0 ang 0.0 90.0 spd 200.0 gnd=true"
+    assert c[5] == "hp 100 armor 0 ammo 24 weapon 1 wframe 0 vmframe 0"
+    assert c[6] == "map e1m1 skill 1 time 4.48 faulted=false qc_errors 0"
+    assert c[7] == "snapshot 78 b29 bsp20 al29 sp0 ph0 edicts 352"
+    assert c[8] == "drawn 29/20/29/0 ph0 models 100 v100"
+    assert c[9] == "fx alive 120 max 120 spawned 120 dropped 0"
+    assert c[10] == "fx tempents 6 particles 0 beams 0"
+    assert c[11] == "audio on voices 3/24 ev 8 start 7 dec 7 q 1200B"
+    assert c[12] == "sens 1.00 invert=false"
+    for i in 0..c.len() {
+        assert !overlay_line_is_error(c[i])
+    }
+    // Full: compact + 3 lines (GL, world, stats).
+    let f = overlay_lines(OVERLAY_FULL, d)
+    assert f.len() == 16
+    assert f[0] == "BLOODQUAKE DEBUG [full]  F3: next page"
+    assert f[13] == "GL 4.6.0 | Test GPU"
+    assert f[14] == "world tex 81 bat 60 verts 44256 tris 14752 ids 81"
+    assert f[15] == "stats frames 400 calls 12345 thinks 678 touches 90 impacts 45"
+    // Nonzero glGetError adds a red "!!" line right after the header.
+    let d_err = dbg_test_info()
+    d_err.gl_error = 1280
+    let ce = overlay_lines(OVERLAY_COMPACT, d_err)
+    assert ce.len() == 14 && ce[1] == "!! GL ERROR 1280" && overlay_line_is_error(ce[1]) && !overlay_line_is_error(ce[2])
+    // Line width budget: compact lines fit 1024 px at scale 2.0 (63 chars).
+    let d_long = dbg_test_info()
+    d_long.drawable_w = 1920
+    d_long.drawable_h = 1080
+    d_long.fullscreen = true
+    d_long.screen = "options"
+    let cl = overlay_lines(OVERLAY_COMPACT, d_long)
+    for i in 0..cl.len() {
+        assert cl[i].len() <= 63
+    }
+}
+
+test "debug_perf_and_format" {
+    // Float formatters.
+    assert fmt0(100.0) == "100" && fmt0(0.0) == "0" && fmt0(99.6) == "100" && fmt0(-2.0) == "-2"
+    assert fmt1(32.4) == "32.4" && fmt1(-0.5) == "-0.5" && fmt1(200.0) == "200.0" && fmt1(0.0) == "0.0"
+    assert fmt2(16.666) == "16.67" && fmt2(4.475) == "4.48" && fmt2(1.0) == "1.00" && fmt2(0.05) == "0.05"
+    // PerfStats: one 16.67 ms frame -> instant fps 60, EMA moved 8% from 0.
+    let p = PerfStats.new()
+    p.sample(16666666, 1000000, 200000, 3000000, 500000)
+    assert p.fps_instant > 59.9 && p.fps_instant < 60.1
+    assert p.fps > 4.7 && p.fps < 4.9 // 60 * 0.08
+    assert p.frame_ms > 1.32 && p.frame_ms < 1.35 // 16.666 * 0.08
+    assert p.step_us > 79.0 && p.step_us < 81.0 // 1000 * 0.08
+    assert p.draw_us > 239.0 && p.draw_us < 241.0 // 3000 * 0.08
+    assert p.other_us > 0.0
+    // Many identical frames converge to ~60 fps and ~16.67 ms.
+    for i in 0..80u64 {
+        p.sample(16666666, 1000000, 200000, 3000000, 500000)
+    }
+    assert p.fps > 59.0 && p.fps < 61.0
+    assert p.frame_ms > 16.2 && p.frame_ms < 17.1
+    assert p.step_us > 990.0 && p.step_us < 1010.0
+    // other = frame - step - snap - draw - swap = 16.666 - 1 - 0.2 - 3 - 0.5 ms.
+    assert p.other_us > 11900.0 && p.other_us < 12050.0
+}

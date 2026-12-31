@@ -1,0 +1,211 @@
+// Copyright (C) 1996-1997 Id Software, Inc.
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License
+// as published by the Free Software Foundation; either version 2
+// of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+//
+// See the GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program; if not, write to the Free Software
+// Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+//
+// R7b NETWORKING STUB — the seam for future Quake-protocol multiplayer.
+//
+// BloodQuake is single-player only right now. This module reserves the names
+// and data shapes a real net layer will need so the CLI, the play loop and
+// callers have a stable place to grow into, and so `--listen` / `--connect`
+// fail loudly instead of silently doing nothing ("a stub for networking for
+// now until blood is more stable").
+//
+// Intended seam (what the real implementation replaces):
+//   * Today the play loop owns one local server: `bqgame.Game.step(dt, cmd)`
+//     is called once per frame with the local player's Cmd and the resulting
+//     `Snapshot`, `srv.sounds/tempents/particles` are read straight back.
+//   * A listen server would keep that local `Game` as `sv` and additionally
+//     accept N remote clients: each remote client sends `Cmd` packets
+//     (`net_send_usercmd` is the outbound mirror of that), the server steps
+//     each client's edict in the same `Game.step`, and broadcasts `Snapshot`
+//     deltas (`net_poll` would deliver them on the client side).
+//   * `game.srv` currently assumes "the only client is local": `bq_apply_cmd`
+//     writes straight into the single player edict from the engine's Cmd.
+//     A networked build replaces that assumption with per-client Cmd slots
+//     and turns the snapshot into a serialized `SVC_*` stream (Quake's
+//     datagram protocol: `CL_ParseServerMessage` / `SV_SendClientMessages`).
+//   * `NetMode.Local` is the only working mode. `Listen` / `Connect` are
+//     parsed, validated and reported, then refused before SDL starts.
+
+namespace bqengine
+
+/// Default UDP port for both `--listen` and `--connect` (Quake's 26000).
+pub const NET_DEFAULT_PORT: u16 = 26000
+
+/// Network mode. Only `.Local` is implemented in this build.
+@derive(Copy, Eq) pub enum NetMode { Local, Listen, Connect }
+
+/// Parsed network configuration (fed by `--listen [port]` / `--connect
+/// host[:port]`). `address` is the host for Connect ("" for Listen/Local).
+pub struct NetConfig {
+    pub mode: NetMode = .Local
+    pub address: str = ""
+    pub port: u16 = NET_DEFAULT_PORT
+}
+
+/// Split `host[:port]` (IPv4 / hostname; no IPv6 bracket syntax yet). Returns
+/// `(.Some((host, port)), "")` on success or `(.None, reason)` when rejected.
+pub fn parse_host_port(s: str) -> (Option<(str, u16)>, str) {
+    let raw = s.trim()
+    if raw.len() == 0 {
+        return (.None, "empty address")
+    }
+    let colon = raw.find(":") ?? raw.len()
+    let host = raw[0..colon].clone()
+    if host.len() == 0 {
+        return (.None, "missing host")
+    }
+    if colon >= raw.len() {
+        return (.Some((host, NET_DEFAULT_PORT)), "")
+    }
+    let p_opt: Option<u64> = try {
+        .Some(std.num.parse_u64(raw[colon + 1..].trim())?)
+    } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+    let .Some(pv) = p_opt else {
+        return (.None, "port is not a number")
+    }
+    if pv == 0 || pv > 65535 {
+        return (.None, "port out of range 1..65535")
+    }
+    (.Some((host, pv.to_u16())), "")
+}
+
+/// Build the NetConfig from the CLI flags (`listen`, `listen_port`,
+/// `connect`). Local when neither Listen nor Connect is requested.
+pub fn net_config(listen: bool, listen_port: u16, connect: str) -> NetConfig {
+    if connect.len() > 0 {
+        let (hp, _) = parse_host_port(connect)
+        match hp {
+            .Some(pair) => {
+                return NetConfig { mode: .Connect, address: pair.0.clone(), port: pair.1 }
+            }
+            .None => {
+                return NetConfig { mode: .Connect, address: connect.clone(), port: NET_DEFAULT_PORT }
+            }
+        }
+    }
+    if listen {
+        let p = if listen_port == 0 { NET_DEFAULT_PORT } else { listen_port }
+        return NetConfig { mode: .Listen, address: "", port: p }
+    }
+    NetConfig {}
+}
+
+/// One-line status for `--net-status`.
+pub fn net_status_line() -> str {
+    "networking: stub (single-player only)"
+}
+
+/// Explicit refusal printed when `--listen` / `--connect` is requested.
+pub fn net_stub_line() -> str {
+    "networking: STUB — Quake protocol netplay is not implemented yet in this Blood build; single-player only"
+}
+
+/// "connect 127.0.0.1:26000" / "listen *:26000" / "local" for logs.
+pub fn net_mode_text(cfg: NetConfig) -> str {
+    match cfg.mode {
+        .Local => "local",
+        .Listen => {
+            let t = "listen *:"
+            t.push(std.text.show(cfg.port.to_u64()))
+            t
+        }
+        .Connect => {
+            let t = "connect "
+            t.push(cfg.address)
+            t.push(":")
+            t.push(std.text.show(cfg.port.to_u64()))
+            t
+        }
+    }
+}
+
+//=============================================================================
+// Stub entry points — real bodies land when the Quake protocol net layer does.
+//=============================================================================
+
+/// True once a real network layer exists (always false in this stub build).
+pub fn net_available() -> bool {
+    false
+}
+
+/// Bring the network layer up for `cfg` (bind the listen socket / open the
+/// client socket). Stub: no-op; returns 0 (failure code in the real layer:
+/// 0 = ok, negative = error).
+pub fn net_init(cfg: NetConfig) -> i32 {
+    let _ = cfg
+    0
+}
+
+/// Tear the network layer down (close sockets, drop pending clients).
+/// Stub: no-op.
+pub fn net_shutdown() {}
+
+/// Queue one client usercmd for the server (client -> server datagram; the
+/// networked counterpart of the local `Cmd` passed to `Game.step`). Stub:
+/// drops the command and returns false.
+pub fn net_send_usercmd(cfg: NetConfig, cmd: Cmd) -> bool {
+    let _ = cfg
+    let _ = cmd
+    false
+}
+
+/// Poll for the next inbound message (server: a client usercmd / connect;
+/// client: a server snapshot delta) without blocking. Stub: always .None.
+pub fn net_poll(cfg: NetConfig) -> Option<str> {
+    let _ = cfg
+    .None
+}
+
+test "net_parse" {
+    // Defaults: local single-player.
+    let local = net_config(false, 0, "")
+    assert local.mode is .Local && local.address.len() == 0 && local.port == 26000
+    assert net_mode_text(local) == "local" && !net_available()
+    // Listen with default and explicit ports.
+    let l1 = net_config(true, 0, "")
+    assert l1.mode is .Listen && l1.port == 26000 && net_mode_text(l1) == "listen *:26000"
+    let l2 = net_config(true, 26001, "")
+    assert l2.mode is .Listen && l2.port == 26001
+    // Connect host[:port].
+    let c1 = net_config(false, 0, "127.0.0.1")
+    assert c1.mode is .Connect && c1.address == "127.0.0.1" && c1.port == 26000
+    assert net_mode_text(c1) == "connect 127.0.0.1:26000"
+    let c2 = net_config(false, 0, "example.org:26005")
+    assert c2.mode is .Connect && c2.address == "example.org" && c2.port == 26005
+    assert net_mode_text(c2) == "connect example.org:26005"
+    // parse_host_port rejections.
+    let (a, why) = parse_host_port("")
+    assert a.is_none() && why == "empty address"
+    let (b, _) = parse_host_port("host:notaport")
+    assert b.is_none()
+    let (c, _) = parse_host_port("host:0")
+    assert c.is_none()
+    let (d, _) = parse_host_port("host:70000")
+    assert d.is_none()
+    let (e, _) = parse_host_port(":26000")
+    assert e.is_none()
+    // Stub entry points are inert.
+    assert net_init(local) == 0
+    net_shutdown()
+    assert !net_send_usercmd(local, Cmd.none())
+    assert net_poll(local).is_none()
+    assert net_status_line() == "networking: stub (single-player only)"
+    assert net_stub_line().starts_with("networking: STUB")
+}

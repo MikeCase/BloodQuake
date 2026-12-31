@@ -1,0 +1,280 @@
+// Copyright (C) 1996-1997 Id Software, Inc.
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License
+// as published by the Free Software Foundation; either version 2
+// of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+//
+// See the GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program; if not, write to the Free Software
+// Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+//
+// R7b in-game console: state (scrollback, input line, command history),
+// line editing (ASCII bytes from SDL_TEXTINPUT, backspace, history), and the
+// half-screen overlay drawn with the conchars font. Command dispatch itself
+// lives in play.blood (it needs the game, settings and loop state).
+
+namespace bqengine
+
+/// Scrollback cap (last CONSOLE_MAX_LINES kept).
+pub const CONSOLE_MAX_LINES: u64 = 64
+/// Input history cap.
+pub const CONSOLE_MAX_HISTORY: u64 = 32
+/// Scrollback lines shown on screen at once (the last ones).
+pub const CONSOLE_VISIBLE_LINES: u64 = 8
+
+/// Console state. `hist_pos` indexes `history` for Up/Down; it equals
+/// `history.len()` while the input line is "live" (not browsing history).
+pub struct Console {
+    pub open: bool = false
+    pub input: str = ""
+    pub history: Vec<str> = Vec.new<str>()
+    pub hist_pos: u64 = 0
+    pub lines: Vec<str> = Vec.new<str>()
+    pub commands: u64 = 0
+}
+
+pub fn Console.new() -> Console {
+    Console {}
+}
+
+/// Append a line to the scrollback (drops the oldest past CONSOLE_MAX_LINES).
+pub fn Console.print(mut c: Console, line: str) {
+    if c.lines.len() >= CONSOLE_MAX_LINES {
+        c.lines = c.lines.slice(1, c.lines.len())
+    }
+    c.lines.push(line.clone())
+}
+
+/// Clear the scrollback (`clear` command).
+pub fn Console.clear_lines(mut c: Console) {
+    c.lines.clear()
+}
+
+/// Append one typed byte (ASCII 32..126; UTF-8 continuation bytes and control
+/// bytes are ignored).
+pub fn Console.type_char(mut c: Console, b: u8) {
+    if b < 32 || b >= 127 {
+        return
+    }
+    let one: [u8; 1] = [b]
+    let ch: Option<str> = try {
+        .Some(std.text.from_utf8_slice(one)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    match ch {
+        .Some(s) => {
+            c.input.push(s)
+        }
+        .None => {}
+    }
+}
+
+/// Delete the last input character.
+pub fn Console.backspace(mut c: Console) {
+    let n = c.input.len()
+    if n > 0 {
+        let cut: str = c.input[0..n - 1].clone()
+        c.input = cut
+    }
+}
+
+/// Submit the current input line: trims it, clears the input, appends a
+/// non-empty line to history (skipping an immediate duplicate), echoes `] line`
+/// to the scrollback and returns the trimmed line ("" when empty).
+pub fn Console.submit(mut c: Console) -> str {
+    let raw = c.input.clone()
+    let line = raw.trim().clone()
+    c.input = ""
+    c.hist_pos = c.history.len()
+    if line.len() == 0 {
+        return line
+    }
+    let dup = c.history.len() > 0 && c.history[c.history.len() - 1] == line
+    if !dup {
+        if c.history.len() >= CONSOLE_MAX_HISTORY {
+            c.history = c.history.slice(1, c.history.len())
+        }
+        c.history.push(line.clone())
+    }
+    c.hist_pos = c.history.len()
+    let echo = "] "
+    echo.push(line)
+    c.print(echo)
+    line
+}
+
+/// History recall Up: step back and put that command in the input line.
+pub fn Console.history_prev(mut c: Console) {
+    if c.history.len() > 0 && c.hist_pos > 0 {
+        c.hist_pos -= 1
+        c.input = c.history[c.hist_pos].clone()
+    }
+}
+
+/// History recall Down: step forward; past the newest entry restores "".
+pub fn Console.history_next(mut c: Console) {
+    if c.hist_pos + 1 < c.history.len() {
+        c.hist_pos += 1
+        c.input = c.history[c.hist_pos].clone()
+    } else {
+        c.hist_pos = c.history.len()
+        c.input = ""
+    }
+}
+
+/// Split a console line into (lowercased first token, trimmed rest).
+/// "  GIVE Shells " -> ("give", "Shells"); "god" -> ("god", "").
+pub fn split_command(line: str) -> (str, str) {
+    let t = line.trim()
+    let n = t.len()
+    let i: u64 = 0
+    while i < n {
+        let b = t.byte(i)
+        if b == 32 || b == 9 {
+            break
+        }
+        i += 1
+    }
+    let sp = i
+    let head_raw = t[0..sp]
+    let bytes: Vec<u8> = Vec.with_capacity(sp)
+    for k in 0..head_raw.len() {
+        let b = head_raw.byte(k)
+        if b >= 65 && b <= 90 {
+            bytes.push(b + 32)
+        } else {
+            bytes.push(b)
+        }
+    }
+    let head: Option<str> = try {
+        .Some(std.text.from_utf8(bytes)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    let h = match head {
+        .Some(s) => s
+        .None => ""
+    }
+    let rest = if sp < n {
+        t[sp..n].trim().clone()
+    } else {
+        let e: str = ""
+        e
+    }
+    (h, rest)
+}
+
+/// Draw the console overlay: translucent dark half screen (bottom half),
+/// the last CONSOLE_VISIBLE_LINES scrollback lines, and the input line with
+/// a `]` prompt and a solid cursor block, using the conchars font. `mesh` is a
+/// caller-owned scratch buffer. Called over the frozen game frame.
+pub fn draw_console(font_tex: u32, c: Console, screen_w: i32, screen_h: i32, mut mesh: Vec<f32>) needs { Gl } {
+    let sw = screen_w.to_f32()
+    let sh = screen_h.to_f32()
+    let scale: f32 = 2.0
+    let line_h = 8.0 * scale + 6.0
+    let x0: f32 = 12.0
+    let input_y = sh - 30.0
+    let n = c.lines.len()
+    let start = if n > CONSOLE_VISIBLE_LINES { n - CONSOLE_VISIBLE_LINES } else { 0 }
+    let shown = n - start
+
+    begin_2d_overlay()
+    // Bottom half backdrop (black 72%) + a slightly lighter input bar.
+    draw_solid_quad(-1.0, 0.0, 1.0, -1.0, 0.0, 0.0, 0.0, 0.72)
+    let bar_y0 = 1.0 - (input_y - 4.0) / sh * 2.0
+    draw_solid_quad(-1.0, bar_y0, 1.0, -1.0, 0.10, 0.11, 0.16, 0.55)
+
+    // Cursor block after the input text.
+    let cx = x0 + 8.0 * scale * 2.0 + text_width(c.input, scale) + 2.0
+    let cur_x0 = cx / sw * 2.0 - 1.0
+    let cur_x1 = (cx + 6.0 * scale) / sw * 2.0 - 1.0
+    let cur_y0 = 1.0 - input_y / sh * 2.0
+    let cur_y1 = 1.0 - (input_y + 8.0 * scale) / sh * 2.0
+    draw_solid_quad(cur_x0, cur_y1, cur_x1, cur_y0, 0.85, 0.85, 0.85, 0.85)
+
+    if font_tex != 0 {
+        mesh.clear()
+        let y_first = input_y - line_h * (shown.to_f32() + 1.0)
+        for k in 0..shown {
+            let y = y_first + k.to_f32() * line_h
+            append_text_2d(mut mesh, c.lines[start + k], x0, y, scale, sw, sh)
+        }
+        append_text_2d(mut mesh, "] ", x0, input_y, scale, sw, sh)
+        append_text_2d(mut mesh, c.input, x0 + 8.0 * scale * 2.0, input_y, scale, sw, sh)
+        draw_textured_2d(font_tex, mesh.view_of())
+    }
+    end_2d_overlay()
+}
+
+test "console_edit" {
+    let c = Console.new()
+    assert !c.open && c.input.len() == 0 && c.lines.len() == 0
+    // Typing: ASCII only.
+    let typed = "give shells"
+    for i in 0..typed.len() {
+        c.type_char(typed.byte(i))
+    }
+    c.type_char(200)
+    c.type_char(10)
+    assert c.input == "give shells"
+    // Backspace.
+    c.backspace()
+    assert c.input == "give shell"
+    c.type_char(115)
+    // Submit: echoes "] line", clears input, stores history.
+    let line = c.submit()
+    assert line == "give shells" && c.input.len() == 0
+    assert c.lines.len() == 1 && c.lines[0] == "] give shells"
+    assert c.history.len() == 1 && c.history[0] == "give shells"
+    // Empty submit does nothing.
+    let e = c.submit()
+    assert e.len() == 0 && c.lines.len() == 1 && c.history.len() == 1
+    // Second command, duplicate skipped in history.
+    for i in 0..2u64 {
+        c.type_char(103)
+        c.type_char(111)
+        c.type_char(100)
+        let _ = c.submit()
+    }
+    assert c.history.len() == 2 && c.history[1] == "god"
+    // History recall Up/Down.
+    c.history_prev()
+    assert c.input == "god" && c.hist_pos == 1
+    c.history_prev()
+    assert c.input == "give shells" && c.hist_pos == 0
+    c.history_prev()
+    assert c.input == "give shells" && c.hist_pos == 0
+    c.history_next()
+    assert c.input == "god" && c.hist_pos == 1
+    c.history_next()
+    assert c.input.len() == 0 && c.hist_pos == 2
+    // Scrollback cap keeps the newest lines.
+    for i in 0..(CONSOLE_MAX_LINES + 5) {
+        let s = "line "
+        s.push(std.text.show(i))
+        c.print(s)
+    }
+    assert c.lines.len() == CONSOLE_MAX_LINES
+    assert c.lines[CONSOLE_MAX_LINES - 1] == "line 68"
+    // split_command: lowercase head, trimmed rest.
+    let (h1, r1) = split_command("  GIVE Shells ")
+    assert h1 == "give" && r1 == "Shells"
+    let (h2, r2) = split_command("god")
+    assert h2 == "god" && r2.len() == 0
+    let (h3, r3) = split_command("MAP e1m2")
+    assert h3 == "map" && r3 == "e1m2"
+    let (h4, r4) = split_command("   ")
+    assert h4.len() == 0 && r4.len() == 0
+    // clear
+    c.clear_lines()
+    assert c.lines.len() == 0
+}

@@ -27,8 +27,7 @@ namespace bqengine
 priv const PLAY_FORWARD_SPEED: f32 = 200.0
 priv const PLAY_SIDE_SPEED: f32 = 350.0
 priv const PLAY_UP_SPEED: f32 = 200.0
-/// Mouse look sensitivity in Quake degrees per pixel.
-priv const PLAY_LOOK_DEG_PER_PX: f32 = 0.15
+/// Maximum mouse-look pitch in Quake degrees (base deg/px lives in settings.blood).
 priv const PLAY_MAX_PITCH: f32 = 89.0
 // SDL scancodes 30..37 are the digit keys 1..8 (impulse 1..8).
 priv const PLAY_DIGIT_1: u32 = 30
@@ -46,10 +45,22 @@ priv const ACT_NEW_GAME: u8 = 7
 priv const ACT_START_SKILL: u8 = 8
 priv const ACT_SAVE: u8 = 9
 priv const ACT_LOAD: u8 = 10
+priv const ACT_OPEN_OPTIONS: u8 = 11
+priv const ACT_OPT_BACK: u8 = 12
+priv const ACT_OPT_DEC: u8 = 13
+priv const ACT_OPT_INC: u8 = 14
+priv const ACT_OPT_INVERT: u8 = 15
 
-// SDL scancodes for the quicksave/quickload hotkeys (SDL_scancode.h).
+// SDL scancodes (SDL_scancode.h): Backspace 42, Grave 53, F5 62, F9 66,
+// Right 79, Left 80 (Up 81 / Down 82 / Return 40 / Escape 41 / KP_Enter 88 are
+// in window.blood).
+priv const PLAY_BACKSPACE: u32 = 42
+priv const PLAY_GRAVE: u32 = 53
+priv const PLAY_F3: u32 = 60
 priv const PLAY_F5: u32 = 62
 priv const PLAY_F9: u32 = 66
+priv const PLAY_LEFT: u32 = 80
+priv const PLAY_RIGHT: u32 = 79
 /// Quicksave slot path, relative to the engine's working directory.
 pub const SAVE_PATH: str = "quicksave.bqs"
 
@@ -57,8 +68,13 @@ pub const SAVE_PATH: str = "quicksave.bqs"
 // draw_menu kind), and SCREEN_GAME for active play.
 priv const SCREEN_GAME: u8 = 4
 
-/// Enter action for menu `kind` item `sel`. Pause menu order: 0 Resume,
-/// 1 Save Game, 2 Load Game, 3 Restart Map, 4 Fullscreen, 5 Main Menu, 6 Quit.
+/// Enter action for menu `kind` item `sel`.
+/// Pause: 0 Resume, 1 Save Game, 2 Load Game, 3 Restart Map, 4 Options,
+/// 5 Fullscreen, 6 Main Menu, 7 Quit.
+/// Main: 0 New Game, 1 Options, 2 Fullscreen, 3 Quit.
+/// Options: 0 Mouse Sensitivity (no-op on Enter; Left/Right adjust),
+/// 1 Invert Mouse Y (toggle), 2 Fullscreen, 3 Back.
+/// Skill: the selected skill starts a new game.
 pub fn menu_enter(kind: u8, sel: u64) -> u8 {
     if kind == MENU_PAUSE {
         if sel == 0 {
@@ -70,8 +86,10 @@ pub fn menu_enter(kind: u8, sel: u64) -> u8 {
         } else if sel == 3 {
             ACT_RESTART
         } else if sel == 4 {
-            ACT_FULLSCREEN
+            ACT_OPEN_OPTIONS
         } else if sel == 5 {
+            ACT_FULLSCREEN
+        } else if sel == 6 {
             ACT_MAIN_MENU
         } else {
             ACT_QUIT
@@ -80,9 +98,21 @@ pub fn menu_enter(kind: u8, sel: u64) -> u8 {
         if sel == 0 {
             ACT_NEW_GAME
         } else if sel == 1 {
+            ACT_OPEN_OPTIONS
+        } else if sel == 2 {
             ACT_FULLSCREEN
         } else {
             ACT_QUIT
+        }
+    } else if kind == MENU_OPTIONS {
+        if sel == 1 {
+            ACT_OPT_INVERT
+        } else if sel == 2 {
+            ACT_FULLSCREEN
+        } else if sel == 3 {
+            ACT_OPT_BACK
+        } else {
+            ACT_NONE
         }
     } else {
         ACT_START_SKILL
@@ -573,6 +603,8 @@ priv fn menu_open_text(screen: u8) -> str {
         "pause"
     } else if screen == MENU_MAIN {
         "main"
+    } else if screen == MENU_OPTIONS {
+        "options"
     } else {
         "skill"
     }
@@ -581,7 +613,7 @@ priv fn menu_open_text(screen: u8) -> str {
 /// Write `bqgame.Game.save_bytes(game)` to `quicksave.bqs` in the engine's
 /// working directory; prints `save: wrote quicksave.bqs (N bytes)` or a failure
 /// line (a failed write never aborts the loop).
-priv fn do_save(game: bqgame.Game, mut out: std.bytes.Bytes) needs { std.sys.Fs } {
+priv fn do_save(game: bqgame.Game, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
     let data = bqgame.Game.save_bytes(game)
     let n = data.len()
     let ok = try {
@@ -595,6 +627,26 @@ priv fn do_save(game: bqgame.Game, mut out: std.bytes.Bytes) needs { std.sys.Fs 
     } else {
         out.push_str("save: failed to write quicksave.bqs (${n} bytes)\n")
     }
+    ok
+}
+
+/// Print one console scrollback line and mirror it to the run log as
+/// `console: <text>`.
+priv fn console_out(mut c: Console, mut out: std.bytes.Bytes, text: str) {
+    c.print(text)
+    out.push_str("console: ")
+    out.push_str(text)
+    out.push_byte('\n')
+}
+
+/// Persist settings after a change and log `settings: <line> (saved=ok|fail)`.
+priv fn settings_changed(s: Settings, mut out: std.bytes.Bytes) needs { std.sys.Fs } {
+    let ok = save_settings(s)
+    out.push_str("settings: ")
+    out.push_str(settings_line(s))
+    out.push_str(" (saved=")
+    out.push_str(bool_text(ok))
+    out.push_str(")\n")
 }
 
 /// Read `quicksave.bqs` and rebuild the game with `bqgame.load_game_saved`.
@@ -741,6 +793,17 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
     } else {
         out.push_str("audio: opened freq=${audio.freq} channels=${audio.channels} format=${audio.format} samples=${audio.samples}\n")
     }
+    let audio_label = if opts.mute {
+        "muted"
+    } else if audio_on {
+        "on"
+    } else if audio.device != 0 {
+        "format-mismatch"
+    } else {
+        "unavailable"
+    }
+    let gl_version_text = gl_string(GL_VERSION)
+    let gl_renderer_text = gl_string(GL_RENDERER)
     let mixer = SoundMixer.new(if audio_on { audio.freq.to_u32() } else { AUDIO_FREQ.to_u32() })
     let mix_buf: Vec<i16> = Vec.with_capacity(SOUND_MAX_FRAMES_PER_TICK * 2)
     let mix_frac: f32 = 0.0
@@ -808,10 +871,40 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
     let log_seen: u64 = 0
     log_seen = drain_logs(mut out, log_seen, game.srv.log.view_of())
 
-    // Screen state: SCREEN_GAME, or a MENU_* kind (pause / main / skill).
-    // Interactive runs start at the main menu; scripted/--frames runs start in
-    // game unless --main-menu forces the menu.
-    let start_in_menu = opts.main_menu || (opts.frames == 0 && opts.play_input.len() == 0 && opts.menu_at == 0)
+    // Settings (mouse sensitivity + invert) from bloodquake.cfg in the cwd;
+    // missing/invalid file means defaults. Console state + --console-cmd queue.
+    let had_cfg = std.sys.Fs.exists(SETTINGS_PATH) ?? false
+    let settings = load_settings()
+    let cfg_src = if had_cfg { "bloodquake.cfg" } else { "defaults" }
+    out.push_str("settings: ${settings_line(settings)} ($cfg_src)\n")
+    let console = Console.new()
+    let console_exec: str = ""
+    let console_queue: Vec<str> = []
+    if opts.console_cmd.len() > 0 {
+        let cparts = opts.console_cmd.split(",")
+        for i in 0..cparts.len() {
+            let cp: str = cparts[i].trim().clone()
+            if cp.len() > 0 {
+                console_queue.push(cp)
+            }
+        }
+        out.push_str("debug: --console-cmd runs ${console_queue.len()} command(s) from frame 2\n")
+    }
+    let console_pos: u64 = 0
+    let console_swallow_text = false
+    let options_back: u8 = MENU_MAIN
+    // Debug overlay (F3 cycles off/compact/full; --debug-overlay starts compact),
+    // smoothed frame perf breakdown, latched glGetError for the summary, and the
+    // last sampled audio queue size for the audio row.
+    let overlay_page: u8 = if opts.debug_overlay { OVERLAY_COMPACT } else { OVERLAY_OFF }
+    let perf = PerfStats.new()
+    let gl_err_latched: u32 = 0
+    let queued_now: u64 = 0
+
+    // Screen state: SCREEN_GAME, or a MENU_* kind (pause / main / skill /
+    // options). Interactive runs start at the main menu; scripted/--frames
+    // runs start in game unless --main-menu forces the menu.
+    let start_in_menu = opts.main_menu || (opts.frames == 0 && opts.play_input.len() == 0 && opts.menu_at == 0 && opts.console_cmd.len() == 0)
     let screen: u8 = if start_in_menu { MENU_MAIN } else { SCREEN_GAME }
     let menu_sel: u64 = 0
     let menu_mesh = Vec.with_capacity(4096)
@@ -855,10 +948,16 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
     let fx_demo_done = false
 
     while running && !frame_done(presented, opts.frames) {
+        let frame_t0 = std.perf.now_ns()
+        let step_ns: u64 = 0
+        let snap_ns: u64 = 0
+        let draw_ns: u64 = 0
+        let swap_ns: u64 = 0
         mouse_dx = 0.0
         mouse_dy = 0.0
         bob = 0.0
         let pending: u8 = ACT_NONE
+        let console_want_close = false
 
         // Debug hook: open the pause menu at frame N while playing.
         if opts.menu_at > 0 && presented == opts.menu_at && screen == SCREEN_GAME {
@@ -874,6 +973,28 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
             let kind = event_u32(event, 0)
             if kind == SDL_QUIT {
                 running = false
+            } else if kind == SDL_TEXTINPUT {
+                // UTF-8 text bytes at SDL_TextInputEvent.text (byte 12..44):
+                // only the console consumes typed characters. SDL also emits a
+                // TEXTINPUT for the ` / ~ key that opened the console; swallow
+                // that first one when it is a grave/tilde.
+                if console.open {
+                    let b0 = event.bytes[12]
+                    let b1 = event.bytes[13]
+                    let open_grave = console_swallow_text && (b0 == 96 || b0 == 126) && b1 == 0
+                    console_swallow_text = false
+                    if !open_grave {
+                        let ti: u64 = 12
+                        while ti < 44 {
+                            let b = event.bytes[ti]
+                            if b == 0 {
+                                break
+                            }
+                            console.type_char(b)
+                            ti += 1
+                        }
+                    }
+                }
             } else if kind == SDL_KEYDOWN || kind == SDL_KEYUP {
                 let down = kind == SDL_KEYDOWN
                 let repeat = event.bytes[13] != 0
@@ -881,9 +1002,43 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
                 if event_is_fullscreen_toggle(kind, event) {
                     // F11 / Alt+Enter toggles fullscreen in every screen.
                     pending = ACT_FULLSCREEN
+                } else if down && !repeat && sc == PLAY_F3 {
+                    // F3 cycles the debug overlay in every screen (play, pause,
+                    // options, console); it is never a gameplay key.
+                    overlay_page = overlay_cycle(overlay_page)
+                } else if console.open {
+                    // Console input: grave/Esc close, Enter runs, Backspace edits,
+                    // Up/Down recall history; characters arrive via SDL_TEXTINPUT.
+                    if down && !repeat && (sc == PLAY_GRAVE || sc == SDL_SCANCODE_ESCAPE) {
+                        console_want_close = true
+                    } else if down && sc == PLAY_BACKSPACE {
+                        console.backspace()
+                    } else if down && !repeat && (sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER) {
+                        let submitted = console.submit()
+                        if submitted.len() > 0 {
+                            console_exec = submitted
+                        }
+                    } else if down && !repeat && sc == SDL_SCANCODE_UP {
+                        console.history_prev()
+                    } else if down && !repeat && sc == SDL_SCANCODE_DOWN {
+                        console.history_next()
+                    }
                 } else if screen == SCREEN_GAME {
-                    // Playing: Esc pauses instead of quitting.
-                    if down && !repeat && sc == SDL_SCANCODE_ESCAPE {
+                    // Playing: ` / ~ opens the console; Esc pauses.
+                    if down && !repeat && sc == PLAY_GRAVE {
+                        console.open = true
+                        console.input = ""
+                        console.hist_pos = console.history.len()
+                        console_swallow_text = true
+                        Sdl.start_text_input()
+                        keys = PlayKeys {}
+                        pending_impulse = 0
+                        Sdl.set_relative_mouse_mode(0)
+                        out.push_str("console: [open]\n")
+                        if console.lines.len() == 0 {
+                            console_out(mut console, mut out, "BloodQuake console - type 'help' for commands")
+                        }
+                    } else if down && !repeat && sc == SDL_SCANCODE_ESCAPE {
                         screen = MENU_PAUSE
                         menu_sel = 0
                         keys = PlayKeys {}
@@ -909,7 +1064,8 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
                         pending_impulse = (sc - (PLAY_DIGIT_1 - 1)).to_u8()
                     }
                 } else {
-                    // Menu screen (pause / main / skill): Up/Down/Enter/Esc.
+                    // Menu screen (pause / main / skill / options): Up/Down,
+                    // Enter, Esc; Options also Left/Right adjust values.
                     let count = menu_count(screen)
                     if down && !repeat && sc == SDL_SCANCODE_UP {
                         menu_sel = menu_move(menu_sel, -1, count)
@@ -920,24 +1076,37 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
                             pending = ACT_RESUME
                         } else if screen == MENU_SKILL {
                             pending = ACT_BACK_MAIN
+                        } else if screen == MENU_OPTIONS {
+                            pending = ACT_OPT_BACK
                         }
+                    } else if down && !repeat && screen == MENU_OPTIONS && sc == PLAY_LEFT {
+                        pending = ACT_OPT_DEC
+                    } else if down && !repeat && screen == MENU_OPTIONS && sc == PLAY_RIGHT {
+                        pending = ACT_OPT_INC
                     } else if down && !repeat && (sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER) {
                         pending = menu_enter(screen, menu_sel)
                     }
                 }
             } else if kind == SDL_MOUSEBUTTONDOWN || kind == SDL_MOUSEBUTTONUP {
                 // SDL_MouseButtonEvent: button at byte 16 (SDL_BUTTON_LEFT = 1).
-                if screen == SCREEN_GAME && event.bytes[16] == 1 {
+                if screen == SCREEN_GAME && !console.open && event.bytes[16] == 1 {
                     keys.attack = kind == SDL_MOUSEBUTTONDOWN
                 }
             } else if kind == SDL_MOUSEMOTION {
                 // SDL_MouseMotionEvent: xrel at byte 28, yrel at byte 32 (Sint32).
                 // Ignore the startup warp, menus, non-playing screens.
-                if !first_frame && screen == SCREEN_GAME {
+                if !first_frame && screen == SCREEN_GAME && !console.open {
                     mouse_dx += event_u32(event, 28).to_i32().to_f32()
                     mouse_dy += event_u32(event, 32).to_i32().to_f32()
                 }
             }
+        }
+
+        // `--console-cmd`: run one queued command per frame from frame 2.
+        if console_pos < console_queue.len() && screen == SCREEN_GAME && presented >= 2 && !console.open {
+            let cq = console_queue[console_pos]
+            console_exec = cq.clone()
+            console_pos += 1
         }
 
         // Debug hooks: save/load at a frame number (same actions as F5 / F9).
@@ -946,6 +1115,92 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
         }
         if opts.load_at > 0 && presented == opts.load_at && screen == SCREEN_GAME {
             pending = ACT_LOAD
+        }
+
+        // Console command execution: interactive console Enter or --console-cmd.
+        // Engine commands first, everything else goes to bqgame.Game.console_command.
+        if console_exec.len() > 0 {
+            let cline = console_exec.clone()
+            console_exec = ""
+            let (head, rest) = split_command(cline)
+            console.commands += 1
+            out.push_str("console: > $cline\n")
+            if head == "map" {
+                if rest.len() > 0 {
+                    let nl = bqgame.level_name_for(rest)
+                    game.srv.pending_changelevel = .Some(nl.clone())
+                    console_out(mut console, mut out, "changing map to $nl")
+                    if console.open {
+                        console_want_close = true
+                    }
+                } else {
+                    console_out(mut console, mut out, "usage: map <name>   e.g. map e1m2")
+                }
+            } else if head == "restart" {
+                game.srv.pending_changelevel = .Some(level.clone())
+                console_out(mut console, mut out, "restarting $level")
+                if console.open {
+                    console_want_close = true
+                }
+            } else if head == "quit" || head == "exit" {
+                pending = ACT_QUIT
+            } else if head == "fullscreen" {
+                pending = ACT_FULLSCREEN
+            } else if head == "save" {
+                pending = ACT_SAVE
+            } else if head == "load" {
+                pending = ACT_LOAD
+            } else if head == "sensitivity" || head == "m_sensitivity" {
+                if rest.len() == 0 {
+                    console_out(mut console, mut out, "sensitivity = ${fmt_sens(settings.sens)}   usage: sensitivity <0.05..2.0>")
+                } else {
+                    let v_opt: Option<f32> = try {
+                        .Some(std.num.parse_f64(rest)?.to_f32())
+                    } catch {
+                        std.Malformed { .. } => .None
+                    }
+                    match v_opt {
+                        .Some(v) => {
+                            settings.sens = clamp_sens(v)
+                            settings_changed(settings, mut out)
+                            console_out(mut console, mut out, "sensitivity = ${fmt_sens(settings.sens)}")
+                        }
+                        .None => {
+                            console_out(mut console, mut out, "usage: sensitivity <0.05..2.0>")
+                        }
+                    }
+                }
+            } else if head == "invertmouse" || head == "invert" {
+                settings.invert = !settings.invert
+                settings_changed(settings, mut out)
+                console_out(mut console, mut out, "invertmouse = ${invert_label(settings.invert)}")
+            } else if head == "clear" {
+                console.clear_lines()
+            } else if head == "help" || head == "cmdlist" {
+                console_out(mut console, mut out, "engine: map <name>, restart, save, load, quit, fullscreen")
+                console_out(mut console, mut out, "        sensitivity <v>, invertmouse, clear")
+                console_out(mut console, mut out, "game: god, notarget, noclip, kill, give <item>, impulse <n>")
+            } else if head.len() > 0 {
+                let msg = game.console_command(cline)
+                if msg.len() > 0 {
+                    console_out(mut console, mut out, msg)
+                } else {
+                    out.push_str("console: <no output>\n")
+                }
+            }
+        }
+
+        // Close the console (grave/Esc, or a map/restart command): re-capture
+        // the mouse and drop the synthetic warp event, like resuming a menu.
+        if console_want_close && console.open {
+            console.open = false
+            console.input = ""
+            Sdl.stop_text_input()
+            keys = PlayKeys {}
+            grab_mouse()
+            first_frame = true
+            last_ms = Sdl.get_ticks64()
+            out.push_str("console: [close]\n")
         }
 
         // Resolve a deferred menu action.
@@ -987,7 +1242,12 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
             screen = SCREEN_GAME
             out.push_str("play: new game skill=${cur_skill} ($level)\n")
         } else if pending == ACT_SAVE {
-            do_save(game, mut out)
+            let saved_ok = do_save(game, mut out)
+            if saved_ok {
+                console.print("saved quicksave.bqs")
+            } else {
+                console.print("save failed (see log)")
+            }
             out.push_str("save: at frame ${presented} view x=${snap.view.origin[0]} y=${snap.view.origin[1]} z=${snap.view.origin[2]} angles=(${snap.view.angles[0]}, ${snap.view.angles[1]}, 0)\n")
         } else if pending == ACT_LOAD {
             match do_load(opts.target, level, cur_skill, mut out) {
@@ -1006,14 +1266,47 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
                     keys = PlayKeys {}
                     pending_impulse = 0
                     menu_sel = 0
+                    if console.open {
+                        console.open = false
+                        Sdl.stop_text_input()
+                    }
+                    console.print("loaded quicksave.bqs")
                     last_ms = Sdl.get_ticks64()
                     grab_mouse()
                     first_frame = true
                     screen = SCREEN_GAME
                     out.push_str("load: view x=${snap.view.origin[0]} y=${snap.view.origin[1]} z=${snap.view.origin[2]} health=${snap.health} ammo=${snap.currentammo} time=${snap.time}\n")
                 }
-                .None => {}
+                .None => {
+                    console.print("load failed (no valid quicksave.bqs)")
+                }
             }
+        } else if pending == ACT_OPEN_OPTIONS {
+            options_back = screen
+            screen = MENU_OPTIONS
+            menu_sel = 0
+        } else if pending == ACT_OPT_BACK {
+            screen = options_back
+            menu_sel = 0
+        } else if pending == ACT_OPT_DEC {
+            if menu_sel == 0 {
+                settings.sens = clamp_sens(settings.sens - SENS_STEP)
+                settings_changed(settings, mut out)
+            } else if menu_sel == 1 {
+                settings.invert = !settings.invert
+                settings_changed(settings, mut out)
+            }
+        } else if pending == ACT_OPT_INC {
+            if menu_sel == 0 {
+                settings.sens = clamp_sens(settings.sens + SENS_STEP)
+                settings_changed(settings, mut out)
+            } else if menu_sel == 1 {
+                settings.invert = !settings.invert
+                settings_changed(settings, mut out)
+            }
+        } else if pending == ACT_OPT_INVERT {
+            settings.invert = !settings.invert
+            settings_changed(settings, mut out)
         } else if pending == ACT_RESTART {
             clear_play_textures(mut pr)
             game = bqgame.load_game_skill(opts.target, level, cur_skill)?
@@ -1064,17 +1357,23 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
         let dt = std.f32.clamp(raw_dt, 0.001, 0.1)
         last_ms = now_ms
 
-        if screen == SCREEN_GAME {
+        if screen == SCREEN_GAME && !console.open {
             // Mouse look in Quake convention: mouse up (dy < 0) looks up
-            // (pitch decreases); mouse right (dx > 0) turns right (yaw decreases).
-            view_angles[0] = std.f32.clamp(view_angles[0] + mouse_dy * PLAY_LOOK_DEG_PER_PX, -PLAY_MAX_PITCH, PLAY_MAX_PITCH)
-            view_angles[1] -= mouse_dx * PLAY_LOOK_DEG_PER_PX
+            // (pitch decreases); mouse right (dx > 0) turns right (yaw
+            // decreases). Settings scale the base 0.15 deg/px and can invert Y.
+            let (d_pitch, d_yaw) = look_delta(settings, mouse_dx, mouse_dy)
+            view_angles[0] = std.f32.clamp(view_angles[0] + d_pitch, -PLAY_MAX_PITCH, PLAY_MAX_PITCH)
+            view_angles[1] += d_yaw
 
             let cmd = build_play_cmd(keys, script, presented, view_angles, pending_impulse)
             pending_impulse = 0
+            let t_step0 = std.perf.now_ns()
             game.step(dt, cmd)
+            let t_step1 = std.perf.now_ns()
+            step_ns = t_step1 - t_step0
             game.fill_snapshot(mut snap)
             log_seen = drain_logs(mut out, log_seen, game.srv.log.view_of())
+            snap_ns = std.perf.now_ns() - t_step1
 
             // Camera feel: V_CalcBob from snapshot horizontal speed, only while
             // on the ground; shot punch (server punchangle) shows up in
@@ -1107,6 +1406,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
                 mixer.play_events(game.srv.sounds.view_of(), game.srv.sound_data.view_of(), snap.view.origin, snap.view.angles[1])
                 if audio_on {
                     let queued = Sdl.get_queued_audio_size(audio.device).to_u64()
+                    queued_now = queued
                     let limit = audio.freq.to_u64() * 4 * SOUND_MAX_QUEUE_MS / 1000
                     if queued <= limit {
                         mix_frac += dt * audio.freq.to_f32()
@@ -1166,6 +1466,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
         // Quake pitch positive looks down; Camera.pitch positive looks up. Roll
         // is not applied to the camera.
         let camera = Camera.at(snap.view.origin[0], snap.view.origin[1], snap.view.origin[2] + bob, snap.view.angles[1] * DEG_TO_RAD, -snap.view.angles[0] * DEG_TO_RAD)
+        let t_draw0 = std.perf.now_ns()
         Gl.clear_color(0.05, 0.06, 0.09, 1.0)
         begin_frame_3d(camera, screen_w, screen_h)
         Gl.clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
@@ -1180,9 +1481,106 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
             draw_hud(hud, snap.health, snap.armor, snap.currentammo, screen_w, screen_h)
         }
         if screen != SCREEN_GAME {
-            draw_menu(hud.font_tex, screen, menu_sel, screen_w, screen_h, mut menu_mesh)
+            draw_menu(hud.font_tex, screen, menu_sel, screen_w, screen_h, settings.sens, settings.invert, mut menu_mesh)
         }
+        if console.open {
+            draw_console(hud.font_tex, console, screen_w, screen_h, mut menu_mesh)
+        }
+        if overlay_page != OVERLAY_OFF {
+            // Poll glGetError while the overlay is visible and latch the first
+            // nonzero value so the end-of-run summary still reports it.
+            let ge = Gl.get_error()
+            if ge != 0 && gl_err_latched == 0 {
+                gl_err_latched = ge
+            }
+            let (pb, pbsp, pal, psp, pph) = snapshot_counts(game.srv.models, snap.entities.view_of())
+            let vmf: u32 = match snap.viewmodel {
+                .Some(v) => v.frame
+                .None => 0
+            }
+            let info = DebugInfo {
+                fps: perf.fps
+                fps_instant: perf.fps_instant
+                frame_ms: perf.frame_ms
+                step_us: perf.step_us
+                snap_us: perf.snap_us
+                draw_us: perf.draw_us
+                swap_us: perf.swap_us
+                other_us: perf.other_us
+                vsync: opts.vsync
+                drawable_w: screen_w
+                drawable_h: screen_h
+                fullscreen: window_is_fullscreen(window)
+                px: snap.view.origin[0]
+                py: snap.view.origin[1]
+                pz: snap.view.origin[2]
+                pitch: snap.view.angles[0]
+                yaw: snap.view.angles[1]
+                speed: snap.speed
+                onground: snap.onground
+                health: snap.health
+                armor: snap.armor
+                ammo: snap.currentammo
+                weapon: snap.weapon
+                weaponframe: snap.weaponframe
+                vm_frame: vmf
+                map: level.clone()
+                skill: cur_skill
+                time: game.srv.time
+                faulted: game.srv.faulted
+                qc_errors: game.srv.stats.qc_errors
+                stat_frames: game.srv.stats.frames
+                qc_calls: game.srv.stats.qc_calls
+                thinks: game.srv.stats.thinks
+                touches: game.srv.stats.touches
+                impacts: game.srv.stats.impacts
+                ent_brush: pb
+                ent_bsp: pbsp
+                ent_alias: pal
+                ent_sprite: psp
+                ent_ph: pph
+                ent_total: snap.entities.len()
+                drawn_brush: pr.entity_brush
+                drawn_bsp: pr.entity_bsp
+                drawn_alias: pr.entity_alias
+                drawn_sprite: pr.entity_sprite
+                drawn_ph: pr.entity_placeholder
+                edicts: game.vm.num_edicts
+                models: game.srv.models.count()
+                model_version: game.srv.models.version()
+                world_textures: wstats.textures
+                world_batches: wstats.batches
+                world_verts: wstats.vertices
+                world_tris: wstats.triangles
+                scene_textures: scene.texture_ids.len()
+                fx_alive: fx.particles.len() + fx.beams.len()
+                fx_max: fx.max_alive
+                fx_tempents: fx.tempents
+                fx_particles: fx.particle_events
+                fx_beams: fx.beams_spawned
+                fx_spawned: fx.spawned
+                fx_dropped: fx.dropped
+                gl_error: gl_err_latched
+                gl_version: gl_version_text.clone()
+                gl_renderer: gl_renderer_text.clone()
+                audio_state: audio_label.clone()
+                audio_voices: mixer.voices_active
+                audio_events: mixer.events
+                audio_started: mixer.started
+                audio_decoded: mixer.decoded_ok
+                audio_queued: queued_now
+                screen: menu_open_text(screen)
+                console_open: console.open
+                sens: settings.sens
+                invert: settings.invert
+            }
+            draw_debug_overlay(hud.font_tex, overlay_page, info, screen_w, screen_h, mut menu_mesh)
+        }
+        let t_draw1 = std.perf.now_ns()
+        draw_ns = t_draw1 - t_draw0
         Sdl.gl_swap_window(window)
+        swap_ns = std.perf.now_ns() - t_draw1
+        perf.sample(std.perf.now_ns() - frame_t0, step_ns, snap_ns, draw_ns, swap_ns)
         presented += 1
         first_frame = false
     }
@@ -1196,16 +1594,11 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
     out.push_str("play drawn: last-frame brush=${pr.entity_brush} bsp=${pr.entity_bsp} alias=${pr.entity_alias} sprite=${pr.entity_sprite} placeholder=${pr.entity_placeholder} warnings=${pr.warnings}\n")
     out.push_str("fx: tempents=${fx.tempents} particle_events=${fx.particle_events} spawned=${fx.spawned} dropped=${fx.dropped} max_alive=${fx.max_alive} beams=${fx.beams_spawned} alive_end=${fx.particles.len()}\n")
     out.push_str("play feel: bob_max=${bob_max} pitch_min=${pitch_min} pitch_max=${pitch_max} bob_time=${bob_time}\n")
-    let audio_label = if opts.mute {
-        "muted"
-    } else if audio_on {
-        "on"
-    } else if audio.device != 0 {
-        "format-mismatch"
-    } else {
-        "unavailable"
-    }
+    out.push_str("perf: fps=${fmt1(perf.fps)} frame_ms=${fmt2(perf.frame_ms)} game_us=${fmt0(perf.step_us)} snap_us=${fmt0(perf.snap_us)} draw_us=${fmt0(perf.draw_us)} swap_us=${fmt0(perf.swap_us)} other_us=${fmt0(perf.other_us)}\n")
     out.push_str("sound: events=${mixer.events} started=${mixer.started} voices_active=${mixer.voices_active} decoded=${mixer.decoded_ok} failed=${mixer.decoded_fail} decoded_bytes=${mixer.decoded_bytes} mixed_frames=${mixer.mixed_frames} queued_bytes=$queued_bytes audio=$audio_label\n")
+    out.push_str("console: commands=${console.commands} history=${console.history.len()} lines=${console.lines.len()} open=${bool_text(console.open)}\n")
+    let final_saved = save_settings(settings)
+    out.push_str("settings end: ${settings_line(settings)} (saved=${bool_text(final_saved)})\n")
 
     let tex_count = scene.texture_ids.len()
     for ti in 0..tex_count {
@@ -1218,10 +1611,12 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
     for ti in 0..hud_ids.len() {
         delete_texture(hud_ids[ti])
     }
+    let end_gl_err = Gl.get_error()
+    let gl_err_final = if end_gl_err != 0 { end_gl_err } else { gl_err_latched }
     LoopStats {
         presented
         elapsed_ms: Sdl.get_ticks64() - start_ms
-        gl_error: Gl.get_error()
+        gl_error: gl_err_final
         relative_mouse
     }
 }
