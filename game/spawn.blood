@@ -615,6 +615,12 @@ pub fn fill_snapshot(vm: q1qc.Vm, srv: Server, mut out: Snapshot) {
     out.speed = std.f32.sqrt(vel.x * vel.x + vel.y * vel.y)
     let pflags = (vm.get_edict_float(pe, f.flags) ?? 0.0).to_i32_sat()
     out.onground = (pflags & q1fs.FL_ONGROUND) != 0
+    // Status indicators: god mode flag + timed powerups (finished > sv.time).
+    out.godmode = (pflags & q1fs.FL_GODMODE) != 0
+    out.biosuit = (vm.get_edict_float(pe, f.radsuit_finished) ?? 0.0) > srv.time
+    out.quad = (vm.get_edict_float(pe, f.super_damage_finished) ?? 0.0) > srv.time
+    out.invuln = (vm.get_edict_float(pe, f.invincible_finished) ?? 0.0) > srv.time
+    out.invis = (vm.get_edict_float(pe, f.invisible_finished) ?? 0.0) > srv.time
 
     let wm_ofs = vm.get_edict_string_ofs(pe, f.weaponmodel) ?? 0
     if wm_ofs != 0 {

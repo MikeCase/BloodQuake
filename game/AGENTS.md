@@ -18,10 +18,12 @@ Wave 6: engine console gameplay commands (`Game.console_command`): god/notarget/
 give/impulse (WinQuake host_cmd.c).
 Wave 7: engine view support — `Server.lightstyles` (64 style strings from `HostOps.lightstyle`)
 and `Snapshot.velocity` (player velocity vector for V_CalcRoll).
+Wave 8: player status indicators on Snapshot (`godmode`, `biosuit`, `quad`, `invuln`, `invis`)
+for engine screen tints; four powerup timer fields added to `Fields`.
 
 | File | What |
 |---|---|
-| `fields.blood` | `Fields` (77 entvars offsets), `G` (globals incl. `force_retouch`, `parm1..16`), `Funcs`, `FieldsError`, typed offset accessors, `bq_vec`/`bq_parse_f32` |
+| `fields.blood` | `Fields` (81 entvars offsets incl. the 4 powerup timers), `G` (globals incl. `force_retouch`, `parm1..16`), `Funcs`, `FieldsError`, typed offset accessors, `bq_vec`/`bq_parse_f32` |
 | `entity.blood` | tolerant edict/global accessors, `bq_exec` (catch VmError), `refresh_brush_entities` (rebuilds brushes + entity boxes), `bq_sync_brush`/`bq_sync_box`, `bq_link_edict`/`bq_unlink_edict`, `bq_sv_move` (= `q1fs.sv_move_with_boxes` over world + brushes + `Server.entity_boxes`), `bq_point_contents`, `bq_test_entity_position`, `bq_touch_links`, `bq_impact`, `bq_emit_sound`, `bq_anglemod` |
 | `phys.blood` | `bq_movevars`, PlayerState read/write, velocity/water/stuck checks, `bq_push_entity`, `bq_fly_move`, `bq_walk_move`, CheckBottom/DropToFloor, `bq_movestep`/`bq_step_direction`/`bq_changeyaw`/`bq_new_chase_dir`/`bq_movetogoal`, `bq_aim` (exact PF_aim now that boxes are hit), `bq_checkclient`, `bq_run_think`, `bq_physics_*`, `bq_sv_physics`, `bq_apply_cmd`, `bq_client_think` |
 | `frame.blood` | **`Game.step(mut g: Game, dt: f32, cmd: Cmd)`** — frozen engine entry point; clears sounds/unresolved/tempents/particles + write buffers at step start |
@@ -29,7 +31,7 @@ and `Snapshot.velocity` (player velocity vector for V_CalcRoll).
 | `spawn.blood` | `Game`, `EntLexer`, ED_LoadFromFile/ParseEdict `load_entities`, `spawn_player`, `load_game`, `fill_snapshot`/`Game.fill_snapshot` |
 | `save.blood` | `SaveError`, `SaveData`, `parse_save`, `Game.save_bytes`, `load_game_saved` |
 | `console.blood` | **`Game.console_command(mut g: Game, cmd: str) -> str`** — god/notarget/noclip/kill/give/impulse |
-| `snapshot.blood` | `RenderEntity`, `ViewState`, `Cmd`, `Snapshot` (+ Wave 4 `armor`/`items`/`weaponframe`, Wave 5 `speed`/`onground`, Wave 7 `velocity`), `SoundEvent`, `TempEffect`, `TempEnt`, `Particle` |
+| `snapshot.blood` | `RenderEntity`, `ViewState`, `Cmd`, `Snapshot` (+ Wave 4 `armor`/`items`/`weaponframe`, Wave 5 `speed`/`onground`, Wave 7 `velocity`, Wave 8 `godmode`/`biosuit`/`quad`/`invuln`/`invis`), `SoundEvent`, `TempEffect`, `TempEnt`, `Particle` |
 | `boot_tests.blood` | cvars + lexer/parser; real e1m1 boot (dir + single-PAK + snapshot/trace) |
 | `ui_tests.blood` | sounds/sound_data/fire events, HUD fields, BspModel pickups + logs, skill, changelevel, pickup touch, monster/weapon frames |
 | `fx_tests.blood` | particles (QC SpawnBlood + hitscan blood), tempent decoder (all TE_* shapes, other SVC_*, per-step clear), real TE_GUNSHOT + spawn_tfog TE_TELEPORT, snapshot speed/onground, save/load roundtrip + resume determinism + error cases |
@@ -55,6 +57,7 @@ game.srv.tempents                                  // per-step TempEnts (SVC_TEM
 game.srv.particles                                 // per-step Particles (PF_particle)
 snap.speed / snap.onground                         // player horizontal speed + FL_ONGROUND
 snap.velocity                                      // [f32;3] player velocity (V_CalcRoll)
+snap.godmode / biosuit / quad / invuln / invis     // Wave 8 status flags + powerup timers
 game.srv.lightstyles[i]                            // 64 light style strings ("" = unset)
 game.srv.lightstyle_value(i)                       // same, cloned ("" past end)
 game.srv.take_pending_changelevel()                // Option<str> map name, clears
@@ -264,6 +267,18 @@ privileged client here).
   copies it next to `speed` (`speed` is still `sqrt(vel.x^2 + vel.y^2)`). Engine V_CalcRoll:
   `velocity . view_right * cl_rollangle` etc.
 
+## Status indicators (Wave 8)
+
+- `Fields` gains `invincible_finished`, `invisible_finished`, `super_damage_finished`,
+  `radsuit_finished` (resolved from the retail progs.dat fielddefs; offsets 126..129 in
+  id1 progs.dat; `Fields.resolve` fails MissingField if a progs lacks them).
+- `Snapshot` gains `godmode: bool` (`player.flags & FL_GODMODE != 0`), `biosuit` (
+  `radsuit_finished > srv.time`), `quad` (`super_damage_finished > srv.time`), `invuln` (
+  `invincible_finished > srv.time`), `invis` (`invisible_finished > srv.time`).
+  `Snapshot.empty()` sets all five false; `fill_snapshot` reads the player edict fields
+  (missing fields -> 0.0 -> false). No player -> all false. `srv.time` is the server time
+  at the end of the last `Game.step` (1.0 at boot).
+
 ## HostOps (all implemented; `mut v: Vm` where q1qc passes it)
 
 | Callback | Behaviour |
@@ -404,6 +419,12 @@ privileged client here).
   213.33333 (z negative: stepping down the spawn corridor); release 30 frames on the ramp
   -> `(0,6.2745166,-1.5686531)` slow slide, still == edict; short walk (3 frames) on the
   flat spawn floor -> `(0,170.66669,0)` then 60 idle frames -> `(0,0,0)`, speed 0.
+- **Status indicators (Wave 8)**: e1m1 boot: all five false; `console_command("god")` ->
+  godmode true (only it), again -> false. Powerup timers (field = `srv.time + 30`) ->
+  matching flag true, other three false, still true after 1 step; `srv.time + 0.5` -> true;
+  after 20 idle steps (0.667 s) -> false (expiry via `Game.step`): biosuit at t=1.87, quad
+  2.57, invuln 3.27, invis 3.97; qc_errors 0. Field offsets: invincible_finished 126,
+  invisible_finished 127, super_damage_finished 128, radsuit_finished 129.
 - Pilot box tests: 8 tests cover all six faces, min/max edge asymmetry, diagonal corner,
   misses, startsolid both/inside-out, zero length, Minkowski expansion (`PLAYER_MINS/MAXS`
   floor hit z 24+eps), two-box nearest, passent, NOMONSTERS (boxes skipped, brushes still
@@ -496,6 +517,11 @@ privileged client here).
   padding loop in `lightstyle` -> `while_push_grow` lint); style >= 64 is only counted/fx
   logged. Nothing else interprets the strings (engine's `R_AnimateLight`). `Snapshot.velocity`
   is the raw edict velocity (no interpolation, same values as edict `velocity` at frame end).
+- **Wave 8 notes**: status flags are pure reads of the player edict + `srv.time` in
+  `fill_snapshot` (no QC calls); `> srv.time` strict, so `finished == time` is already off.
+  No engine-side tint here — the engine maps the five booleans to screen effects. Float
+  literals inside string interpolations need a suffix/annotated binding (`${0.5}` fails
+  untyped_literal).
 - `for ... else { false }` for searched loops (lint); `Vec.truncate(n)` trims; `??` needs a
   fallback; `"${f32}"` formats; `t_bq_*` test helpers, keep names unique in package.
 - Console scar: `i64` has no `.to_i32_sat()` (clamp by hand then `.to_i32()`); `u8` byte

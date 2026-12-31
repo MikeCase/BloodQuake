@@ -110,6 +110,13 @@ pub struct Snapshot {
     /// Player velocity vector (edict `velocity`), zero when no player.
     /// V_CalcRoll uses velocity . view_right for the view roll.
     pub velocity: [f32; 3]
+    /// Player status indicators (Wave 8): god mode flag plus the timed
+    /// powerups (`*_finished > srv.time`). All false when no player.
+    pub godmode: bool
+    pub biosuit: bool
+    pub quad: bool
+    pub invuln: bool
+    pub invis: bool
 }
 
 pub fn ViewState.zero() -> ViewState {
@@ -142,5 +149,10 @@ pub fn Snapshot.empty() -> Snapshot {
         speed: 0.0
         onground: false
         velocity: [0.0, 0.0, 0.0]
+        godmode: false
+        biosuit: false
+        quad: false
+        invuln: false
+        invis: false
     }
 }

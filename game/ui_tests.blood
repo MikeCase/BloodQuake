@@ -657,3 +657,95 @@ test "bq ui snapshot: velocity vector idle, walking and stopping" {
         assert snap2.speed == 0.0
     }
 }
+
+//=============================================================================
+// Wave 8: god mode / powerup status indicators
+//=============================================================================
+
+test "bq ui snapshot: god and powerup indicators" {
+    provide { std.sys.Host } {
+        let maybe = t_bq_p_id1()?
+        let .Some(dir) = maybe else {
+            return
+        }
+        let game = load_game(dir, "e1m1")?
+        let idle = t_bq_play_cmd(0.0, 0.0, 0.0, 0, 0, 90.0)
+        let f = 0u64
+        while f < 5 {
+            game.step(1.0 / 30.0, idle)
+            f += 1
+        }
+        let pe = PLAYER_EDICT
+        let fl = game.srv.fields
+        // The four powerup timer fields resolved from the retail progs.dat.
+        std.sys.Stdio.eprintln("status fields: invincible_finished=${fl.invincible_finished} invisible_finished=${fl.invisible_finished} super_damage_finished=${fl.super_damage_finished} radsuit_finished=${fl.radsuit_finished}")
+        assert fl.invincible_finished > 0 && fl.invisible_finished > 0
+        assert fl.super_damage_finished > 0 && fl.radsuit_finished > 0
+
+        let snap = Snapshot.empty()
+        assert !snap.godmode && !snap.biosuit && !snap.quad && !snap.invuln && !snap.invis
+        game.fill_snapshot(mut snap)
+        assert !snap.godmode && !snap.biosuit && !snap.quad && !snap.invuln && !snap.invis
+        std.sys.Stdio.eprintln("status boot: god=${snap.godmode} biosuit=${snap.biosuit} quad=${snap.quad} invuln=${snap.invuln} invis=${snap.invis}")
+
+        // god via the console command toggles snapshot.godmode only.
+        assert game.console_command("god") == "godmode ON"
+        game.fill_snapshot(mut snap)
+        assert snap.godmode && !snap.biosuit && !snap.quad && !snap.invuln && !snap.invis
+        assert game.console_command("god") == "godmode OFF"
+        game.fill_snapshot(mut snap)
+        assert !snap.godmode
+
+        // Each powerup: timer at srv.time + 30 -> true; + 0.5 -> still true;
+        // 20 idle steps (0.667 s) -> expired -> false. Only its own flag flips.
+        let steps: Vec<u64> = []
+        let names: Vec<str> = ["biosuit", "quad", "invuln", "invis"]
+        steps.push(fl.radsuit_finished)
+        steps.push(fl.super_damage_finished)
+        steps.push(fl.invincible_finished)
+        steps.push(fl.invisible_finished)
+        let i = 0u64
+        while i < 4 {
+            let ofs = steps[i]
+            let t0 = game.srv.time
+            bq_esf(mut game.vm, pe, ofs, t0 + 30.0)
+            game.fill_snapshot(mut snap)
+            let on30 = [snap.biosuit, snap.quad, snap.invuln, snap.invis]
+            assert on30[i]
+            let k = 0u64
+            while k < 4 {
+                if k != i {
+                    assert !on30[k]
+                }
+                k += 1
+            }
+            // One step keeps it on (30 s timer).
+            game.step(1.0 / 30.0, idle)
+            game.fill_snapshot(mut snap)
+            let on_after1 = [snap.biosuit, snap.quad, snap.invuln, snap.invis]
+            assert on_after1[i]
+
+            // Short timer, real expiry over Game.step.
+            bq_esf(mut game.vm, pe, ofs, game.srv.time + 0.5)
+            game.fill_snapshot(mut snap)
+            let on_short = [snap.biosuit, snap.quad, snap.invuln, snap.invis]
+            assert on_short[i]
+            let s = 0u64
+            while s < 20 {
+                game.step(1.0 / 30.0, idle)
+                s += 1
+            }
+            game.fill_snapshot(mut snap)
+            let off = [snap.biosuit, snap.quad, snap.invuln, snap.invis]
+            std.sys.Stdio.eprintln("status ${names[i]}: +30s on=${on30[i]} after1=${on_after1[i]} +0.5s on=${on_short[i]} after 20 steps (+0.5 s TTL) off=${!off[i]} time=${game.srv.time}")
+            assert !off[i]
+            // Clear the timer so the next flag starts from a clean state.
+            bq_esf(mut game.vm, pe, ofs, 0.0)
+            i += 1
+        }
+        game.fill_snapshot(mut snap)
+        assert !snap.biosuit && !snap.quad && !snap.invuln && !snap.invis && !snap.godmode
+        std.sys.Stdio.eprintln("status done: time=${game.srv.time} qcerr=${game.srv.stats.qc_errors} faulted=${game.srv.faulted}")
+        assert !game.srv.faulted
+    }
+}

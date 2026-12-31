@@ -107,6 +107,10 @@ pub struct Fields {
     pub noise1: u64
     pub noise2: u64
     pub noise3: u64
+    pub invincible_finished: u64
+    pub invisible_finished: u64
+    pub super_damage_finished: u64
+    pub radsuit_finished: u64
 }
 
 priv fn bq_field(p: q1qc.Progs, name: str) -> u64 fails { FieldsError } {
@@ -196,6 +200,10 @@ pub fn Fields.resolve(p: q1qc.Progs) -> Fields fails { FieldsError } {
         noise1: bq_field(p, "noise1")?
         noise2: bq_field(p, "noise2")?
         noise3: bq_field(p, "noise3")?
+        invincible_finished: bq_field(p, "invincible_finished")?
+        invisible_finished: bq_field(p, "invisible_finished")?
+        super_damage_finished: bq_field(p, "super_damage_finished")?
+        radsuit_finished: bq_field(p, "radsuit_finished")?
     }
 }
 
