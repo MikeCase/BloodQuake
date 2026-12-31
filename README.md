@@ -59,9 +59,16 @@ Default with a target is the playable game — it starts at the main menu (New G
 ./bqengine "$HOME/nvme1/SteamLibrary/steamapps/common/Quake/id1"
 ```
 
-WASD, mouse look, Shift run, Space jump, LMB fire, 1–8 weapon impulse, F11/Alt+Enter fullscreen,
-Esc pause menu (Resume / Save Game / Load Game / Restart Map / Options / Fullscreen / Main Menu /
-Quit), F5 quicksave / F9 quickload (`quicksave.bqs`), `~` console, F3 debug overlay (compact → full).
+WASD, mouse look, Shift run, Space jump, LMB fire, 1–8 weapon impulse, F11/Alt+Enter borderless
+toggle, Esc pause menu (Resume / Save Game / Load Game / Restart Map / Options / Fullscreen /
+Main Menu / Quit), F5 quicksave / F9 quickload (`quicksave.bqs`), `~` console, F3 debug overlay
+(compact → full).
+
+Display: Options → Display Mode (Windowed / Borderless / Exclusive fullscreen) and Resolution
+(presets 640×480 … 1920×1080); CLI `--width W --height H --window-mode windowed|borderless|exclusive`
+(plus `--fullscreen` = borderless, `--window-pos x,y` to pick a monitor); console `resolution 1280x720`,
+`windowmode exclusive`. Saved in `bloodquake.cfg`. Borderless runs at the monitor's native resolution;
+exclusive snaps to the closest display mode and falls back to borderless if unavailable.
 HUD with sbar face, health, armor, ammo and crosshair; SDL audio mixer for sounds and ambient loops;
 temp-entity particles/beams; on-screen centerprint/sprint text (pickups, level text); powerup tints
 and HUD labels (BIOSUIT/QUAD/INVULN/INVIS/GOD); view roll; mouse-driven menus; main menu + skill +

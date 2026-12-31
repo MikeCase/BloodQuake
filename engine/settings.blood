@@ -30,12 +30,213 @@ pub const SENS_MIN: f32 = 0.05
 pub const SENS_MAX: f32 = 2.0
 pub const SENS_STEP: f32 = 0.05
 
+/// Window display mode (persisted as `windowmode=` in bloodquake.cfg).
+///   Windowed   - normal resizable window at width x height.
+///   Borderless - fullscreen-desktop (monitor native resolution, borderless).
+///   Exclusive  - real fullscreen at the requested width x height (closest
+///                SDL display mode; falls back to borderless when none).
+@derive(Copy, Eq) pub enum WindowMode { Windowed, Borderless, Exclusive }
+
+/// Resolution limits for user-chosen window sizes.
+pub const DIM_MIN: u32 = 320
+pub const DIM_MAX: u32 = 7680
+
+/// Resolution presets cycled by the Options menu (width, height).
+pub const RES_PRESETS: [(u32, u32); 12] = [
+    (640, 480), (800, 600), (1024, 768), (1152, 864),
+    (1280, 720), (1280, 800), (1280, 1024), (1366, 768),
+    (1440, 900), (1600, 900), (1600, 1200), (1920, 1080),
+]
+
 /// Player-tunable settings (Options menu / console / bloodquake.cfg).
 @derive(Copy) pub struct Settings {
     /// Mouse sensitivity multiplier: effective = LOOK_DEG_PER_PX * sens.
     pub sens: f32 = 1.0
     /// Invert mouse Y (invert: mouse up looks down).
     pub invert: bool = false
+    /// Windowed-mode size; also the requested size for exclusive fullscreen.
+    pub width: u32 = 1024
+    pub height: u32 = 768
+    /// Display mode (windowed / borderless desktop / exclusive).
+    pub window_mode: WindowMode = .Windowed
+}
+
+/// Clamp a dimension to DIM_MIN..DIM_MAX.
+pub fn clamp_dim(v: u32) -> u32 {
+    if v < DIM_MIN {
+        DIM_MIN
+    } else if v > DIM_MAX {
+        DIM_MAX
+    } else {
+        v
+    }
+}
+
+/// Parse a window dimension: None for 0 or garbage, else clamped 320..7680.
+pub fn parse_dim(s: str) -> Option<u32> {
+    let t = s.trim()
+    if t.len() == 0 {
+        return .None
+    }
+    let v_opt: Option<u64> = try {
+        .Some(std.num.parse_u64(t)?)
+    } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+    let .Some(v) = v_opt else {
+        return .None
+    }
+    if v == 0 {
+        return .None
+    }
+    .Some(clamp_dim(v.to_u32()))
+}
+
+/// Lowercase ASCII copy (for case-insensitive CLI/cfg tokens).
+pub fn lower_ascii(s: str) -> str {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push(b + 32)
+        } else {
+            out.push(b)
+        }
+    }
+    let r: Option<str> = try {
+        .Some(std.text.from_utf8(out)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    match r {
+        .Some(t) => t
+        .None => ""
+    }
+}
+
+/// Parse a window mode token: windowed, borderless, exclusive; "fullscreen"
+/// (and "desktop") are aliases for borderless. Case-insensitive.
+pub fn parse_window_mode(s: str) -> Option<WindowMode> {
+    let t = lower_ascii(s.trim())
+    if t == "windowed" || t == "window" {
+        .Some(.Windowed)
+    } else if t == "borderless" || t == "fullscreen" || t == "desktop" || t == "fullscreen-desktop" {
+        .Some(.Borderless)
+    } else if t == "exclusive" || t == "fullscreen-exclusive" {
+        .Some(.Exclusive)
+    } else {
+        .None
+    }
+}
+
+/// Lowercase cfg/CLI name of a mode: "windowed" | "borderless" | "exclusive".
+pub fn window_mode_text(m: WindowMode) -> str {
+    match m {
+        .Windowed => "windowed",
+        .Borderless => "borderless",
+        .Exclusive => "exclusive",
+    }
+}
+
+/// Options-menu label of a mode: "Windowed" | "Borderless" | "Exclusive".
+pub fn window_mode_label(m: WindowMode) -> str {
+    match m {
+        .Windowed => "Windowed",
+        .Borderless => "Borderless",
+        .Exclusive => "Exclusive",
+    }
+}
+
+/// Next/previous window mode in the Options menu cycle
+/// Windowed -> Borderless -> Exclusive -> Windowed (`dir` +1 / -1).
+pub fn cycle_window_mode(m: WindowMode, dir: i64) -> WindowMode {
+    let i: i64 = match m {
+        .Windowed => 0
+        .Borderless => 1
+        .Exclusive => 2
+    }
+    let raw = i + dir
+    let wrapped = ((raw % 3) + 3) % 3
+    if wrapped == 0 {
+        .Windowed
+    } else if wrapped == 1 {
+        .Borderless
+    } else {
+        .Exclusive
+    }
+}
+
+/// "1024x768".
+pub fn resolution_text(w: u32, h: u32) -> str {
+    let t = std.text.show(w.to_u64())
+    t.push("x")
+    t.push(std.text.show(h.to_u64()))
+    t
+}
+
+/// Parse "1280x720" / "1280X720" / "1280 720" / "1280,720" into a clamped
+/// (width, height); .None if either part is missing/0/garbage.
+pub fn parse_resolution(s: str) -> Option<(u32, u32)> {
+    let t = s.trim()
+    if t.len() == 0 {
+        return .None
+    }
+    let parts: Vec<str> = []
+    let sep = if t.contains("x") {
+        t.find("x") ?? t.len()
+    } else if t.contains("X") {
+        t.find("X") ?? t.len()
+    } else if t.contains(",") {
+        t.find(",") ?? t.len()
+    } else {
+        t.len()
+    }
+    if sep < t.len() {
+        parts.push(t[0..sep].trim().clone())
+        parts.push(t[sep + 1..].trim().clone())
+    } else {
+        let toks = t.split(" ")
+        for i in 0..toks.len() {
+            let p = toks[i].trim()
+            if p.len() > 0 {
+                parts.push(p.clone())
+            }
+        }
+    }
+    if parts.len() < 2 {
+        return .None
+    }
+    let .Some(w) = parse_dim(parts[0]) else {
+        return .None
+    }
+    let .Some(h) = parse_dim(parts[1]) else {
+        return .None
+    }
+    .Some((w, h))
+}
+
+/// Cycle the resolution list by `dir` (+1 / -1): the 12 presets, with the
+/// current size appended as a custom entry at the end when it is not one of
+/// them. Wraps around.
+pub fn cycle_resolution(w: u32, h: u32, dir: i64) -> (u32, u32) {
+    let list: Vec<(u32, u32)> = Vec.with_capacity(RES_PRESETS.len() + 1)
+    for i in 0..RES_PRESETS.len() {
+        list.push(RES_PRESETS[i])
+    }
+    let cur: u64 = 0xFFFFFFFFFFFFFFFF
+    for i in 0..list.len() {
+        if list[i].0 == w && list[i].1 == h {
+            cur = i
+        }
+    }
+    if cur == 0xFFFFFFFF {
+        list.push((w, h))
+        cur = list.len() - 1
+    }
+    let n = list.len().to_i64()
+    let idx = ((cur.to_i64() + dir) % n + n) % n
+    list[idx.to_u64()]
 }
 
 /// Round to hundredths and clamp to SENS_MIN..SENS_MAX (0.05..2.0).
@@ -89,8 +290,8 @@ pub fn look_delta(s: Settings, dx: f32, dy: f32) -> (f32, f32) {
     (dy * k * sign, -dx * k)
 }
 
-/// Serialize settings to the `bloodquake.cfg` text (`sensitivity=1.00` and
-/// `invertmouse=0|1`, one per line).
+/// Serialize settings to the `bloodquake.cfg` text: sensitivity=,
+/// invertmouse=, width=, height=, windowmode= (one per line).
 pub fn settings_text(s: Settings) -> str {
     let t = "sensitivity="
     t.push(fmt_sens(s.sens))
@@ -100,6 +301,12 @@ pub fn settings_text(s: Settings) -> str {
     } else {
         t.push("0")
     }
+    t.push("\nwidth=")
+    t.push(std.text.show(clamp_dim(s.width).to_u64()))
+    t.push("\nheight=")
+    t.push(std.text.show(clamp_dim(s.height).to_u64()))
+    t.push("\nwindowmode=")
+    t.push(window_mode_text(s.window_mode))
     t.push("\n")
     t
 }
@@ -134,6 +341,25 @@ pub fn parse_settings(text: str) -> Settings {
                         s.invert = true
                     } else if val == "0" || val == "false" || val == "off" || val == "no" {
                         s.invert = false
+                    }
+                } else if key == "width" || key == "height" {
+                    // 0/garbage is rejected (keeps the default); out-of-range clamps.
+                    match parse_dim(val) {
+                        .Some(v) => {
+                            if key == "width" {
+                                s.width = v
+                            } else {
+                                s.height = v
+                            }
+                        }
+                        .None => {}
+                    }
+                } else if key == "windowmode" || key == "window_mode" || key == "mode" {
+                    match parse_window_mode(val) {
+                        .Some(m) => {
+                            s.window_mode = m
+                        }
+                        .None => {}
                     }
                 }
             }
@@ -174,24 +400,44 @@ pub fn save_settings(s: Settings) -> bool needs { std.sys.Fs } {
     ok
 }
 
-/// "sensitivity=1.00 invertmouse=false" one-line description for logs.
+/// "sensitivity=1.00 invertmouse=false size=1024x768 mode=windowed" one-line
+/// description for logs.
 pub fn settings_line(s: Settings) -> str {
     let t = "sensitivity="
     t.push(fmt_sens(s.sens))
     t.push(" invertmouse=")
     t.push(bool_text(s.invert))
+    t.push(" size=")
+    t.push(resolution_text(clamp_dim(s.width), clamp_dim(s.height)))
+    t.push(" mode=")
+    t.push(window_mode_text(s.window_mode))
     t
 }
 
 test "settings_parse_format" {
     let d = Settings {}
     assert d.sens == 1.0 && !d.invert
+    assert d.width == 1024 && d.height == 768 && d.window_mode == .Windowed
     // Round trip.
-    let s0 = Settings { sens: 1.35, invert: true }
+    let s0 = Settings { sens: 1.35, invert: true, width: 1280, height: 720, window_mode: .Exclusive }
     let txt = settings_text(s0)
-    assert txt == "sensitivity=1.35\ninvertmouse=1\n"
+    assert txt == "sensitivity=1.35\ninvertmouse=1\nwidth=1280\nheight=720\nwindowmode=exclusive\n"
     let p = parse_settings(txt)
     assert p.sens == 1.35 && p.invert
+    assert p.width == 1280 && p.height == 720 && p.window_mode == .Exclusive
+    // Old cfg with only the mouse keys -> display defaults.
+    let old = "sensitivity=0.8\ninvertmouse=1\n"
+    let po = parse_settings(old)
+    assert po.sens == 0.8 && po.invert && po.width == 1024 && po.height == 768 && po.window_mode == .Windowed
+    // Display keys: invalid/0 rejected, out of range clamped, aliases accepted.
+    let pd = parse_settings("width=0\nheight=abc\nwindowmode=garbage\n")
+    assert pd.width == 1024 && pd.height == 768 && pd.window_mode == .Windowed
+    let pc = parse_settings("width=10\nheight=99999\nwindowmode=borderless\n")
+    assert pc.width == 320 && pc.height == 7680 && pc.window_mode == .Borderless
+    assert parse_settings("windowmode=fullscreen\n").window_mode == .Borderless
+    assert parse_settings("windowmode=exclusive\n").window_mode == .Exclusive
+    assert parse_settings("windowmode=Windowed\n").window_mode == .Windowed
+    assert parse_settings("width=1440\nheight=900\n").width == 1440
     // Alternate keys, comments, blank lines, junk.
     let alt = "# comment\n\n  m_sensitivity = 0.5 \ninvert=on\nbogus\nx=1\nsensitivity=abc\n"
     let p2 = parse_settings(alt)
@@ -204,8 +450,59 @@ test "settings_parse_format" {
     assert fmt_sens(1.0) == "1.00" && fmt_sens(0.05) == "0.05" && fmt_sens(1.35) == "1.35" && fmt_sens(2.0) == "2.00"
     // clamp_sens rounds to hundredths.
     assert clamp_sens(1.234) == 1.23 && clamp_sens(1.236) == 1.24 && clamp_sens(0.0) == 0.05
-    assert settings_line(Settings { sens: 0.5, invert: true }) == "sensitivity=0.50 invertmouse=true"
+    assert settings_line(Settings { sens: 0.5, invert: true, width: 800, height: 600, window_mode: .Borderless }) == "sensitivity=0.50 invertmouse=true size=800x600 mode=borderless"
     assert invert_label(true) == "On" && invert_label(false) == "Off"
+}
+
+test "window_mode_helpers" {
+    // Mode parsing / text / labels / cycle.
+    assert parse_window_mode("windowed") is .Some(m) && m == .Windowed
+    assert parse_window_mode(" BORDERLESS ") is .Some(m) && m == .Borderless
+    assert parse_window_mode("fullscreen") is .Some(m) && m == .Borderless
+    assert parse_window_mode("exclusive") is .Some(m) && m == .Exclusive
+    assert parse_window_mode("nope").is_none() && parse_window_mode("").is_none()
+    assert window_mode_text(.Windowed) == "windowed" && window_mode_text(.Borderless) == "borderless" && window_mode_text(.Exclusive) == "exclusive"
+    assert window_mode_label(.Windowed) == "Windowed" && window_mode_label(.Exclusive) == "Exclusive"
+    assert cycle_window_mode(.Windowed, 1) == .Borderless
+    assert cycle_window_mode(.Borderless, 1) == .Exclusive
+    assert cycle_window_mode(.Exclusive, 1) == .Windowed
+    assert cycle_window_mode(.Windowed, -1) == .Exclusive
+    // Dimension clamping / parsing.
+    assert clamp_dim(0) == 320 && clamp_dim(319) == 320 && clamp_dim(320) == 320
+    assert clamp_dim(7680) == 7680 && clamp_dim(99999) == 7680
+    assert parse_dim("800") is .Some(v) && v == 800
+    assert parse_dim("0").is_none() && parse_dim("abc").is_none() && parse_dim("").is_none()
+    let big = parse_dim("10000")
+    assert big is .Some(v) && v == 7680
+    // Resolution text / parsing.
+    assert resolution_text(1280, 720) == "1280x720"
+    let r1 = parse_resolution("1280x720")
+    assert r1 is .Some(v) && v.0 == 1280 && v.1 == 720
+    let r2 = parse_resolution("1280 720")
+    assert r2 is .Some(v) && v.0 == 1280 && v.1 == 720
+    let r3 = parse_resolution("800X600")
+    assert r3 is .Some(v) && v.0 == 800 && v.1 == 600
+    let r4 = parse_resolution("1024,768")
+    assert r4 is .Some(v) && v.0 == 1024 && v.1 == 768
+    assert parse_resolution("abc").is_none() && parse_resolution("0x600").is_none() && parse_resolution("800x").is_none() && parse_resolution("").is_none()
+    let r5 = parse_resolution("10x99999")
+    assert r5 is .Some(v) && v.0 == 320 && v.1 == 7680
+    // Preset cycling: 1024x768 is preset 2 -> next 1152x864, prev 800x600.
+    let f = cycle_resolution(1024, 768, 1)
+    assert f.0 == 1152 && f.1 == 864
+    let b = cycle_resolution(1024, 768, -1)
+    assert b.0 == 800 && b.1 == 600
+    // Wrap-around from the last preset to the first and back.
+    let l = cycle_resolution(1920, 1080, 1)
+    assert l.0 == 640 && l.1 == 480
+    let l2 = cycle_resolution(640, 480, -1)
+    assert l2.0 == 1920 && l2.1 == 1080
+    // A custom size is appended at the end: next wraps to the first preset,
+    // prev is the last preset (1600x1200).
+    let c = cycle_resolution(1000, 700, 1)
+    assert c.0 == 640 && c.1 == 480
+    let c2 = cycle_resolution(1000, 700, -1)
+    assert c2.0 == 1600 && c2.1 == 1200
 }
 
 test "settings_look_delta" {

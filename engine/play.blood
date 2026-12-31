@@ -73,7 +73,8 @@ priv const SCREEN_GAME: u8 = 4
 /// 5 Fullscreen, 6 Main Menu, 7 Quit.
 /// Main: 0 New Game, 1 Options, 2 Fullscreen, 3 Quit.
 /// Options: 0 Mouse Sensitivity (no-op on Enter; Left/Right adjust),
-/// 1 Invert Mouse Y (toggle), 2 Fullscreen, 3 Back.
+/// 1 Invert Mouse Y (toggle), 2 Display Mode (Enter/Right cycles forward),
+/// 3 Resolution (Enter/Right cycles presets), 4 Back.
 /// Skill: the selected skill starts a new game.
 pub fn menu_enter(kind: u8, sel: u64) -> u8 {
     if kind == MENU_PAUSE {
@@ -107,9 +108,9 @@ pub fn menu_enter(kind: u8, sel: u64) -> u8 {
     } else if kind == MENU_OPTIONS {
         if sel == 1 {
             ACT_OPT_INVERT
-        } else if sel == 2 {
-            ACT_FULLSCREEN
-        } else if sel == 3 {
+        } else if sel == 2 || sel == 3 {
+            ACT_OPT_INC
+        } else if sel == 4 {
             ACT_OPT_BACK
         } else {
             ACT_NONE
@@ -1082,8 +1083,15 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
 
     // Settings (mouse sensitivity + invert) from bloodquake.cfg in the cwd;
     // missing/invalid file means defaults. Console state + --console-cmd queue.
+    // bloodquake.cfg values + CLI display overrides (--width/--height/
+    // --window-mode/--fullscreen) as the session's active settings. CLI
+    // overrides are not persisted: at exit the cfg display fields are written
+    // from `cfg_settings` unless the user changed a display setting in-game.
     let had_cfg = std.sys.Fs.exists(SETTINGS_PATH) ?? false
-    let settings = load_settings()
+    let cfg_settings = load_settings()
+    let settings = effective_settings(opts, cfg_settings)
+    let display_dirty = false
+    let disp_report_in: u64 = 12
     let cfg_src = if had_cfg { "bloodquake.cfg" } else { "defaults" }
     out.push_str("settings: ${settings_line(settings)} ($cfg_src)\n")
     let console = Console.new()
@@ -1342,7 +1350,8 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
                         match menu_hit_item(screen, dww.to_f32(), dhh.to_f32(), dmx, dmy) {
                             .Some(item) => {
                                 menu_sel = item
-                                if screen == MENU_OPTIONS && item == 0 {
+                                if screen == MENU_OPTIONS && (item == 0 || item == 2 || item == 3) {
+                                    // Left half = previous value, right half = next.
                                     if menu_click_left(dmx, dww.to_f32()) {
                                         pending = ACT_OPT_DEC
                                     } else {
@@ -1433,6 +1442,45 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
                 pending = ACT_SAVE
             } else if head == "load" {
                 pending = ACT_LOAD
+            } else if head == "resolution" || head == "res" {
+                if rest.len() == 0 {
+                    console_out(mut console, mut out, "resolution = ${resolution_text(settings.width, settings.height)}   usage: resolution <W>x<H>")
+                } else {
+                    match parse_resolution(rest) {
+                        .Some(r) => {
+                            settings.width = r.0
+                            settings.height = r.1
+                            display_dirty = true
+                            apply_window_mode(window, settings, mut out)
+                            disp_report_in = 12
+                            first_frame = true
+                            settings_changed(settings, mut out)
+                            console_out(mut console, mut out, "resolution = ${resolution_text(settings.width, settings.height)}")
+                        }
+                        .None => {
+                            console_out(mut console, mut out, "usage: resolution <W>x<H>   e.g. resolution 1280x720")
+                        }
+                    }
+                }
+            } else if head == "windowmode" || head == "window_mode" {
+                if rest.len() == 0 {
+                    console_out(mut console, mut out, "windowmode = ${window_mode_text(settings.window_mode)}   usage: windowmode <windowed|borderless|exclusive>")
+                } else {
+                    match parse_window_mode(rest) {
+                        .Some(m) => {
+                            settings.window_mode = m
+                            display_dirty = true
+                            apply_window_mode(window, settings, mut out)
+                            disp_report_in = 12
+                            first_frame = true
+                            settings_changed(settings, mut out)
+                            console_out(mut console, mut out, "windowmode = ${window_mode_text(settings.window_mode)}")
+                        }
+                        .None => {
+                            console_out(mut console, mut out, "usage: windowmode <windowed|borderless|exclusive>")
+                        }
+                    }
+                }
             } else if head == "sensitivity" || head == "m_sensitivity" {
                 if rest.len() == 0 {
                     console_out(mut console, mut out, "sensitivity = ${fmt_sens(settings.sens)}   usage: sensitivity <0.05..2.0>")
@@ -1461,6 +1509,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
                 console.clear_lines()
             } else if head == "help" || head == "cmdlist" {
                 console_out(mut console, mut out, "engine: map <name>, restart, save, load, quit, fullscreen")
+                console_out(mut console, mut out, "        resolution <W>x<H>, windowmode <mode>")
                 console_out(mut console, mut out, "        sensitivity <v>, invertmouse, clear")
                 console_out(mut console, mut out, "game: god, notarget, noclip, kill, give <item>, impulse <n>")
             } else if head.len() > 0 {
@@ -1575,20 +1624,32 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
         } else if pending == ACT_OPT_BACK {
             screen = options_back
             menu_sel = 0
-        } else if pending == ACT_OPT_DEC {
+        } else if pending == ACT_OPT_DEC || pending == ACT_OPT_INC {
+            // Left/Right (or click halves) on Options rows: 0 sensitivity
+            // +-0.05, 1 invert, 2 display mode cycle, 3 resolution preset cycle.
+            let sens_delta: f32 = if pending == ACT_OPT_INC { SENS_STEP } else { -SENS_STEP }
+            let opt_dir: i64 = if pending == ACT_OPT_INC { 1 } else { -1 }
             if menu_sel == 0 {
-                settings.sens = clamp_sens(settings.sens - SENS_STEP)
+                settings.sens = clamp_sens(settings.sens + sens_delta)
                 settings_changed(settings, mut out)
             } else if menu_sel == 1 {
                 settings.invert = !settings.invert
                 settings_changed(settings, mut out)
-            }
-        } else if pending == ACT_OPT_INC {
-            if menu_sel == 0 {
-                settings.sens = clamp_sens(settings.sens + SENS_STEP)
+            } else if menu_sel == 2 {
+                settings.window_mode = cycle_window_mode(settings.window_mode, opt_dir)
+                display_dirty = true
+                apply_window_mode(window, settings, mut out)
+                disp_report_in = 12
+                first_frame = true
                 settings_changed(settings, mut out)
-            } else if menu_sel == 1 {
-                settings.invert = !settings.invert
+            } else if menu_sel == 3 {
+                let (nw, nh) = cycle_resolution(settings.width, settings.height, opt_dir)
+                settings.width = nw
+                settings.height = nh
+                display_dirty = true
+                apply_window_mode(window, settings, mut out)
+                disp_report_in = 12
+                first_frame = true
                 settings_changed(settings, mut out)
             }
         } else if pending == ACT_OPT_INVERT {
@@ -1616,8 +1677,19 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
             menu_sel = 0
             out.push_str("play: map restarted ($level)\n")
         } else if pending == ACT_FULLSCREEN {
-            toggle_fullscreen(window)
+            // F11 / Alt+Enter (and the `fullscreen` console command): toggle
+            // between windowed at settings.width x settings.height and
+            // borderless desktop fullscreen; applied + saved.
+            if settings.window_mode is .Windowed {
+                settings.window_mode = .Borderless
+            } else {
+                settings.window_mode = .Windowed
+            }
+            display_dirty = true
+            apply_window_mode(window, settings, mut out)
+            disp_report_in = 12
             first_frame = true
+            settings_changed(settings, mut out)
         } else if pending == ACT_QUIT {
             running = false
         }
@@ -1638,6 +1710,14 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
             if fs_report_in == 0 {
                 let (aw, ah) = window_drawable_size(window)
                 out.push_str("fullscreen toggle: before=${fs_before_w}x${fs_before_h} after=${aw}x${ah} fullscreen=${fullscreen_text(window_is_fullscreen(window))}\n")
+            }
+        }
+        // Settled window state a few frames after any mode/resolution change
+        // (X11 applies resizes/mode switches asynchronously).
+        if disp_report_in > 0 {
+            disp_report_in -= 1
+            if disp_report_in == 0 {
+                out.push_str(display_settled_line(window))
             }
         }
 
@@ -1843,7 +1923,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
             }
         }
         if screen != SCREEN_GAME {
-            draw_menu(hud.font_tex, screen, menu_sel, screen_w, screen_h, settings.sens, settings.invert, mut menu_mesh)
+            draw_menu(hud.font_tex, screen, menu_sel, screen_w, screen_h, settings.sens, settings.invert, settings.window_mode, settings.width, settings.height, mut menu_mesh)
         }
         if console.open {
             draw_console(hud.font_tex, console, screen_w, screen_h, mut menu_mesh)
@@ -1980,7 +2060,14 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
     let view_raw = light_at(bsp, snap.view.origin, scene.lightmaps.styles)
     let view_al = alias_light_values(view_raw, false)
     out.push_str("light sample: view_origin raw=$view_raw ambient=${view_al.0} shade_norm=${view_al.1}\n")
-    let final_saved = save_settings(settings)
+    // Persist: runtime settings, except that CLI display overrides are not
+    // written to bloodquake.cfg unless the user changed a display setting.
+    let to_save = if display_dirty {
+        settings
+    } else {
+        Settings { sens: settings.sens, invert: settings.invert, width: cfg_settings.width, height: cfg_settings.height, window_mode: cfg_settings.window_mode }
+    }
+    let final_saved = save_settings(to_save)
     out.push_str("settings end: ${settings_line(settings)} (saved=${bool_text(final_saved)})\n")
 
     let tex_count = scene.texture_ids.len()
@@ -2141,4 +2228,21 @@ test "debug_powerups_override" {
     assert !s2.godmode && !s2.biosuit && s2.quad && s2.invuln && s2.invis
     apply_debug_powerups(mut s2, "bogus")
     assert !s2.godmode && s2.quad
+}
+
+test "options_menu_enter" {
+    // Options rows: 0 sensitivity (no-op on Enter), 1 invert, 2 display mode
+    // cycle, 3 resolution cycle, 4 back.
+    assert menu_enter(MENU_OPTIONS, 0) == ACT_NONE
+    assert menu_enter(MENU_OPTIONS, 1) == ACT_OPT_INVERT
+    assert menu_enter(MENU_OPTIONS, 2) == ACT_OPT_INC
+    assert menu_enter(MENU_OPTIONS, 3) == ACT_OPT_INC
+    assert menu_enter(MENU_OPTIONS, 4) == ACT_OPT_BACK
+    assert menu_enter(MENU_OPTIONS, 5) == ACT_NONE
+    // Main menu: 1 Options, 2 Fullscreen (borderless toggle), 3 Quit.
+    assert menu_enter(MENU_MAIN, 1) == ACT_OPEN_OPTIONS
+    assert menu_enter(MENU_MAIN, 2) == ACT_FULLSCREEN
+    assert menu_enter(MENU_MAIN, 3) == ACT_QUIT
+    // Pause menu Options row is still 4.
+    assert menu_enter(MENU_PAUSE, 4) == ACT_OPEN_OPTIONS
 }

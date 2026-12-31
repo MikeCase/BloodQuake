@@ -603,3 +603,100 @@ Run `blood check` and `blood test` after edits (both auto-sync disk).
 - Frame interpolation: QC changes frames at 10 Hz; `AnimEntry { model, prev, cur, t }`, `anim_step(e, model, frame, dt)` — model change resets static (t=1), frame change sets prev=old cur, cur=new, t=0, else t += dt/0.1 clamped 1. `AnimState.advance(entities, dt)` drives per-snapshot-index entries (list rebuilt in edict order; size change -> fresh static entries; different model at an index resets that slot), counts `blends` (frame transitions) and `blend_frames` (rendered blends). Viewmodel uses one `AnimEntry` in run_play (same `anim_step`). `mdl_mesh_blend(mdl, prev, cur, t, origin, angles, shade_norm)`: single path when t >= 0.999 or prev==cur; else lerps raw pose bytes then scale+scale_origin (equivalent to lerping vertex_position) before the rotation; shading from the current frame's lightnormalindex. **Rotation trig is hoisted out of the vertex loop** (the old per-vertex `rotation_apply` called sin_cos 3x per vertex — 35k verts/frame; hoisting saved ~7 ms/frame on llvmpipe!). Test `alias_blend_frames` builds a synthetic 2-frame Mdl (`anim_test_mdl`, 1 triangle) and checks t=0/0.5/1 positions (x 100/105/110), UV, shade and single-frame equivalence; test name must not collide with the fn (`mdl_mesh_blend` was a duplicate_definition). Log: `anim: blends=N blend_frames=N vm_blends=N vm_blend_frames=N`; smoke run (300 frames, walk=60/jump=8/fire=20): blends=831 blend_frames=6244 vm_blends=7 vm_blend_frames=53.
 - Perf (llvmpipe, `--frames 300 --play-input "walk=60,jump=8,fire=20"`): R7d 72-74.6 fps, frame 13.4-13.9 ms (draw_us 12.6-12.9, swap ~0.6, game 0.09, snap 0.012) vs R7c's 81 fps / 12.3 ms (draw 11.4). Measured split: with the alias blend branch disabled (temporarily forced single-frame) 73.3 fps / 13.66 ms -> the 10 Hz blending itself costs ~0-0.2 ms; the ~+1.2-1.5 ms is per-entity light sampling (cached/thresholded) + lit pickup models; the trig hoist kept the total from getting much worse (before hoisting blended play was 66 fps / 15 ms). Paused play (menu overlay, no game step) 81 fps / 12.4 ms.
 - Friction: test names share the namespace with fns (`test "mdl_mesh_blend"` -> duplicate_definition); for-loops over `0..n` give u64 (no `.to_u64()`); `Vec.filled(n, CopyVal)` for cache growth (while-push trips `while_push_grow` advice); when temporarily patching files for perf A/B always restore with an absolute target path (a relative `cp play.blood` after `cd /tmp/...` silently leaves the patched file in the engine — one measurement accidentally ran with entity drawing disabled and looked 25% faster); XTest relative motion in play is unreliable when chunked (SDL relative-mode pointer warping makes per-step deltas huge — a 600 px turn became 3300°); `bqkey2.py rel` chunking was added then abandoned, prefer `--play-look` / `--debug-*` hooks for deterministic views.
+
+## Scars (blood 0.0.23, R8: window modes + resolution)
+
+- Files: `settings.blood` (`WindowMode { Windowed, Borderless, Exclusive }`, `DIM_MIN=320`/`DIM_MAX=7680`,
+  `RES_PRESETS` 12 sizes, `Settings.width`/`height`/`window_mode` (defaults 1024x768 windowed),
+  `clamp_dim`, `parse_dim` (0/garbage -> None, out-of-range clamps), `lower_ascii`, `parse_window_mode`
+  (windowed|window|borderless|fullscreen|desktop|fullscreen-desktop|exclusive|fullscreen-exclusive,
+  case-insensitive), `window_mode_text`/`window_mode_label`, `cycle_window_mode`, `resolution_text`,
+  `parse_resolution` ("1280x720", "800X600", "1024,768", "1280 720"), `cycle_resolution` (presets, a
+  non-preset current size is appended as a custom tail entry and wraps; prev from custom = 1600x1200),
+  `settings_text`/`parse_settings` now also `width=`, `height=`, `windowmode=` (`window_mode`/`mode`
+  aliases; old cfg with only mouse keys -> display defaults), `settings_line` gains
+  `size=WxH mode=<text>`, tests `window_mode_helpers` + `settings_parse_format`); `window.blood`
+  (`SdlDisplayMode`/`SdlRect` `@repr(C)`, new `Sdl` externs, `apply_window_mode`,
+  `display_settled_line`, `effective_settings`, `enter_desktop_fullscreen`, `display_index`,
+  `toggle_fullscreen_sized`, `Options.width/height/window_mode/display_warn`, `--width`/`--height`/
+  `--window-mode`, USAGE, `options_args` tests); `menu.blood` (Options 5 rows, `options_value`/
+  `menu_row_label`/`draw_menu` take `(mode, w, h)`, `menu_math` updated); `play.blood` (options row 2/3
+  cycle actions, click halves, `resolution`/`windowmode` console commands, help line, F11/`fullscreen`
+  -> settings toggle, `cfg_settings`/`settings`/`display_dirty`, `disp_report_in` settle line,
+  `options_menu_enter` test).
+- SDL layout: `SDL_DisplayMode` = `{ u32 format; i32 w; i32 h; i32 refresh_rate; void *driverdata }`
+  (offsets 0/4/8/12/16, 24 bytes); `SDL_Rect` = 4 x i32 (16 bytes). Externs:
+  `SDL_GetWindowDisplayIndex(window) -> i32`, `SDL_SetWindowDisplayMode(window, mode: SdlDisplayMode)
+  -> i32` (flat `@repr(C)` struct value crosses as `const S*`), `SDL_GetClosestDisplayMode(display,
+  want: SdlDisplayMode, mut closest: SdlDisplayMode) -> u64` (pointer result read as a word — avoids
+  `Option<Ptr<()>>`), `SDL_GetDesktopDisplayMode(display, mut mode) -> i32`, `SDL_GetDisplayBounds(
+  display, mut rect: SdlRect) -> i32`, `SDL_GetCurrentDisplayMode`, `SDL_Delay(ms: u32)`. Struct out
+  params use the `let x = SdlX { zero }` + `mut x` call pattern (like `SdlAudioSpec`).
+- `apply_window_mode(window, settings, mut out) -> AppliedDisplay { mode, requested_w/h, got_w/h, fallback }`
+  (no failure: exclusive falls back to borderless) and prints one
+  `display: mode=windowed|borderless|exclusive requested=WxH got=WxH drawable=WxH fullscreen=bool`
+  line (+ ` fallback=exclusive` when exclusive failed). Windowed: if fullscreen `SetWindowFullscreen(0)`
+  then `SetWindowSize(w,h)`, got = `SDL_GetWindowSize`, position kept. Borderless: (windowed first)
+  `enter_desktop_fullscreen` = move/resize to display bounds while windowed then
+  `SetWindowFullscreen(SDL_WINDOW_FULLSCREEN_DESKTOP)`; got = `SDL_GetDesktopDisplayMode` (monitor
+  native res; width/height stay stored for going back to windowed). Exclusive: if fullscreen drop to 0,
+  display = `SDL_GetWindowDisplayIndex` (respects `--window-pos`), want = `{format 0, w, h, refresh 0}`,
+  `SDL_GetClosestDisplayMode`; NULL/err -> log `display: exclusive WxH failed (<reason>) — falling back
+  to borderless` + borderless; else pre-size the windowed window to the mode, `SetWindowDisplayMode(
+  closest)`, `SetWindowFullscreen(SDL_WINDOW_FULLSCREEN)`; success logs
+  `display: exclusive WxH@RHz on display D`; closest != requested logs `display: note: requested WxH
+  is not a display mode; closest is WxH@RHz`. X11 is async: the apply line's `drawable` can lag one
+  ConfigureNotify; the play and free-fly loops print `display: settled window=WxH drawable=WxH
+  fullscreen=bool` 12 frames later (`disp_report_in`, re-armed on every apply).
+- WM-less Xvfb quirks (SDL 2.30 X11): desktop fullscreen is performed by the WM; on Xvfb
+  `SetWindowFullscreen(DESKTOP)` updates SDL's cached size but does NOT move the X window and skips the
+  resize when the window is larger than the screen — and SDL ignores `SetWindowSize`/`SetWindowPosition`
+  while the window carries the fullscreen flag. Fix: resize/move to `SDL_GetDisplayBounds` while still
+  windowed, then enter desktop fullscreen. Exclusive on Xvfb: `SDL_GetClosestDisplayMode` returns NULL
+  when no mode is >= requested in both dims (Xvfb has only 1024x768: 1280x720 / 5000x3000 -> fallback;
+  800x600 -> closest 1024x768@0Hz), `SDL_GetError()` is empty then, so the message doesn't print SDL's
+  error; the "exclusive" attempt then logs fullscreen but without a WM the X window keeps its
+  windowed size (Xvfb cannot do real exclusive — verify exclusive on the real monitor). Real check on
+  Omen DP-3 (`--window-pos 3840,0`, display index 1): `--window-mode exclusive --width 1280 --height
+  720` -> `display: exclusive 1280x720@60Hz on display 1`, xrandr DP-3 becomes 1280x720@60.00, xwininfo
+  3840,0 1280x720, 60 fps vsync, exit restores 1920x1080@119.98, DP-5 untouched, glGetError 0. Same
+  monitor: windowed 800x600 -> xwininfo 3844,36 800x600 (WM frame at 3840,0), 120 fps; borderless ->
+  3840,0 1920x1080 drawable 1920x1080. Xvfb :99 1024x768: windowed 800x600 (X 800x600, drawable 800x600),
+  borderless -> X 1024x768 at 0,0 fullscreen=true got 1024x768, exclusive 800x600 -> note closest
+  1024x768; 1280x720/5000x3000 -> fallback borderless 1024x768 at 0,0.
+- CLI/settings precedence: effective = bloodquake.cfg, then `--width`/`--height`, then `--fullscreen`
+  (= borderless), then `--window-mode` (explicit mode wins over `--fullscreen`; "fullscreen" token =
+  borderless). Invalid/0/out-of-range values: `parse_dim` rejects 0/garbage (warning line via
+  `opts.display_warn`: `warning: ignoring malformed --width ...`), clamps >7680 / <320. The window is
+  created at the effective size. CLI overrides are SESSION-ONLY: `run_play` keeps `cfg_settings` (what
+  was loaded) and `settings` (effective, shown in the menu); at exit `save_settings` writes
+  cfg_settings' display fields unless `display_dirty` (any display change from Options menu / console /
+  F11) — verified: cfg 1280x720 exclusive + `--width 800 --height 600 --window-mode windowed` runs
+  800x600 and leaves the cfg untouched; `--fullscreen` alone uses cfg 1280x720 with borderless.
+- Options menu (`MENU_OPTIONS`, 5 rows): 0 Mouse Sensitivity, 1 Invert Mouse Y, 2 Display Mode
+  ("Windowed"/"Borderless"/"Exclusive"), 3 Resolution ("800x600"), 4 Back. Left/Right (or click left/
+  right half) cycle rows 0/2/3 and toggle row 1; Enter on row 2/3 = ACT_OPT_INC (forward cycle;
+  `menu_enter(MENU_OPTIONS, 2|3) = ACT_OPT_INC`), row 4 = ACT_OPT_BACK; `ACT_OPT_DEC`/`ACT_OPT_INC`
+  are handled together with `menu_sel` + `opt_dir`. Changes apply immediately (`apply_window_mode`),
+  re-arm the settle report, `first_frame = true`, `display_dirty = true`, `settings_changed` saves
+  (`settings: ... size=WxH mode=... (saved=true)`). F11 / Alt+Enter / console `fullscreen` now toggle
+  `settings.window_mode` Windowed <-> Borderless through the same path (old `toggle_fullscreen` remains
+  for the free-fly/demo F11 and the `--toggle-fullscreen-after` debug hook; free-fly restores its
+  created window size).
+- Console: `resolution <W>x<H>` (also `resolution W H`, alias `res`) and
+  `windowmode <windowed|borderless|exclusive|fullscreen>` (alias `window_mode`) — no arg prints the
+  current value + usage, bad arg prints a usage line, valid arg sets + applies + saves + prints
+  `resolution = WxH` / `windowmode = <text>`; `help` adds `        resolution <W>x<H>, windowmode <mode>`
+  (keep help lines <= ~58 chars at scale 2 / 1024 px).
+- Friction: `let mut` isn't allowed (nor `let mut fell`); `AppliedDisplay` needed `@derive(Copy)` for
+  lint `unmarked_copy`; `cycle_resolution` custom-tail wrap expectations (prev from a custom entry is
+  the LAST preset 1600x1200, not 1920x1080). Menus + XTest on Xvfb: SDL delivers a pointer motion
+  event with the pointer wherever the X cursor sits (center = 512,384 -> main-menu row 1 "Options"
+  selected on startup, so one `Down` from a fresh menu lands on row 2, not 1) — park the pointer away
+  from the menu band first and count from the known hovered row, or just click the row. Screenshots:
+  `/tmp/opencode/bq_res_options.png` (800x600 Options with the 5 rows), `bq_res_options_borderless.png`
+  (1024x768, Display Mode: Borderless / Resolution: 1024x768), `bq_f11_borderless.png` /
+  `bq_f11_windowed.png`. Driving :0: a backgrounded bqengine in the tool shell's process group took
+  the tool shell down with it (engine exited at the same instant, partial output, "Exit code: 1") —
+  run :0 checks with `DISPLAY=:0 setsid <bqengine> ... & disown`, then probe xwininfo/xrandr in a
+  separate command; never `import` on :0. Engine tests 47/47, workspace 215/215, lint 0.
