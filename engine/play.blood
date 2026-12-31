@@ -2025,8 +2025,12 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
         draw_snapshot_entities(mut pr, game.srv.models, scene.brush_meshes.view_of(), snap.entities.view_of(), camera, bsp, scene.lightmaps.styles, scene.lightmaps.style_changes, anim, interp, dls, snap.time)
         draw_fx(fx, pr.palette, camera)
         // gl_flashblend: additive halo quad per live dlight (GLQuake
-        // R_RenderDlights) over the world/entities/fx and under the viewmodel;
-        // --no-flashblend turns it off.
+        // R_RenderDlights) over the world/entities/fx and under the viewmodel.
+        // Halos are capped (halo_stack_scale) and skipped when the camera is
+        // inside the halo radius (dlight_inside_flash + draw_flash_blend take
+        // over below). --no-flashblend turns halos off (lightmap dlight adds
+        // only). The world/pickup lightmap dlight adds stay capped at
+        // DL_TEXEL_MAX in both modes.
         if !opts.no_flashblend {
             draw_dlight_halos(dls, snap.time, camera, halo_tex)
         }
@@ -2044,6 +2048,18 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
         if screen == SCREEN_GAME && !console.open {
             let tn = tint_blend(pf, snap.damage_flash, snap.bonus_flash, snap.armor, snap.waterlevel, snap.watertype, snap.time)
             draw_tint(tn.0, tn.1, tn.2, tn.3)
+            // GLQuake AddLightBlend (gl_rlight.c:62-73, called from
+            // R_RenderDlight which only runs with gl_flashblend on): a light
+            // whose halo radius contains the camera (the player's own muzzle
+            // flash!) has no quad (draw_dlight_halos skips it) and instead
+            // blends a small screen tint — radius * 0.0003 of its colour with
+            // V_CalcBlend accumulation, alpha capped at DL_FLASH_BLEND_MAX.
+            // --no-flashblend (gl_flashblend 0) turns this off too, leaving
+            // the capped lightmap dlight adds.
+            if !opts.no_flashblend {
+                let fl = dlight_inside_flash(dls, snap.time, camera)
+                draw_flash_blend(fl)
+            }
         }
         if screen == SCREEN_GAME || screen == MENU_PAUSE {
             draw_hud(hud, snap.health, snap.armor, snap.currentammo, screen_w, screen_h)

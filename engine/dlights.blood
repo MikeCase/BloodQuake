@@ -53,6 +53,15 @@ pub const DL_MAX: u64 = 32
 /// Texel-intensity gain matching R_BuildLightMap: C adds (rad - dist) * 256 to
 /// the 8.8 blocklights and stores `t = blocklights >> 7` -> 2 * (rad - dist).
 pub const DL_TEXEL_GAIN: f32 = 2.0
+/// Per-channel cap on the summed dlight add to one lightmap texel (ours, not
+/// in C; see AGENTS.md R11). With the raw gain a radius-200 muzzle flash adds
+/// +400 at its centre and +240 on a wall 80 units away -> the whole corridor
+/// lightmap went 255 (white) for 0.1 s (the "SUPER bright" report). 120 keeps
+/// the wall glow clearly warm-lit (base ~60 -> ~180, ~3x) while staying under
+/// full white so the baked texture and lightstyle shading survive, and the
+/// same cap bounds overlapping lights (muzzle + explosion + monster muzzles)
+/// instead of summing to white.
+pub const DL_TEXEL_MAX: f32 = 120.0
 /// EF_* entity effect bits (server.h:170-175).
 pub const EF_MUZZLEFLASH: u32 = 2
 pub const EF_BRIGHTLIGHT: u32 = 4
@@ -312,8 +321,9 @@ priv fn clamp_axis(v: f32, lo: f32, hi: f32) -> f32 {
 /// R_AddDynamicLights texel contribution (gl_rsurf.c:118-125) for the lights in
 /// `near`/`count`: for each light, `dist = |pos - origin|`, and when
 /// `dist < radius - minlight` adds `(radius - dist) * DL_TEXEL_GAIN * colour`
-/// per channel. Returns the summed RGB add (0..~hundreds) for one lightmap
-/// texel at world position `pos`.
+/// per channel. Returns the summed RGB add for one lightmap texel at world
+/// position `pos`, with each channel clamped to DL_TEXEL_MAX (the brightness
+/// cap; see that constant).
 pub fn dl_texel_add(d: DlightState, now: f32, pos: [f32; 3], near: [u8; 32], count: u64) -> [f32; 3] {
     let acc = [0.0f32, 0.0, 0.0]
     for k in 0..count {
@@ -337,6 +347,11 @@ pub fn dl_texel_add(d: DlightState, now: f32, pos: [f32; 3], near: [u8; 32], cou
         acc[0] += add * l.color[0]
         acc[1] += add * l.color[1]
         acc[2] += add * l.color[2]
+    }
+    for c in 0..3u64 {
+        if acc[c] > DL_TEXEL_MAX {
+            acc[c] = DL_TEXEL_MAX
+        }
     }
     acc
 }
@@ -546,12 +561,16 @@ test "dl_texel_add_and_near" {
     // Face AABB [-8, 40] x [-8, 8] x [-8, 8]: touched -> 1 light.
     let n = dl_collect_near(d, 0.0, [-8.0, -8.0, -8.0], [40.0, 8.0, 8.0], mut near)
     assert n == 1 && near[0] == 0
-    // Texel at the origin: add = 100 * 2 = 200 -> (200, 100, 50).
+    // Texel at the origin: raw add = 100 * 2 = 200 -> r clamped to
+    // DL_TEXEL_MAX (120); g = 100, b = 50 stay under the cap -> (120, 100, 50).
     let a0 = dl_texel_add(d, 0.0, [0.0, 0.0, 0.0], near, n)
-    assert a0[0] > 199.99 && a0[0] < 200.01 && a0[1] > 99.99 && a0[1] < 100.01 && a0[2] > 49.99 && a0[2] < 50.01
-    // Texel 16 units away: (100-16)*2 = 168 -> (168, 84, 42).
+    assert a0[0] == DL_TEXEL_MAX && a0[1] > 99.99 && a0[1] < 100.01 && a0[2] > 49.99 && a0[2] < 50.01
+    // Texel 16 units away: (100-16)*2 = 168 -> r clamped to 120, g 84, b 42.
     let a16 = dl_texel_add(d, 0.0, [16.0, 0.0, 0.0], near, n)
-    assert a16[0] > 167.99 && a16[0] < 168.01 && a16[1] > 83.99 && a16[1] < 84.01 && a16[2] > 41.99 && a16[2] < 42.01
+    assert a16[0] == DL_TEXEL_MAX && a16[1] > 83.99 && a16[1] < 84.01 && a16[2] > 41.99 && a16[2] < 42.01
+    // Texel 40 units away: (100-40)*2 = 120, under the cap: (120, 60, 30).
+    let a40 = dl_texel_add(d, 0.0, [40.0, 0.0, 0.0], near, n)
+    assert a40[0] > 119.99 && a40[0] < 120.01 && a40[1] > 59.99 && a40[1] < 60.01 && a40[2] > 29.99 && a40[2] < 30.01
     // Texel at 100 units: nothing; far AABB: no lights collected.
     let a100 = dl_texel_add(d, 0.0, [100.0, 0.0, 0.0], near, n)
     assert a100[0] == 0.0 && a100[1] == 0.0 && a100[2] == 0.0
@@ -605,8 +624,9 @@ test "dl_sources" {
     let near: [u8; 32] = [0; 32]
     let n = dl_collect_near(d, 10.0, [o[0] - 8.0, o[1] - 8.0, o[2] - 8.0], [o[0] + 8.0, o[1] + 8.0, o[2] + 8.0], mut near)
     assert n >= 4
+    // Summed over the overlapping lights and capped at DL_TEXEL_MAX.
     let ta = dl_texel_add(d, 10.0, o, near, n)
-    assert ta[0] > 650.0 && ta[1] > 500.0 && ta[2] > 300.0
+    assert ta[0] == DL_TEXEL_MAX && ta[1] == DL_TEXEL_MAX && ta[2] == DL_TEXEL_MAX
     // More than DL_MAX transient spawns steal the earliest-dying slot.
     let d7 = DlightState.new()
     for i in 0..40 {

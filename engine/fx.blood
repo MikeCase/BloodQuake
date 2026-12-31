@@ -555,22 +555,157 @@ pub const HALO_TEX_SIZE: u64 = 64
 /// Halo quad half-size = dlight.radius * DL_HALO_SCALE. GLQuake R_RenderDlight
 /// (gl_rlight.c:84) uses `rad = light->radius * 0.35` for its fan.
 pub const DL_HALO_SCALE: f32 = 0.35
-/// Halo additive intensity = BASE + GAIN * min(radius / 400, 1): small lights
-/// (muzzle flash / EF_DIMLIGHT radius ~200) glow softly, big ones (explosion
-/// / EF_BRIGHTLIGHT radius >= 400) at full strength. GLQuake's textureless fan
-/// has a fixed centre colour (0.2, 0.1, 0.0) -> rim black (gl_rlight.c:92-96).
-pub const DL_HALO_BASE: f32 = 0.25
-pub const DL_HALO_GAIN: f32 = 0.35
+/// Halo additive intensity = BASE + GAIN * min(radius / 400, 1): 0.20 for a
+/// tiny light .. 0.325 for a radius-200 muzzle / EF_DIMLIGHT, 0.419 for a 350
+/// explosion, 0.45 for BRIGHTLIGHT / radius >= 400. GLQuake's textureless fan
+/// peaks at centre colour (0.2, 0.1, 0.0) -> rim black (gl_rlight.c:92-96);
+/// our soft quad runs a little hotter at the centre but is capped (see
+/// DL_HALO_TOTAL_MAX) — the old 0.25..0.60 range made a muzzle halo 0.425
+/// on top of the lightmap dlight add (double-count -> white-out).
+pub const DL_HALO_BASE: f32 = 0.20
+pub const DL_HALO_GAIN: f32 = 0.25
+/// Cap on the summed halo intensity of every quad drawn in one frame
+/// (`halo_stack_scale`). Additive blending is unbounded: a muzzle flash + an
+/// explosion + a monster muzzle can overlap; scaling all halos down so their
+/// intensities sum to <= 0.65 bounds the brightest additive addition per pixel
+/// to ~0.65 * colour (<= 166/255) instead of white.
+pub const DL_HALO_TOTAL_MAX: f32 = 0.65
+/// Camera-inside test: a halo is skipped when the camera is closer to the
+/// light than `radius * DL_HALO_SCALE * DL_HALO_INSIDE` (GLQuake gl_rlight.c:
+/// 85-90 `if (Length(v) < rad)` -> AddLightBlend instead of the fan). The 1.05
+/// margin makes the player's own muzzle flash (light exactly radius*0.35 ahead
+/// of the eye: 70 = 0.35 * 200) count as inside instead of drawing a quad
+/// that fills the whole view.
+pub const DL_HALO_INSIDE: f32 = 1.05
+/// Distance fade: a halo whose camera distance is between `k*DL_HALO_INSIDE`
+/// and `k*(DL_HALO_INSIDE + DL_HALO_FADE)` (k = radius*0.35) is scaled from 0
+/// to 1 (`halo_fade`). GLQuake switches the fan off abruptly below `rad`; with
+/// a full-strength textured quad a light just past `rad` still fills the whole
+/// view (this is what made the player's own muzzle flash "sometimes SUPER
+/// bright": at camera-light distance 70 it was skipped, at 71-110 a
+/// screen-filling additive veil was drawn). Fading over half a halo radius (to
+/// 1.5*k: radius 200 -> 73.5..141 units, so the 70-85 unit muzzle lifetime
+/// stays mostly faded) makes close lights a small glow while a light at 1.5*k
+/// or further — e.g. the `--debug-dlight` light at 150 with radius 260
+/// (k 91) — keeps its full halo.
+pub const DL_HALO_FADE: f32 = 0.5
+/// GLQuake AddLightBlend (gl_rlight.c:62-73, called from R_RenderDlight when
+/// the camera is inside `rad`): `AddLightBlend (1, 0.5, 0, radius * 0.0003)` —
+/// a small screen tint accumulated into v_blend and drawn by R_PolyBlend with
+/// normal alpha blending. Ours: the same accumulation of the light's colour
+/// with a2 = radius * 0.0003 (muzzle 200 -> 0.06, explosion 350 -> 0.105),
+/// total alpha capped at DL_FLASH_BLEND_MAX, rendered with `draw_tint`
+/// (alpha blend), not as an additive quad.
+pub const DL_FLASH_BLEND_SCALE: f32 = 0.0003
+pub const DL_FLASH_BLEND_MAX: f32 = 0.12
 
 priv const FX_GL_TEXTURE_ENV: u32 = 0x2300
 priv const FX_GL_TEXTURE_ENV_MODE: u32 = 0x2200
 priv const FX_GL_MODULATE: i32 = 0x2100
 
-/// Additive halo intensity for a dlight of `radius` (0.25..0.60).
+/// Additive halo intensity for a dlight of `radius` (0.20..0.45).
 pub fn halo_intensity(radius: f32) -> f32 {
     let r = if radius < 0.0 { 0.0 } else { radius }
     let k = if r > 400.0 { 1.0 } else { r / 400.0 }
     DL_HALO_BASE + DL_HALO_GAIN * k
+}
+
+/// Scale applied to every halo in a frame so the summed intensity of the
+/// halos drawn stays <= DL_HALO_TOTAL_MAX (1.0 when it already fits).
+pub fn halo_stack_scale(total: f32) -> f32 {
+    if total > DL_HALO_TOTAL_MAX {
+        DL_HALO_TOTAL_MAX / total
+    } else {
+        1.0
+    }
+}
+
+/// Halo radius (GLQuake R_RenderDlight `rad = radius * 0.35`).
+pub fn halo_radius(radius: f32) -> f32 {
+    radius * DL_HALO_SCALE
+}
+
+/// Halo scale (0..1) for a light at `origin`: 0 when the camera is inside the
+/// halo radius (`halo_view_inside`), ramping linearly to 1 over one halo
+/// radius of extra distance (`DL_HALO_FADE`). Multiply the halo intensity by
+/// this so near lights become small glows instead of a full-view veil.
+pub fn halo_fade(radius: f32, origin: [f32; 3], camera: Camera) -> f32 {
+    let k = halo_radius(radius)
+    if k <= 0.0 {
+        return 0.0
+    }
+    let dx = origin[0] - camera.x
+    let dy = origin[1] - camera.y
+    let dz = origin[2] - camera.z
+    let dist = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+    let d0 = k * DL_HALO_INSIDE
+    if dist < d0 {
+        return 0.0
+    }
+    let t = (dist - d0) / (k * DL_HALO_FADE)
+    if t > 1.0 {
+        1.0
+    } else {
+        t
+    }
+}
+
+/// Camera-inside-halo test for a light at `origin`: true when the camera is
+/// within `radius * 0.35 * DL_HALO_INSIDE` of the light (halo quad skipped,
+/// screen pulse used instead).
+pub fn halo_view_inside(radius: f32, origin: [f32; 3], camera: Camera) -> bool {
+    let k = halo_radius(radius) * DL_HALO_INSIDE
+    let dx = origin[0] - camera.x
+    let dy = origin[1] - camera.y
+    let dz = origin[2] - camera.z
+    dx * dx + dy * dy + dz * dz < k * k
+}
+
+/// GLQuake AddLightBlend replacement (gl_rlight.c:62-73): for every live light
+/// whose halo radius contains the camera, accumulate a screen blend with
+/// `a2 = radius * DL_FLASH_BLEND_SCALE` and the light's colour, using the same
+/// accumulation as V_CalcBlend: `a = a + a2*(1-a); w = a2/a;
+/// colour = colour*(1-w) + c*w`. Returns `(r, g, b, a)` for `draw_tint`
+/// (normal alpha blending, like R_PolyBlend); `a` is capped at
+/// DL_FLASH_BLEND_MAX so stacked inside lights cannot blacken/whiten the
+/// screen. Zero alpha when no live light is inside. The player's own muzzle
+/// flash sits 70 units ahead of the eye with radius 200 -> inside -> a ~0.06
+/// warm tint instead of a screen-filling quad.
+pub fn dlight_inside_flash(dls: DlightState, now: f32, camera: Camera) -> [f32; 4] {
+    let acc = [0.0f32, 0.0, 0.0, 0.0]
+    if dls.active == 0 {
+        return acc
+    }
+    let a: f32 = 0.0
+    for i in 0..DL_MAX {
+        let l = dls.lights[i]
+        if !l.alive || l.die < now || l.radius <= 0.0 {
+            continue
+        }
+        if !halo_view_inside(l.radius, l.origin, camera) {
+            continue
+        }
+        let a2 = l.radius * DL_FLASH_BLEND_SCALE
+        let a_new = a + a2 * (1.0 - a)
+        if a_new > 0.0 && a_new < 1.0 {
+            let w = a2 / a_new
+            acc[0] = acc[0] * (1.0 - w) + l.color[0] * w
+            acc[1] = acc[1] * (1.0 - w) + l.color[1] * w
+            acc[2] = acc[2] * (1.0 - w) + l.color[2] * w
+            a = a_new
+        }
+    }
+    if a > DL_FLASH_BLEND_MAX {
+        a = DL_FLASH_BLEND_MAX
+    }
+    acc[3] = a
+    acc
+}
+
+/// Draw the `dlight_inside_flash` (r, g, b, a) blend as the GLQuake AddLightBlend
+/// screen tint: `draw_tint` (alpha blend, before the HUD). No-op when a <= 0.
+pub fn draw_flash_blend(t: [f32; 4]) needs { Gl } {
+    draw_tint(t[0], t[1], t[2], t[3])
 }
 
 /// Alpha of the radial halo texel at normalised distance `r` from the centre
@@ -618,16 +753,33 @@ pub fn make_dlight_halo_texture() -> u32 needs { Gl } {
 /// skips the fan. We keep the radius*0.35 size, additive blending and depth
 /// write off, but draw a camera-facing textured quad per live dlight
 /// (procedural radial-falloff alpha, white * dlight colour * halo_intensity)
-/// with GL_SRC_ALPHA/GL_ONE so each light shows its colour. Lights whose
-/// origin is closer to the camera than rad are skipped (view inside; the
-/// AddLightBlend screen tint is not done). Call after the world/entity/fx
-/// passes and before the viewmodel (GLQuake R_RenderScene: R_RenderDlights
-/// at gl_rmain.c:967, R_DrawViewModel later): walls/entities in front of a
-/// halo still occlude it (depth test on), and the gun draws over it.
+/// with GL_SRC_ALPHA/GL_ONE so each light shows its colour.
+///   - Lights whose halo radius contains the camera (`halo_view_inside`) are
+///     skipped here; `dlight_inside_flash` + `draw_flash_blend` give the
+///     GLQuake AddLightBlend tint instead (the player's own muzzle flash is
+///     always "inside"). Lights just outside `rad` are faded in by `halo_fade`
+///     over one radius so a near light is a small glow, not a full-view veil.
+///   - Every halo is scaled by `halo_stack_scale(total)` so the summed
+///     additive intensity of all halos in the frame is <= DL_HALO_TOTAL_MAX
+///     (overlapping muzzle/explosion halos cannot sum to white).
+/// Call after the world/entity/fx passes and before the viewmodel (GLQuake
+/// R_RenderScene: R_RenderDlights at gl_rmain.c:967, R_DrawViewModel later):
+/// walls/entities in front of a halo still occlude it (depth test on), and
+/// the gun draws over it.
 pub fn draw_dlight_halos(dls: DlightState, now: f32, camera: Camera, halo_tex: u32) needs { Gl } {
     if halo_tex == 0 || dls.active == 0 {
         return
     }
+    // Pass 1: summed (faded) intensity of the halos that will be drawn.
+    let total: f32 = 0.0
+    for i in 0..DL_MAX {
+        let l = dls.lights[i]
+        if !l.alive || l.die < now || l.radius <= 0.0 {
+            continue
+        }
+        total += halo_intensity(l.radius) * halo_fade(l.radius, l.origin, camera)
+    }
+    let scale = halo_stack_scale(total)
     let (rx, ry, rz) = camera_right(camera)
     let (ux, uy, uz) = camera_up(camera)
     Gl.enable(FX_GL_BLEND)
@@ -642,14 +794,12 @@ pub fn draw_dlight_halos(dls: DlightState, now: f32, camera: Camera, halo_tex: u
         if !l.alive || l.die < now || l.radius <= 0.0 {
             continue
         }
-        let k = l.radius * DL_HALO_SCALE
-        let dx = l.origin[0] - camera.x
-        let dy = l.origin[1] - camera.y
-        let dz = l.origin[2] - camera.z
-        if dx * dx + dy * dy + dz * dz < k * k {
+        let fade = halo_fade(l.radius, l.origin, camera)
+        if fade <= 0.0 {
             continue
         }
-        let inten = halo_intensity(l.radius)
+        let k = halo_radius(l.radius)
+        let inten = halo_intensity(l.radius) * fade * scale
         Gl.color4f(l.color[0] * inten, l.color[1] * inten, l.color[2] * inten, 1.0)
         let ox = l.origin[0]
         let oy = l.origin[1]
@@ -923,15 +1073,81 @@ test "halo_math" {
     let a25 = halo_alpha(0.25)
     assert a25 > 0.5624 && a25 < 0.5626
     assert halo_alpha(1.0) == 0.0 && halo_alpha(1.5) == 0.0 && halo_alpha(-1.0) == 1.0
-    // Intensity: 0.25 + 0.35 * min(radius/400, 1): muzzle 200 -> 0.425,
-    // DIMLIGHT ~200 -> 0.425, explosion 350 -> 0.55625, BRIGHTLIGHT 400+ -> 0.60.
+    // Intensity: 0.20 + 0.25 * min(radius/400, 1): muzzle 200 -> 0.325,
+    // DIMLIGHT 209 -> 0.330625, explosion 350 -> 0.41875, BRIGHTLIGHT 400+ -> 0.45.
     let i200 = halo_intensity(200.0)
-    assert i200 > 0.424 && i200 < 0.426
+    assert i200 > 0.324 && i200 < 0.326
     let i350 = halo_intensity(350.0)
-    assert i350 > 0.556 && i350 < 0.557
+    assert i350 > 0.418 && i350 < 0.420
     let i400 = halo_intensity(400.0)
-    assert i400 > 0.599 && i400 < 0.601
-    assert halo_intensity(2000.0) == 0.6 && halo_intensity(-5.0) == 0.25
+    assert i400 > 0.449 && i400 < 0.451
+    assert halo_intensity(2000.0) == 0.45 && halo_intensity(-5.0) == 0.20
     // Halo half-size = radius * 0.35 (GLQuake R_RenderDlight rad).
     assert DL_HALO_SCALE == 0.35 && HALO_TEX_SIZE == 64
+    assert halo_radius(200.0) > 69.99 && halo_radius(200.0) < 70.01
+    // Stack cap: the summed halo intensity of a frame is scaled to <= 0.65.
+    assert halo_stack_scale(0.325) == 1.0
+    assert halo_stack_scale(0.65) == 1.0
+    let s2 = halo_stack_scale(1.0)
+    assert s2 > 0.649 && s2 < 0.651
+    let s3 = halo_stack_scale(1.3)
+    assert s3 > 0.499 && s3 < 0.501
+    let s4 = halo_stack_scale(0.0)
+    assert s4 == 1.0
+    // View-inside test: the player's own muzzle flash (200 radius, light 70
+    // units ahead of the eye) is inside (70 < 70*1.05); an explosion 200 away
+    // is not; a light 60 away with radius 350 (rad 122.5) is inside.
+    let cam = Camera.at(0.0, 0.0, 0.0, 0.0, 0.0)
+    assert halo_view_inside(200.0, [70.0, 0.0, 0.0], cam)
+    assert !halo_view_inside(200.0, [200.0, 0.0, 0.0], cam)
+    assert !halo_view_inside(200.0, [80.0, 0.0, 0.0], cam)
+    assert halo_view_inside(350.0, [60.0, 0.0, 0.0], cam)
+    assert !halo_view_inside(350.0, [200.0, 0.0, 0.0], cam)
+    // Fade: for radius 200, k = 70, inside below 73.5, ramps to 1 at 108.5
+    // (half a halo radius), 1 after that. A light at 150 with radius 260
+    // (debug-dlight; k 91, ramp 95.55..141.05) is full.
+    assert halo_fade(200.0, [70.0, 0.0, 0.0], cam) == 0.0
+    assert halo_fade(200.0, [73.0, 0.0, 0.0], cam) == 0.0
+    let fd = halo_fade(200.0, [80.0, 0.0, 0.0], cam)
+    assert fd > 0.184 && fd < 0.187
+    assert halo_fade(200.0, [108.5, 0.0, 0.0], cam) == 1.0
+    assert halo_fade(200.0, [200.0, 0.0, 0.0], cam) == 1.0
+    assert halo_fade(260.0, [150.0, 0.0, 0.0], cam) == 1.0
+    assert halo_fade(260.0, [90.0, 0.0, 0.0], cam) == 0.0
+    let fd260 = halo_fade(260.0, [100.0, 0.0, 0.0], cam)
+    assert fd260 > 0.097 && fd260 < 0.099
+    // Inside pulse (GLQuake AddLightBlend: a2 = radius*0.0003, alpha-blend
+    // accumulation, colour = the light's colour): muzzle 200 at 70 ahead ->
+    // (1.0, 0.85, 0.5, 0.06); explosion 350 at 60 ahead -> (1.0, 0.8, 0.5, 0.105).
+    let d = DlightState.new()
+    dl_spawn(mut d, 1.0, 0, [70.0, 0.0, 0.0], [1.0, 0.85, 0.5], 200.0, 0.1, 0.0, 0.0)
+    dl_advance(mut d, 1.0, 0.016)
+    let f = dlight_inside_flash(d, 1.0, cam)
+    assert f[0] > 0.999 && f[0] < 1.001 && f[1] > 0.849 && f[1] < 0.851 && f[2] > 0.499 && f[2] < 0.501
+    assert f[3] > 0.0599 && f[3] < 0.0601
+    let d2 = DlightState.new()
+    dl_spawn(mut d2, 1.0, 0, [60.0, 0.0, 0.0], [1.0, 0.8, 0.5], 350.0, 0.5, 0.0, 0.0)
+    dl_advance(mut d2, 1.0, 0.016)
+    let f2 = dlight_inside_flash(d2, 1.0, cam)
+    assert f2[1] > 0.799 && f2[1] < 0.801 && f2[3] > 0.1049 && f2[3] < 0.1051
+    // Far light: no pulse. Expired light: no pulse.
+    let d3 = DlightState.new()
+    dl_spawn(mut d3, 1.0, 0, [300.0, 0.0, 0.0], [1.0, 1.0, 1.0], 200.0, 1.0, 0.0, 0.0)
+    dl_advance(mut d3, 1.0, 0.016)
+    assert dlight_inside_flash(d3, 1.0, cam)[3] == 0.0
+    let d5 = DlightState.new()
+    dl_spawn(mut d5, 1.0, 0, [30.0, 0.0, 0.0], [1.0, 1.0, 1.0], 600.0, 0.05, 0.0, 0.0)
+    dl_advance(mut d5, 1.0, 0.016)
+    assert dlight_inside_flash(d5, 2.0, cam)[3] == 0.0
+    // Two inside lights accumulate (a = a + a2*(1-a)) and the alpha is capped
+    // at DL_FLASH_BLEND_MAX: 0.18 then 0.18 + 0.18*0.82 = 0.3276 -> 0.12.
+    let d4 = DlightState.new()
+    dl_spawn(mut d4, 1.0, 0, [30.0, 0.0, 0.0], [1.0, 1.0, 1.0], 600.0, 1.0, 0.0, 0.0)
+    dl_spawn(mut d4, 1.0, 0, [30.0, 1.0, 0.0], [0.2, 0.4, 1.0], 600.0, 1.0, 0.0, 0.0)
+    dl_advance(mut d4, 1.0, 0.016)
+    let f4 = dlight_inside_flash(d4, 1.0, cam)
+    assert f4[3] == DL_FLASH_BLEND_MAX
+    // Colour is the accumulation mix: w2 = 0.18/0.3276 = 0.5495 ->
+    // r = 1*(1-w2) + 0.2*w2 = 0.56, b = 1*(1-w2) + 1.0*w2 = 1.0.
+    assert f4[0] > 0.555 && f4[0] < 0.565 && f4[2] > 0.999 && f4[2] < 1.001
 }

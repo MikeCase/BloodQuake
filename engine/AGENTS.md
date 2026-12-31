@@ -963,3 +963,99 @@ Run `blood check` and `blood test` after edits (both auto-sync disk).
   for pixel comparisons. (5) e1m2's visible door/grunts are ~370-530 units from the spawn ledge
   (the room floor is at z 200 while the spawn eye is 310-319); a dlight 150 ahead of spawn lights
   the foreground platform only.
+
+## Scars (blood 0.0.23, R11: muzzle flash white-out — bounded lightmap dlight add, halo fade + stack cap, AddLightBlend)
+
+- SYMPTOM (user bug): "sometimes the muzzle flash is SUPER bright". Player muzzle light
+  (`dl_player_muzzle`, `play.blood`): radius 200, colour (1.0, 0.85, 0.5), life 0.1 s, at
+  eye + forward*70, transient key 0 (same pool as explosions).
+- ROOT CAUSE — TWO UNBOUNDED ADDITIVE TERMS ON THE SAME LIGHT:
+  1. Lightmap add: `dl_texel_add` was raw `(radius - dist) * DL_TEXEL_GAIN (2.0) * colour` =
+     +400 at the light centre, +240 on a wall 80 units away, +120 at 140 -> every texel within
+     ~145 units went >= 255 and clamped (white) for the whole 0.1 s; the baked texture and its
+     lightstyle went with it. Measured `--no-flashblend` (lightmap only): flash frames mean lum
+     ~44.5 vs 23.6 baseline.
+  2. Halo quad: half-size `radius * 0.35` = 70 = the camera-light distance exactly; the skip
+     test was `dist < k`, so the halo was skipped when the camera was inside but drawn at full
+     0.425 centre additive the moment the light was > 70 away. Walking moves the eye ~2.8
+     units/frame, so over the 0.1 s life the camera crossed that boundary: the "sometimes" was
+     a full-screen additive veil on top of an already saturated lightmap. Measured default
+     (both): frame 48 mean 62.3 / p99 147.7 vs 23.2 / 77 baseline, saturation 0.01% >= 250.
+  3. GLQuake reference: `gl_flashblend` default 1 (`gl_rmain.c:95`); `R_PushDlights` returns
+     early when flashblend is on (`gl_rlight.c:209`) and `R_DrawBrushModel` only marks
+     world/brush dlights when `!gl_flashblend` (`gl_rsurf.c:1130`) -> with halos ON world
+     surfaces get NO lightmap dlight add in C. Alias/viewmodel dlight adds are unconditional
+     (`gl_rmain.c:482-498`, `689-701`); `R_RenderDlights` returns early with flashblend off
+     (`gl_rlight.c:118`). Inside `rad`, C does `AddLightBlend(1, 0.5, 0, radius*0.0003)` and
+     SKIPS the fan (`gl_rlight.c:85-90`); the blend accumulates in `v_blend` (V_CalcBlend) and
+     R_PolyBlend draws it as a normal alpha blend.
+  - DECISION: keep BOTH terms (the R9 lightmap dlight path is the main wall-lighting look and
+    `--no-flashblend` stays the lightmap-only diagnostic) but bound each, and add the inside
+    screen blend like C. Not a pure mirror of C (C's default = halo only for surfaces).
+- FIX:
+  - `dlights.blood`: `DL_TEXEL_MAX = 120.0` — `dl_texel_add` clamps each channel of the summed
+    add to 120 (base ~60 -> ~180, ~3x, never 255; overlapping muzzle + explosion + monster
+    muzzles also bounded). Tests: `dl_texel_add_and_near` (r 120 at 0/16/40 units, 0 at 100),
+    `dl_sources` (3 overlapping lights -> (120, 120, 120)).
+  - `fx.blood`: `DL_HALO_BASE 0.20` + `DL_HALO_GAIN 0.25` -> 0.325 muzzle (was 0.425), 0.419
+    explosion 350, 0.45 BRIGHTLIGHT (was 0.60). `DL_HALO_TOTAL_MAX 0.65` +
+    `halo_stack_scale(total)`: `draw_dlight_halos` is two-pass — pass 1 sums the faded
+    intensities of the halos it will draw, every halo is scaled so the sum <= 0.65 (additive
+    total <= ~166/255). `DL_HALO_INSIDE 1.05` + `halo_fade(radius, origin, camera)`: 0 inside
+    `k*1.05`, linear to 1 at `k*1.5` (k = radius*0.35); fade <= 0 skips the quad; both passes
+    use it. `halo_radius`, `halo_view_inside` helpers. `DL_FLASH_BLEND_SCALE 0.0003`,
+    `DL_FLASH_BLEND_MAX 0.12`; `dlight_inside_flash(dls, now, camera) -> [r,g,b,a]` with the
+    GLQuake V_CalcBlend accumulation (`a = a + a2*(1-a); w = a2/a; c = c*(1-w) + lc*w`,
+    a2 = radius*0.0003), alpha capped at 0.12; `draw_flash_blend(t)` -> `draw_tint` (normal
+    alpha blend, like R_PolyBlend). Test `halo_math` extended (fade, stack scale, inside pulse
+    accumulation / colour mix / cap, far + expired lights).
+  - `play.blood`: after `tint_blend`/`draw_tint`, `if !opts.no_flashblend {
+    dlight_inside_flash(...); draw_flash_blend(...) }` — gated like C (flashblend 0 = no
+    AddLightBlend). `--no-flashblend` now means "capped lightmap dlight adds only" (no halo, no
+    inside tint). Halo call site comment updated.
+  - `window.blood`: USAGE + `no_flashblend` doc. `lightmap.blood`: `lm_dlight_fill` expects the
+    120 cap (t00 (120,100,50), t10 (120,84,42), t21 (120,64,32), two lights (120,120,100);
+    gutter tests follow).
+- RESULTS (Xvfb :99 1024x768, `--play-input "walk=8,jump=40,fire=40" --mute --screenshot-at N`,
+  scene region y 25..678; old = HEAD 7452ee6 binary built in a worktree at /tmp/opencode/r11-base,
+  same args, same helper /tmp/opencode/r11-shot.sh, r11-shot3.sh, r11-e1m2.sh):
+  - default (lightmap + halo + inside tint), mean / p99:
+    frame 46 pre 22.9/77.1 -> 23.3/76.9 | frame 48 62.3/147.7 -> 51.5/96.0 | frame 50 44.8/97.6
+    -> 50.9/98.5 | frame 52 44.3/97.7 -> 52.0/100.3 | frame 60/62 pre+post both ~23.4/82.
+    >= 250 saturation: old 0.01% at frame 48; new 0.00% on every frame. Peak mean dropped
+    2.7x -> 2.2x baseline, peak p99 148 -> 96.
+  - `--no-flashblend` (lightmap only): frame 48 old 45.8/100.3 -> new 40.4/90.3. Default new =
+    lightmap 40.4 + inside tint ~11 (0.06 alpha over the full screen, the GLQuake AddLightBlend
+    amount).
+  - looking down at the floor (`--play-look 35,90`): frame 48 old 56.0/111.7 -> new 46.2/89.1.
+  - e1m2 firefight (`--map e1m2 --play-input walk=45,fire=120`, ffmpeg 30fps; spawned=5
+    active_peak=2): old peak frame 57 mean 43.9 p99 107.0 >=250 0.03% -> new 40.2/86.5/0.00%.
+  - `--debug-dlight` still visible: spawn, no input, frame 50: blue-ish pixels
+    (b > r+15 & b > 60) 7.79% old -> 3.49% new, mean rgb (45.1,42.7,30.7); `--debug-dlight
+    --no-flashblend` 1.30% -> 0.13% (the 120 cap also bounds the blue texel add: add
+    (30,66,120)); `--debug-dlight` + fire frame 50: active_peak=2, blue-ish 2.86%.
+  - smoke `--frames 300 --play-input "walk=60,jump=8,fire=20" --mute`: 300/300 presented,
+    glGetError 0, fps=72.7 frame_ms=13.92 draw_us=12693, `dlights: spawned=1 active_peak=1
+    rebuilds=2 dl_faces=212 flashblend=true alias_lit=0`.
+  - gates: workspace `blood check` ok, `blood lint` 0 findings, `blood test` 231/231 (engine
+    59/59, re-run `--engine native`), engine `blood build` ok. (Workspace-root `blood build`
+    errors "workspace root without a package.blood" — build in `engine/`.)
+- Screenshots: `/tmp/opencode/bq_muzzle_fix_baseline.png` (old frame 46, baseline),
+  `bq_muzzle_fix_before.png` (old frame 48: corridor washed gold-white), `bq_muzzle_fix_during.png`
+  (new frame 48: warm lit corridor, texture detail intact), `bq_muzzle_fix_during_f52.png`,
+  `bq_muzzle_fix_after.png` (new frame 62, back to baseline), `bq_muzzle_fix_during_nohalo.png`
+  (new `--no-flashblend` frame 48), `bq_muzzle_fix_debug_dlight.png` (new, no input,
+  `--debug-dlight`: blue haze at the corridor mouth), `bq_muzzle_fix_e1m2_before.png` /
+  `bq_muzzle_fix_e1m2_after.png` (e1m2 firefight ffmpeg frame 0057).
+- Friction: (1) The first fade span (1.0*k) dimmed the `--debug-dlight` halo to a barely visible
+  0.27% blue-ish pixels because the debug light sits at 150 with radius 260 (k 91) -> fade
+  0.598; half a halo radius (DL_HALO_FADE 0.5) makes 1.5*k the full-intensity point (debug
+  150 > 141 full, muzzle 70-85 still faded) -> 3.49%. (2) `--no-flashblend` must also skip the
+  inside tint (C's R_RenderDlights only runs with flashblend on) or the flag stops meaning
+  "lightmap only" (it was +11 mean lum on flash frames before the gate). (3) `--screenshot-at
+  N` is deterministic per frame while ffmpeg wall-clock capture drifts with fps/load — use
+  `--screenshot-at` for A/B numbers, ffmpeg only for continuous sequences. (4) `blood test`
+  reports cached results when only comments changed (`executed=0 cached=59`); `--engine native`
+  forces all cases. (5) The muzzle light's 0.1 s lifetime spans 7-9 frames depending on fps, so
+  "after" frames must be >= 60 to be sure the flash is gone (frame 56 was flash in one run,
+  baseline in another).
