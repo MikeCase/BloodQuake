@@ -333,7 +333,7 @@ pub fn ModelStore.load_named(mut s: ModelStore, mut fs: Fs, name: str) -> ModelI
                 let mins = bounds.0
                 let maxs = bounds.1
                 let w = build_world(bsp, pal)
-                let World { textures, batches, submodels } = w
+                let World { textures, batches, submodels, .. } = w
                 let model_batches = if submodels.len() > 0 {
                     let sms = submodels
                     match sms.try_remove(0) {

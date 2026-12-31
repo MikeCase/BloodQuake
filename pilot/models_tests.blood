@@ -232,12 +232,14 @@ test "ModelStore load_named loads standalone BSP brush model with palette" {
         assert data.textures[0].rgb[1] == 8
         assert data.textures[0].rgb[2] == 238
         assert data.batches.len() == 1
-        assert data.batches[0].texture == 0
+        assert data.batches[0].texture == 0 && data.batches[0].kind == 0
         assert data.batches[0].vertices.len() == 3
-        // Face lightmap sample 0 -> palette[0x10] = (16, 8, 239).
-        assert data.batches[0].vertices[0].r == 16
-        assert data.batches[0].vertices[0].g == 8
-        assert data.batches[0].vertices[0].b == 239
+        // R7: legacy r/g/b are white; lighting comes from the face lightmap.
+        assert data.batches[0].vertices[0].r == 255
+        assert data.batches[0].vertices[0].g == 255
+        assert data.batches[0].vertices[0].b == 255
+        assert data.batches[0].vertices[0].lm == 0
+        assert data.batches[0].vertices[0].lu == 0.5 && data.batches[0].vertices[0].lv == 0.5
 
         // Cached by name.
         let again = store.load_named(mut fs, "maps/b_test.bsp")

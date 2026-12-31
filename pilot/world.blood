@@ -1,5 +1,6 @@
 // BloodQuake pilot: pure-data world builder. Turns the parsed BSP faces +
-// palette into render-ready triangle batches for a GL 1.x renderer.
+// palette into render-ready triangle batches, per-face lightmaps, mip levels
+// and surface-kind batches for a GL 1.x renderer.
 //
 // Formulas matched from WinQuake:
 //   texture UV: gl_rsurf.c BuildSurfaceDisplayList (lines 1494-1502):
@@ -7,13 +8,26 @@
 //     t = (DotProduct(pos, vecs[1]) + vecs[1][3]) / texture.height
 //     drawn as glTexCoord2f(v[3], v[4]) (gl_rsurf.c 333/344) with rows
 //     uploaded top-to-bottom (gl_draw.c GL_Upload8 1185-1223) -> NO v-flip.
-//   lightmap sample coords follow GLQuake's per-surface extents:
-//     s = (dot(pos, vecs[0]) + vecs[0][3] - texturemins[0]) >> 4
-//     t = (dot(pos, vecs[1]) + vecs[1][3] - texturemins[1]) >> 4
-//     face lm size = (extents>>4)+1 in each axis, sample = lightmap[t*smax+s].
-//     Only light style styles[0] is used (static); styles past 0 ignored.
-//     Contract simplification: lightmap byte is expanded as palette.rgb(byte).
-//   sky/liquid faces are emitted as ordinary textured geometry (no warp).
+//   lightmaps (R7): raw per-face grayscale intensity samples from BSP
+//     lightdata, transposed to pixel-major style-interleaved layout:
+//       samples[(y*width + x)*num_styles + j], j = style slot 0..num_styles-1.
+//     width = (extents[0]>>4)+1, height = (extents[1]>>4)+1.
+//     Skipped when lightofs == -1, styles[0] == 255, or the face is a special
+//     sky/turb surface (gl_rsurf.c GL_CreateSurfaceLightmap skips
+//     SURF_DRAWSKY|SURF_DRAWTURB).
+//   per-vertex lightmap coords (lu/lv): GLQuake's local atlas coord
+//     (gl_rsurf.c 1507-1528: s = (dot+off - texturemins + light_s*16 + 8)/16):
+//     relative to the face's lightmap block we emit
+//       lu = clamp((dot(pos, vecs[0]) + vecs[0][3] - texturemins[0]) / 16,
+//                  0, width-1) + 0.5
+//     and lv likewise. Range is texel centers [0.5, width-0.5]; the engine maps
+//     to atlas as (block_x + lu)/atlasW. No lightmap -> lu=lv=0.
+//   r/g/b legacy fields are kept for compatibility and set to 255,255,255;
+//     lighting now comes from lm/lu/lv + FaceLightmap.samples.
+//   texture mips: RGB8 palette-expanded levels 0..3 at dims w>>i, h>>i from
+//     the miptex offsets; level 0 equals rgb.
+//   surface kind: 0 normal, 1 sky (SURF_DRAWSKY), 2 turb (SURF_DRAWTURB);
+//     sky/turb faces are emitted as separate per-texture batches.
 
 namespace q1fs
 
@@ -27,10 +41,14 @@ pub struct WorldVertex {
     pub r: u8
     pub g: u8
     pub b: u8
+    pub lm: u32
+    pub lu: f32
+    pub lv: f32
 }
 
 pub struct WorldBatch {
     pub texture: u64
+    pub kind: u8 // 0 normal, 1 sky, 2 turb
     pub vertices: Vec<WorldVertex>
 }
 
@@ -39,6 +57,17 @@ pub struct WorldTexture {
     pub width: u64
     pub height: u64
     pub rgb: Vec<u8>
+    pub mips: Vec<Vec<u8>> // RGB8 mip levels 0..3; level 0 == rgb
+}
+
+/// Raw lightmap for one face. Samples are pixel-major, style-interleaved:
+/// samples[(y * width + x) * num_styles + j], values are raw BSP intensities.
+pub struct FaceLightmap {
+    pub width: u64
+    pub height: u64
+    pub styles: [u8; 4]
+    pub num_styles: u64
+    pub samples: Vec<u8>
 }
 
 /// Batches for one BSP submodel (`*N` entity model). Texture indices share the
@@ -51,21 +80,62 @@ pub struct World {
     pub textures: Vec<WorldTexture>
     pub batches: Vec<WorldBatch>
     pub submodels: Vec<SubmodelBatches>
+    pub lightmaps: Vec<FaceLightmap>
+}
+
+/// Expands mip levels 0..3 from a BSP miptex into RGB8 using the palette.
+/// Stops at the first absent/short level.
+priv fn world_expand_mips(tex: Texture, palette: Palette) -> Vec<Vec<u8>> {
+    let mips: Vec<Vec<u8>> = Vec.with_capacity(MIPLEVELS)
+    let w = tex.width.to_u64()
+    let h = tex.height.to_u64()
+    let level: u64 = 0
+    while level < MIPLEVELS {
+        let lw = w >> level
+        let lh = h >> level
+        if lw == 0 || lh == 0 {
+            break
+        }
+        let count = lw * lh
+        if count > std.u64.MAX / 3 {
+            break
+        }
+        match tex.mip_data(level) {
+            .Some(data) => {
+                if data.len() != count {
+                    break
+                }
+                let rgb: Vec<u8> = Vec.with_capacity(count * 3)
+                for k in 0..count {
+                    let c = palette.rgb(data[k])
+                    rgb.push(c.0)
+                    rgb.push(c.1)
+                    rgb.push(c.2)
+                }
+                mips.push(rgb)
+            }
+            .None => break,
+        }
+        level += 1
+    }
+    mips
 }
 
 /// Builds batches for faces [face_start, face_start + face_count). Used for
-/// both the world faces and each submodel face range.
+/// both the world faces and each submodel face range. Lightmaps are shared
+/// across calls via `lightmaps` / `lm_map` (indexed by face number).
 priv fn world_build_face_batches(
     bsp: Bsp,
-    palette: Palette,
     face_start: u64,
     face_count: u64,
     textures: [WorldTexture],
     map: [Option<u64>],
+    mut lightmaps: Vec<FaceLightmap>,
+    mut lm_map: Vec<Option<u32>>,
 ) -> Vec<WorldBatch> {
     let batches: Vec<WorldBatch> = Vec.with_capacity(textures.len())
-    let batch_slots: Vec<Option<u64>> = Vec.with_capacity(textures.len())
-    for _ in 0..textures.len() {
+    let batch_slots: Vec<Option<u64>> = Vec.with_capacity(textures.len() * 3)
+    for _ in 0..textures.len() * 3 {
         batch_slots.push(.None)
     }
 
@@ -117,10 +187,59 @@ priv fn world_build_face_batches(
             continue
         }
 
+        let kind: u8 = if (f.flags & SURF_DRAWSKY) != 0 {
+            1
+        } else if (f.flags & SURF_DRAWTURB) != 0 {
+            2
+        } else {
+            0
+        }
+
         let smax = ((f.extents[0].to_i64() >> 4) + 1).to_u64()
         let tmax = ((f.extents[1].to_i64() >> 4) + 1).to_u64()
         let tw = textures[world_tex].width.to_f32()
         let th = textures[world_tex].height.to_f32()
+        let max_u = (smax - 1).to_f32()
+        let max_v = (tmax - 1).to_f32()
+
+        // Face lightmap: shared by face number across world/submodel passes.
+        let lm_index: u32 = 0xFFFFFFFF
+        if kind == 0 && f.lightofs >= 0 && f.styles[0] != 255 {
+            match lm_map[fi] {
+                .Some(existing) => {
+                    lm_index = existing
+                }
+                .None => {
+                    let ns: u64 = 0
+                    while ns < MAXLIGHTMAPS && f.styles[ns] != 255 {
+                        ns += 1
+                    }
+                    let need = smax * tmax * ns
+                    let off = f.lightofs.to_u64()
+                    if need > 0 && off <= bsp.lightdata.len() && need <= bsp.lightdata.len() - off {
+                        let surfsize = smax * tmax
+                        let samples: Vec<u8> = Vec.with_capacity(need)
+                        // BSP layout is style-major; transpose to pixel-major:
+                        // samples[(y*width + x)*num_styles + j].
+                        for p in 0..surfsize {
+                            for j in 0..ns {
+                                samples.push(bsp.lightdata[off + j * surfsize + p])
+                            }
+                        }
+                        let id = lightmaps.len().to_u32()
+                        lightmaps.push(FaceLightmap {
+                            width: smax,
+                            height: tmax,
+                            styles: f.styles,
+                            num_styles: ns,
+                            samples,
+                        })
+                        lm_map[fi] = .Some(id)
+                        lm_index = id
+                    }
+                }
+            }
+        }
 
         // Resolve one WorldVertex per face corner.
         let face_verts: Vec<WorldVertex> = Vec.with_capacity(n)
@@ -137,40 +256,25 @@ priv fn world_build_face_batches(
                 + pos[2] * tx.vecs[1][2]
                 + tx.vecs[1][3]
 
-            let r: u8 = 255
-            let g: u8 = 255
-            let b: u8 = 255
-            if f.styles[0] != 255 && f.lightofs >= 0 {
-                match bsp.face_lightmap(fi) {
-                    .Some(lm) => {
-                        let local_s = s_raw - f.texturemins[0].to_f32()
-                        let local_t = t_raw - f.texturemins[1].to_f32()
-                        let raw_s = local_s.to_i64() >> 4
-                        let raw_t = local_t.to_i64() >> 4
-                        let si = if raw_s < 0 {
-                            0
-                        } else if raw_s.to_u64() >= smax {
-                            smax - 1
-                        } else {
-                            raw_s.to_u64()
-                        }
-                        let ti = if raw_t < 0 {
-                            0
-                        } else if raw_t.to_u64() >= tmax {
-                            tmax - 1
-                        } else {
-                            raw_t.to_u64()
-                        }
-                        let idx = ti * smax + si
-                        if idx < lm.len() {
-                            let col = palette.rgb(lm[idx])
-                            r = col.0
-                            g = col.1
-                            b = col.2
-                        }
-                    }
-                    .None => {}
+            let lu: f32 = 0.0
+            let lv: f32 = 0.0
+            if lm_index != 0xFFFFFFFF {
+                let local_s = s_raw - f.texturemins[0].to_f32()
+                let local_t = t_raw - f.texturemins[1].to_f32()
+                lu = local_s / 16.0
+                if lu < 0.0 {
+                    lu = 0.0
+                } else if lu > max_u {
+                    lu = max_u
                 }
+                lu += 0.5
+                lv = local_t / 16.0
+                if lv < 0.0 {
+                    lv = 0.0
+                } else if lv > max_v {
+                    lv = max_v
+                }
+                lv += 0.5
             }
 
             face_verts.push(WorldVertex {
@@ -179,15 +283,19 @@ priv fn world_build_face_batches(
                 z: pos[2],
                 u: s_raw / tw,
                 v: t_raw / th,
-                r,
-                g,
-                b,
+                r: 255,
+                g: 255,
+                b: 255,
+                lm: lm_index,
+                lu,
+                lv,
             })
         }
 
-        // Get or create the batch for this world texture.
+        // Get or create the batch for this (texture, kind).
+        let key = world_tex * 3 + kind.to_u64()
         let batch_idx: u64 = 0
-        match batch_slots[world_tex] {
+        match batch_slots[key] {
             .Some(bi) => {
                 batch_idx = bi
             }
@@ -195,9 +303,10 @@ priv fn world_build_face_batches(
                 let bi = batches.len()
                 batches.push(WorldBatch {
                     texture: world_tex,
+                    kind,
                     vertices: Vec.with_capacity((n - 2) * 3),
                 })
-                batch_slots[world_tex] = .Some(bi)
+                batch_slots[key] = .Some(bi)
                 batch_idx = bi
             }
         }
@@ -215,7 +324,7 @@ priv fn world_build_face_batches(
 }
 
 pub fn build_world(bsp: Bsp, palette: Palette) -> World {
-    // Expand every bsp texture with level-0 pixels into RGB, preserving BSP
+    // Expand every bsp texture (level 0 + mip levels) into RGB, preserving BSP
     // order; map[b] = Some(world index) or None when the slot was missing.
     let textures: Vec<WorldTexture> = Vec.with_capacity(bsp.textures.len())
     let map: Vec<Option<u64>> = Vec.with_capacity(bsp.textures.len())
@@ -225,21 +334,16 @@ pub fn build_world(bsp: Bsp, palette: Palette) -> World {
             let w = tex.width.to_u64()
             let h = tex.height.to_u64()
             if w > 0 && h > 0 {
-                let wh = w * h
-                if tex.pixels.len() >= wh && wh <= std.u64.MAX / 3 {
-                    let rgb: Vec<u8> = Vec.with_capacity(wh * 3)
-                    for k in 0..wh {
-                        let c = palette.rgb(tex.pixels[k])
-                        rgb.push(c.0)
-                        rgb.push(c.1)
-                        rgb.push(c.2)
-                    }
+                let mips = world_expand_mips(tex, palette)
+                if mips.len() > 0 {
                     let wi = textures.len()
+                    let rgb = mips[0].view_of().to_vec()
                     textures.push(WorldTexture {
                         name: tex.name_str(),
                         width: w,
                         height: h,
                         rgb,
+                        mips,
                     })
                     mapped = .Some(wi)
                 }
@@ -248,13 +352,20 @@ pub fn build_world(bsp: Bsp, palette: Palette) -> World {
         map.push(mapped)
     }
 
+    let lightmaps: Vec<FaceLightmap> = []
+    let lm_map: Vec<Option<u32>> = Vec.with_capacity(bsp.faces.len())
+    for _ in 0..bsp.faces.len() {
+        lm_map.push(.None)
+    }
+
     let batches = world_build_face_batches(
         bsp,
-        palette,
         0,
         bsp.faces.len(),
         textures.view_of(),
         map.view_of(),
+        mut lightmaps,
+        mut lm_map,
     )
 
     // Submodels index = BSP submodel number; each entry builds faces
@@ -268,14 +379,15 @@ pub fn build_world(bsp: Bsp, palette: Palette) -> World {
         let fcount = if sm.numfaces < 0 { 0 } else { sm.numfaces.to_u64() }
         let sb = world_build_face_batches(
             bsp,
-            palette,
             fstart,
             fcount,
             textures.view_of(),
             map.view_of(),
+            mut lightmaps,
+            mut lm_map,
         )
         submodels.push(SubmodelBatches { batches: sb })
     }
 
-    World { textures, batches, submodels }
+    World { textures, batches, submodels, lightmaps }
 }

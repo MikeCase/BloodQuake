@@ -192,7 +192,7 @@ priv fn wt_palette() -> Palette fails { PaletteError } {
     Palette.parse(v.view_of())?
 }
 
-test "quad face triangulates with expected UVs and lightmap colours" {
+test "quad face triangulates with expected UVs, lightmap ref, lu/lv and mips" {
     let bsp = Bsp.parse(std.bytes.Bytes.from_vec(wt_quad_bsp()))?
     let pal = wt_palette()?
     let world = build_world(bsp, pal)
@@ -202,48 +202,68 @@ test "quad face triangulates with expected UVs and lightmap colours" {
     assert world.textures[0].width == 16 && world.textures[0].height == 16
     assert world.textures[0].rgb.len() == 768
     assert world.textures[0].rgb[0] == 17 && world.textures[0].rgb[1] == 8 && world.textures[0].rgb[2] == 238
+    assert world.textures[0].mips.len() == 4
+    assert world.textures[0].mips[0].len() == 768
+    assert world.textures[0].mips[1].len() == 192
+    assert world.textures[0].mips[2].len() == 48
+    assert world.textures[0].mips[3].len() == 12
+    assert world.textures[0].mips[0] == world.textures[0].rgb
+    // mip level 1 pixels are zero -> palette[0] = (0, 0, 255).
+    assert world.textures[0].mips[1][0] == 0 && world.textures[0].mips[1][1] == 0 && world.textures[0].mips[1][2] == 255
     assert world.textures[1].name == "texb"
     assert world.textures[1].rgb[0] == 34 && world.textures[1].rgb[1] == 17 && world.textures[1].rgb[2] == 221
+    assert world.textures[1].mips.len() == 4
+    assert world.textures[1].mips[3].len() == 12
 
     assert world.batches.len() == 2
-    assert world.batches[0].texture == 0
-    assert world.batches[1].texture == 1
+    assert world.batches[0].texture == 0 && world.batches[0].kind == 0
+    assert world.batches[1].texture == 1 && world.batches[1].kind == 0
+    assert world.lightmaps.len() == 1
+    let lm = world.lightmaps[0]
+    assert lm.width == 2 && lm.height == 2
+    assert lm.styles[0] == 0 && lm.styles[1] == 255
+    assert lm.num_styles == 1
+    assert lm.samples.len() == 4
+    assert lm.samples[0] == 0x10 && lm.samples[1] == 0x20 && lm.samples[2] == 0x30 && lm.samples[3] == 0x40
 
     // Face 0 is a quad: fan (0,1,2) + (0,2,3) = 2 triangles = 6 vertices.
     let v = world.batches[0].vertices
     assert v.len() == 6
     assert v.len() % 3 == 0
 
-    // A (0,0,0): u0 v0, lightmap index 0 -> palette[0x10] = 16,8,239
+    // A (0,0,0): u0 v0, lm 0, lu/lv 0.5/0.5 (texel centers), legacy rgb white.
     assert v[0].x == 0.0 && v[0].y == 0.0 && v[0].z == 0.0
     assert v[0].u == 0.0 && v[0].v == 0.0
-    assert v[0].r == 16 && v[0].g == 8 && v[0].b == 239
+    assert v[0].lm == 0 && v[0].lu == 0.5 && v[0].lv == 0.5
+    assert v[0].r == 255 && v[0].g == 255 && v[0].b == 255
 
-    // B (16,0,0): u1 v0, lightmap index 1 -> palette[0x20] = 32,16,223
+    // B (16,0,0): u1 v0, lu/lv 1.5/0.5.
     assert v[1].x == 16.0 && v[1].y == 0.0
     assert v[1].u == 1.0 && v[1].v == 0.0
-    assert v[1].r == 32 && v[1].g == 16 && v[1].b == 223
+    assert v[1].lm == 0 && v[1].lu == 1.5 && v[1].lv == 0.5
 
-    // C (16,16,0): u1 v1, lightmap index 3 -> palette[0x40] = 64,32,191
+    // C (16,16,0): u1 v1, lu/lv 1.5/1.5.
     assert v[2].x == 16.0 && v[2].y == 16.0
     assert v[2].u == 1.0 && v[2].v == 1.0
-    assert v[2].r == 64 && v[2].g == 32 && v[2].b == 191
+    assert v[2].lm == 0 && v[2].lu == 1.5 && v[2].lv == 1.5
 
     // Second triangle starts at A again.
     assert v[3].x == 0.0 && v[3].y == 0.0 && v[3].u == 0.0 && v[3].v == 0.0
-    assert v[3].r == 16 && v[3].g == 8 && v[3].b == 239
+    assert v[3].lm == 0 && v[3].lu == 0.5 && v[3].lv == 0.5
 
-    // C again, then D (0,16,0): lightmap index 2 -> palette[0x30] = 48,24,207
+    // C again, then D (0,16,0): lu/lv 0.5/1.5.
     assert v[4].x == 16.0 && v[4].y == 16.0 && v[4].u == 1.0 && v[4].v == 1.0
-    assert v[4].r == 64 && v[4].g == 32 && v[4].b == 191
+    assert v[4].lm == 0 && v[4].lu == 1.5 && v[4].lv == 1.5
     assert v[5].x == 0.0 && v[5].y == 16.0 && v[5].u == 0.0 && v[5].v == 1.0
-    assert v[5].r == 48 && v[5].g == 24 && v[5].b == 207
+    assert v[5].lm == 0 && v[5].lu == 0.5 && v[5].lv == 1.5
 
-    // Face 1: triangle with no lightmap (styles[0] == 255, lightofs -1) -> white.
+    // Face 1: triangle with no lightmap (styles[0] == 255, lightofs -1) -> lm MAX.
     let v2 = world.batches[1].vertices
     assert v2.len() == 3
     assert v2[0].x == 0.0 && v2[1].x == 16.0 && v2[2].x == 16.0 && v2[2].y == 16.0
     assert v2[0].u == 0.0 && v2[1].u == 1.0 && v2[2].v == 1.0
+    assert v2[0].lm == 0xFFFFFFFF && v2[1].lm == 0xFFFFFFFF && v2[2].lm == 0xFFFFFFFF
+    assert v2[0].lu == 0.0 && v2[0].lv == 0.0
     assert v2[0].r == 255 && v2[0].g == 255 && v2[0].b == 255
     assert v2[1].r == 255 && v2[1].g == 255 && v2[1].b == 255
     assert v2[2].r == 255 && v2[2].g == 255 && v2[2].b == 255
@@ -265,6 +285,8 @@ test "faces sharing a texture accumulate into one batch" {
     assert v.len() == 9
     assert v[6].r == 255 && v[6].g == 255 && v[6].b == 255
     assert v[6].x == 0.0 && v[7].x == 16.0 && v[8].x == 16.0
+    assert v[0].lm == 0 && v[6].lm == 0xFFFFFFFF
+    assert world.lightmaps.len() == 1
 }
 
 test "missing texture skips faces and yields no batches" {
@@ -278,9 +300,10 @@ test "missing texture skips faces and yields no batches" {
     let world = build_world(bsp, pal)
     assert world.textures.len() == 0
     assert world.batches.len() == 0
+    assert world.lightmaps.len() == 0
 }
 
-test "lightofs -1 makes a styled face white" {
+test "lightofs -1 gives lm MAX and legacy white" {
     let raw = wt_quad_bsp()
     let face_ofs = wt_lump_ofs(raw, LUMP_FACES)
     // Face0 lightofs at +16 -> -1 (style0 remains 0).
@@ -288,8 +311,11 @@ test "lightofs -1 makes a styled face white" {
     let bsp = Bsp.parse(std.bytes.Bytes.from_vec(patched))?
     let pal = wt_palette()?
     let world = build_world(bsp, pal)
+    assert world.lightmaps.len() == 0
     let v = world.batches[0].vertices
     assert v.len() == 6
+    assert v[0].lm == 0xFFFFFFFF && v[0].lu == 0.0 && v[0].lv == 0.0
+    assert v[2].lm == 0xFFFFFFFF
     assert v[0].r == 255 && v[0].g == 255 && v[0].b == 255
     assert v[2].r == 255 && v[2].g == 255 && v[2].b == 255
 }
@@ -340,6 +366,7 @@ test "submodel batches reuse world textures and face ranges" {
     assert world.textures.len() == 2
     assert world.batches.len() == 2
     assert world.submodels.len() == 4
+    assert world.lightmaps.len() == 1
 
     // submodel 0 duplicates the whole world face range.
     assert world.submodels[0].batches.len() == 2
@@ -351,13 +378,89 @@ test "submodel batches reuse world textures and face ranges" {
     assert world.submodels[1].batches[0].texture == 0
     assert world.submodels[1].batches[0].vertices.len() == 6
     assert world.submodels[1].batches[0].vertices[1].u == 1.0
+    assert world.submodels[1].batches[0].vertices[0].lm == 0
+    assert world.submodels[1].batches[0].kind == 0
 
     // submodel 2: face 1 only -> texb batch, same texture index base (1).
     assert world.submodels[2].batches.len() == 1
     assert world.submodels[2].batches[0].texture == 1
     assert world.submodels[2].batches[0].vertices.len() == 3
     assert world.textures[1].name == "texb"
+    assert world.submodels[2].batches[0].vertices[0].lm == 0xFFFFFFFF
 
     // submodel 3: zero faces -> empty batches.
     assert world.submodels[3].batches.len() == 0
+}
+
+priv fn wt_multistyle_bsp() -> Vec<u8> {
+    let raw = wt_quad_bsp()
+    let face_ofs = wt_lump_ofs(raw, LUMP_FACES)
+    // face0 styles [0,1,255,255] little-endian u32 = 0xffff0100
+    let p1 = wt_patch_u32(raw, face_ofs + 12, 0xffff0100)
+    let b = std.bytes.Bytes.with_capacity(p1.len() + 8)
+    b.push_bytes(p1.view_of())
+    let bytes: [u8; 8] = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80]
+    for x in bytes {
+        b.push_byte(x)
+    }
+    let new_ofs = p1.len().to_u32()
+    b.put_u32_le(4 + LUMP_LIGHTING * 8, new_ofs)
+    b.put_u32_le(8 + LUMP_LIGHTING * 8, 8)
+    b.into_vec()
+}
+
+test "multi-style lightmap transposes samples to pixel-major layout" {
+    let bsp = Bsp.parse(std.bytes.Bytes.from_vec(wt_multistyle_bsp()))?
+    let world = build_world(bsp, wt_palette()?)
+    assert world.lightmaps.len() == 1
+    let lm = world.lightmaps[0]
+    assert lm.width == 2 && lm.height == 2
+    assert lm.styles[0] == 0 && lm.styles[1] == 1 && lm.styles[2] == 255 && lm.styles[3] == 255
+    assert lm.num_styles == 2
+    assert lm.samples.len() == 8
+    let want: [u8; 8] = [0x10, 0x50, 0x20, 0x60, 0x30, 0x70, 0x40, 0x80]
+    for i in 0..8u64 {
+        assert lm.samples[i] == want[i]
+    }
+    let v = world.batches[0].vertices
+    assert v[0].lm == 0 && v[0].lu == 0.5 && v[0].lv == 0.5
+    assert v[1].lu == 1.5 && v[1].lv == 0.5
+    assert v[2].lu == 1.5 && v[2].lv == 1.5
+    assert v[5].lu == 0.5 && v[5].lv == 1.5
+}
+
+test "sky and turb faces emit special batches with their own kind" {
+    // sky: patch texa name to "sky"
+    let raw = wt_quad_bsp()
+    let tex_ofs = wt_lump_ofs(raw, LUMP_TEXTURES)
+    let sky_raw = wt_patch_u32(raw, tex_ofs + 12, 0x00796b73)
+    let bsp = Bsp.parse(std.bytes.Bytes.from_vec(sky_raw))?
+    let world = build_world(bsp, wt_palette()?)
+    assert world.batches.len() == 2
+    assert world.batches[0].texture == 0 && world.batches[0].kind == 1
+    assert world.batches[0].vertices.len() == 6
+    assert world.batches[1].texture == 1 && world.batches[1].kind == 0
+    assert world.textures[0].name == "sky"
+    assert world.textures[0].width == 16 && world.textures[0].height == 16
+    assert world.textures[0].rgb.len() == 768 && world.textures[0].mips.len() == 4
+    // special surfaces get no lightmap (GL_CreateSurfaceLightmap skip)
+    assert world.lightmaps.len() == 0
+    assert world.batches[0].vertices[0].lm == 0xFFFFFFFF
+
+    // turb: patch texa name to "*"
+    let raw2 = wt_quad_bsp()
+    let tex_ofs2 = wt_lump_ofs(raw2, LUMP_TEXTURES)
+    let turb_raw = wt_patch_u32(raw2, tex_ofs2 + 12, 0x0000002a)
+    let bsp2 = Bsp.parse(std.bytes.Bytes.from_vec(turb_raw))?
+    let world2 = build_world(bsp2, wt_palette()?)
+    assert world2.batches.len() == 2
+    assert world2.batches[0].texture == 0 && world2.batches[0].kind == 2
+    assert world2.batches[0].vertices.len() == 6
+    assert world2.batches[1].texture == 1 && world2.batches[1].kind == 0
+    assert world2.textures[0].name == "*"
+    assert world2.textures[0].width == 16 && world2.textures[0].height == 16
+    assert world2.textures[0].mips.len() == 4
+    assert world2.lightmaps.len() == 0
+    assert world2.batches[0].vertices[0].lm == 0xFFFFFFFF
+    assert world2.batches[0].vertices[0].lu == 0.0 && world2.batches[0].vertices[0].lv == 0.0
 }
