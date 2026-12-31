@@ -20,7 +20,7 @@ included or downloaded; you point it at a copy of the game you own.
 | Muzzle-flash dlight + flashblend halo | Coloured dlight tint on models |
 | ![Particles](docs/screenshots/fx-particles.jpg) | ![Turbulent water](docs/screenshots/water-turb.jpg) |
 | Temp-entity particles and lightning | Turbulent liquids |
-| ![Biosuit tint](docs/screenshots/tint-biosuit.png) | ![Damage tint](docs/screenshots/tint-damage.jpg) |
+| ![Biosuit tint](docs/screenshots/tint-biosuit.jpg) | ![Damage tint](docs/screenshots/tint-damage.jpg) |
 | Biosuit tint + HUD status label | Damage screen shift |
 | ![Messages](docs/screenshots/messages.jpg) | ![Options](docs/screenshots/options.png) |
 | Centerprint / pickup text | Display mode, resolution, sensitivity |
