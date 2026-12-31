@@ -723,6 +723,7 @@ pub fn fill_snapshot(vm: q1qc.Vm, srv: Server, mut out: Snapshot) {
                     if id != 0 {
                         let wframe = bq_u32_of(vm.get_edict_float(pe, f.weaponframe) ?? 0.0)
                         out.viewmodel = .Some(RenderEntity {
+                            id: pe.to_u32()
                             model: id
                             origin: [0.0, 0.0, 0.0]
                             angles: [0.0, 0.0, 0.0]
@@ -752,6 +753,7 @@ pub fn fill_snapshot(vm: q1qc.Vm, srv: Server, mut out: Snapshot) {
                         let sk = bq_u32_of(vm.get_edict_float(e, f.skin) ?? 0.0)
                         let ef = bq_u32_of(vm.get_edict_float(e, f.effects) ?? 0.0)
                         out.entities.push(RenderEntity {
+                            id: e.to_u32()
                             model: id
                             origin: [org.x, org.y, org.z]
                             angles: [ang.x, ang.y, ang.z]

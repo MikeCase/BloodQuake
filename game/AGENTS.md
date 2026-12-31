@@ -29,6 +29,8 @@ cshifts damage/bonus percent / 255, mirrored server-side from dmg_take/dmg_save 
 stuffcmd("bf")) plus `waterlevel`/`watertype` for the engine's contents tint.
 Wave 11: `Snapshot.view_effects` (player edict `effects` bits: EF_MUZZLEFLASH etc.) for
 the engine's dlights.
+Wave 12: `RenderEntity.id` (edict number) so the engine can key per-entity interpolation /
+animation state across snapshots instead of by Vec position.
 
 | File | What |
 |---|---|
@@ -40,7 +42,7 @@ the engine's dlights.
 | `spawn.blood` | `Game`, `EntLexer`, ED_LoadFromFile/ParseEdict `load_entities`, `spawn_player`/`spawn_player_parms`/`spawn_player_finish`, `load_game`, `load_game_skill`, `load_game_skill_parms`, `Game.changelevel_parms`, `fill_snapshot`/`Game.fill_snapshot` |
 | `save.blood` | `SaveError`, `SaveData`, `parse_save`, `Game.save_bytes`, `load_game_saved` |
 | `console.blood` | **`Game.console_command(mut g: Game, cmd: str) -> str`** — god/notarget/noclip/kill/give/impulse |
-| `snapshot.blood` | `RenderEntity`, `ViewState`, `Cmd`, `Snapshot` (+ Wave 4 `armor`/`items`/`weaponframe`, Wave 5 `speed`/`onground`, Wave 7 `velocity`, Wave 8 `godmode`/`biosuit`/`quad`/`invuln`/`invis`, Wave 10 `damage_flash`/`bonus_flash`/`waterlevel`/`watertype`, Wave 11 `view_effects`), `SoundEvent`, `TempEffect`, `TempEnt`, `Particle`, `ScreenMessage` |
+| `snapshot.blood` | `RenderEntity` (+ Wave 12 `id`), `ViewState`, `Cmd`, `Snapshot` (+ Wave 4 `armor`/`items`/`weaponframe`, Wave 5 `speed`/`onground`, Wave 7 `velocity`, Wave 8 `godmode`/`biosuit`/`quad`/`invuln`/`invis`, Wave 10 `damage_flash`/`bonus_flash`/`waterlevel`/`watertype`, Wave 11 `view_effects`), `SoundEvent`, `TempEffect`, `TempEnt`, `Particle`, `ScreenMessage` |
 | `boot_tests.blood` | cvars + lexer/parser; real e1m1 boot (dir + single-PAK + snapshot/trace) |
 | `ui_tests.blood` | sounds/sound_data/fire events, HUD fields, BspModel pickups + logs, skill, changelevel, pickup touch, monster/weapon frames, lightstyles, status flags, screen messages, changelevel parms, damage/bonus flashes, water contents |
 | `fx_tests.blood` | particles (QC SpawnBlood + hitscan blood), tempent decoder (all TE_* shapes, other SVC_*, per-step clear), real TE_GUNSHOT + spawn_tfog TE_TELEPORT, snapshot speed/onground, save/load roundtrip + resume determinism + error cases |
@@ -82,6 +84,7 @@ let g2 = load_game_skill_parms(target, "e1m2", 1, p)?  // boot e1m2 with that in
 snap.damage_flash / snap.bonus_flash               // cshift percent/255 (0..0.588 / 0.196)
 snap.waterlevel / snap.watertype                   // 0..3 + -3 water / -4 slime / -5 lava / 0
 snap.view_effects                                  // player effects bits (EF_MUZZLEFLASH 2 ...)
+ent.id                                             // stable edict number (viewmodel id = 1)
 ```
 
 `Game { pub vm, pub srv }`; `Server` owns `fs`, `models`, `phys`, `entity_boxes` (Vec<q1fs.
@@ -388,6 +391,21 @@ idle frames). The engine should detect the 0 -> bit edge (snapshot-to-snapshot) 
 fall back to `weaponframe` changes for the muzzle-flash dlight (flash on the first frame
 of a fire / while weaponframe advances), not "effects & EF_MUZZLEFLASH" alone.
 
+## Entity ids (Wave 12)
+
+- `RenderEntity` gains `pub id: u32` as its first field. `fill_snapshot` sets it to the
+  edict number for each snapshot entity (`1..vm.num_edicts`, the loop index `e`), so the
+  `entities` Vec is sorted ascending by `id`; the viewmodel `RenderEntity` uses `id = 1`
+  (`PLAYER_EDICT`, its owning edict; the viewmodel is not part of `entities`).
+- The id is stable for as long as the edict lives. It is NOT a persistent identity:
+  entity death / pickups free the slot, and `ED_Alloc` can reuse a freed slot later
+  (after its freetime window), and a changelevel boots a new `Game` so edict numbers
+  restart. The engine should drop per-id state (interpolation/animation) when an id
+  vanishes from a snapshot (or when its origin jumps discontinuously) and key state by
+  `id` rather than vector position; the Vec reorders when entities are removed.
+- **Engine lane**: `engine/entity_models.blood` test literals construct `RenderEntity
+  { ... }` and need the new required field (`id: 0` or whatever) added; not touched here.
+
 ## HostOps (all implemented; `mut v: Vm` where q1qc passes it)
 
 | Callback | Behaviour |
@@ -564,6 +582,11 @@ of a fire / while weaponframe advances), not "effects & EF_MUZZLEFLASH" alone.
   frames with the shotgun: `seq = 2 2 2 ...` (all 30), first muzzle frame 1 (ammo 25->24,
   weaponframe 1 on that frame), 1 edge 0->2, every frame `snap.view_effects ==
   edict.effects`; 10 post-idle frames => still 2 (latched, see above).
+- **Entity ids (Wave 12)**: e1m1 boot snapshot 78 entities, first 10 ids `8 9 11 12 13 14 15
+  22 24 25`; all unique, >0, < num_edicts, ascending, live, != 1, origin == edict origin;
+  viewmodel id 1; 4 more idle frames -> identical id sequence; item_shells pickup (edict
+  108): count 78 -> 77, id 108 gone, every other id (incl. monster 34) unchanged and in
+  the same order.
 - Pilot box tests: 8 tests cover all six faces, min/max edge asymmetry, diagonal corner,
   misses, startsolid both/inside-out, zero length, Minkowski expansion (`PLAYER_MINS/MAXS`
   floor hit z 24+eps), two-box nearest, passent, NOMONSTERS (boxes skipped, brushes still
@@ -687,6 +710,10 @@ of a fire / while weaponframe advances), not "effects & EF_MUZZLEFLASH" alone.
   can still see it (snapshot is filled after `Game.step` returns), so the edge/weaponframe
   fallback lives in the engine. Only the player's bits are new; `RenderEntity.effects`
   already existed for other edicts (also latched for monsters if QC sets them).
+- **Wave 12 notes**: `id` duplicates the edict index so it's equal to the edict number
+  (0 never appears in `entities`; 0 is the world edict). Freed slots can be reused for a
+  different entity later; changelevel/load restarts numbering. `Snapshot.viewmodel` uses
+  id 1 (player) — there is no separate viewmodel id space.
 - `for ... else { false }` for searched loops (lint); `Vec.truncate(n)` trims; `??` needs a
   fallback; `"${f32}"` formats; `t_bq_*` test helpers, keep names unique in package.
 - Console scar: `i64` has no `.to_i32_sat()` (clamp by hand then `.to_i32()`); `u8` byte

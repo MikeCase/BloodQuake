@@ -2,8 +2,13 @@
 // No GL, no VM here: plain owned data only.
 
 // One drawable entity: model id from q1fs.ModelStore plus placement/animation state.
+// `id` is the server edict number (1..num_edicts, stable while the edict lives;
+// the viewmodel uses its owner edict = 1). Snapshots are sorted by `id` (fill_snapshot
+// walks edicts ascending) but entities come and go, so key per-entity state (origin
+// interpolation, animation) by `id`, not by Vec position.
 @derive(Copy)
 pub struct RenderEntity {
+    pub id: u32
     pub model: u32
     pub origin: [f32; 3]
     pub angles: [f32; 3]

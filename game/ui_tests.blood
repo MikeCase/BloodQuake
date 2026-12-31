@@ -1229,3 +1229,165 @@ test "bq ui view_effects: player effects bits for dlights" {
         assert snap.view_effects == 2
     }
 }
+
+//=============================================================================
+// Wave 12: RenderEntity.id (stable edict key across snapshots)
+//=============================================================================
+
+test "bq ui ids: RenderEntity.id is the edict number, stable across frames and pickups" {
+    provide { std.sys.Host } {
+        let maybe = t_bq_p_id1()?
+        let .Some(dir) = maybe else {
+            return
+        }
+        let game = load_game(dir, "e1m1")?
+        let pe = PLAYER_EDICT
+        let idle = t_bq_play_cmd(0.0, 0.0, 0.0, 0, 0, 90.0)
+        let f = 0u64
+        while f < 5 {
+            game.step(1.0 / 30.0, idle)
+            f += 1
+        }
+        let snap = Snapshot.empty()
+        game.fill_snapshot(mut snap)
+        let first10 = ""
+        let i = 0u64
+        while i < snap.entities.len() {
+            if i < 10 {
+                if i > 0 {
+                    first10.push(" ")
+                }
+                first10.push("${snap.entities[i].id}")
+            }
+            i += 1
+        }
+        std.sys.Stdio.eprintln("ids: count=${snap.entities.len()} first10=${first10}")
+        // Unique, in range, ascending, live, not the player; origin matches the edict.
+        let seen: Vec<u32> = []
+        let k = 0u64
+        while k < snap.entities.len() {
+            let ent = snap.entities[k]
+            assert ent.id > 0
+            assert ent.id != 1
+            assert ent.id.to_u64() < game.vm.num_edicts
+            assert !game.vm.is_free(ent.id.to_u64())
+            if k > 0 {
+                assert snap.entities[k - 1].id < ent.id
+            }
+            let dup = for q in 0..seen.len() {
+                if seen[q] == ent.id {
+                    break true
+                }
+            } else {
+                false
+            }
+            assert !dup
+            seen.push(ent.id)
+            // Sample entity: its origin is the edict origin (same edict).
+            let eo = bq_ev(game.vm, ent.id.to_u64(), game.srv.fields.origin)
+            assert std.f32.abs(eo[0] - ent.origin[0]) < 0.0001
+            assert std.f32.abs(eo[1] - ent.origin[1]) < 0.0001
+            assert std.f32.abs(eo[2] - ent.origin[2]) < 0.0001
+            k += 1
+        }
+        // Viewmodel id = player edict 1.
+        let vm_id = match snap.viewmodel {
+            .Some(v) => v.id,
+            .None => 9999u32,
+        }
+        std.sys.Stdio.eprintln("ids: viewmodel id=${vm_id} (player edict ${pe})")
+        assert vm_id == 1
+
+        // Stability: 4 more idle frames -> identical id sequence, same monster id.
+        let mon = t_bq_find_class(game.vm, game.srv, "monster_army")
+        assert mon != 0
+        let mon_id_before = 8888u64
+        let ii = 0u64
+        while ii < snap.entities.len() {
+            if snap.entities[ii].id.to_u64() == mon {
+                mon_id_before = mon
+            }
+            ii += 1
+        }
+        assert mon_id_before == mon
+        let ids_before: Vec<u32> = []
+        let b = 0u64
+        while b < snap.entities.len() {
+            ids_before.push(snap.entities[b].id)
+            b += 1
+        }
+        let ff = 0u64
+        while ff < 4 {
+            game.step(1.0 / 30.0, idle)
+            ff += 1
+        }
+        game.fill_snapshot(mut snap)
+        assert snap.entities.len() == ids_before.len()
+        let s = 0u64
+        while s < snap.entities.len() {
+            assert snap.entities[s].id == ids_before[s]
+            s += 1
+        }
+
+        // Pickup: place the player on the corridor item_shells (t > 1.2 already,
+        // so PlaceItem has settled) and step: the item's id disappears, every
+        // other id (incl. the monster) stays the same.
+        let item = 0u64
+        let n = game.vm.num_edicts
+        let e = 1u64
+        while e < n {
+            if !game.vm.is_free(e) && t_bq_class_of(game.vm, game.srv, e) == "item_shells" {
+                let oo = bq_ev(game.vm, e, game.srv.fields.origin)
+                if oo[1] > 700.0 && oo[1] < 760.0 && oo[2] > 70.0 && oo[2] < 90.0 {
+                    item = e
+                    break
+                }
+            }
+            e += 1
+        }
+        assert item != 0
+        let item_in_before = for q in 0..snap.entities.len() {
+            if snap.entities[q].id.to_u64() == item {
+                break true
+            }
+        } else {
+            false
+        }
+        assert item_in_before
+        let count_before = snap.entities.len()
+        let io = bq_ev(game.vm, item, game.srv.fields.origin)
+        bq_esv(mut game.vm, pe, game.srv.fields.origin, [io[0], io[1], io[2] + 24.0])
+        game.step(1.0 / 30.0, idle)
+        game.fill_snapshot(mut snap)
+        let item_in_after = for q in 0..snap.entities.len() {
+            if snap.entities[q].id.to_u64() == item {
+                break true
+            }
+        } else {
+            false
+        }
+        assert !item_in_after
+        assert snap.entities.len() == count_before - 1
+        // Every remaining id is the old list with `item` removed, in order.
+        let j = 0u64
+        let old = 0u64
+        while j < snap.entities.len() {
+            while ids_before[old] == item.to_u32() {
+                old += 1
+            }
+            assert snap.entities[j].id == ids_before[old]
+            old += 1
+            j += 1
+        }
+        // The monster's id is still there and maps to the same edict.
+        let mon_after = for q in 0..snap.entities.len() {
+            if snap.entities[q].id.to_u64() == mon {
+                break true
+            }
+        } else {
+            false
+        }
+        assert mon_after
+        std.sys.Stdio.eprintln("ids pickup: item=${item} count ${count_before}->${snap.entities.len()} item_present ${item_in_before}->${item_in_after} monster_id=${mon} kept")
+    }
+}
