@@ -28,6 +28,10 @@ pub fn Game.step(mut g: Game, dt: f32, cmd: Cmd) {
         .Active => {}
     }
     let step_dt = std.f32.clamp(dt, 0.001, 0.1)
+    // SV_CleanupEnts (sv_main.c:557-566): drop EF_MUZZLEFLASH from every edict
+    // before this frame's thinks can set it again. The snapshot filled after
+    // the previous step still saw the bit for the frame that fired.
+    bq_cleanup_ents(mut g.vm, g.srv)
     refresh_brush_entities(g.vm, mut g.srv)
     // pr_global_struct->frametime = host_frametime
     let gft = g.srv.g.frametime_g

@@ -31,13 +31,15 @@ Wave 11: `Snapshot.view_effects` (player edict `effects` bits: EF_MUZZLEFLASH et
 the engine's dlights.
 Wave 12: `RenderEntity.id` (edict number) so the engine can key per-entity interpolation /
 animation state across snapshots instead of by Vec position.
+Wave 13: `bq_cleanup_ents` (SV_CleanupEnts mirror) clears EF_MUZZLEFLASH from every edict
+at the start of `Game.step`, so muzzle flashes pulse for one frame instead of latching.
 
 | File | What |
 |---|---|
 | `fields.blood` | `Fields` (81 entvars offsets incl. the 4 powerup timers), `G` (globals incl. `force_retouch`, `parm1..16`), `Funcs`, `FieldsError`, typed offset accessors, `bq_vec`/`bq_parse_f32` |
-| `entity.blood` | tolerant edict/global accessors, `bq_exec` (catch VmError), `refresh_brush_entities` (rebuilds brushes + entity boxes), `bq_sync_brush`/`bq_sync_box`, `bq_link_edict`/`bq_unlink_edict`, `bq_sv_move` (= `q1fs.sv_move_with_boxes` over world + brushes + `Server.entity_boxes`), `bq_point_contents`, `bq_test_entity_position`, `bq_touch_links`, `bq_impact`, `bq_emit_sound`, `bq_anglemod` |
+| `entity.blood` | tolerant edict/global accessors, `bq_exec` (catch VmError), `bq_cleanup_ents` + `EF_MUZZLEFLASH` (Wave 13), `refresh_brush_entities` (rebuilds brushes + entity boxes), `bq_sync_brush`/`bq_sync_box`, `bq_link_edict`/`bq_unlink_edict`, `bq_sv_move` (= `q1fs.sv_move_with_boxes` over world + brushes + `Server.entity_boxes`), `bq_point_contents`, `bq_test_entity_position`, `bq_touch_links`, `bq_impact`, `bq_emit_sound`, `bq_anglemod` |
 | `phys.blood` | `bq_movevars`, PlayerState read/write, velocity/water/stuck checks, `bq_push_entity`, `bq_fly_move`, `bq_walk_move`, CheckBottom/DropToFloor, `bq_movestep`/`bq_step_direction`/`bq_changeyaw`/`bq_new_chase_dir`/`bq_movetogoal`, `bq_aim` (exact PF_aim now that boxes are hit), `bq_checkclient`, `bq_run_think`, `bq_physics_*`, `bq_sv_physics`, `bq_apply_cmd`, `bq_client_think` |
-| `frame.blood` | **`Game.step(mut g: Game, dt: f32, cmd: Cmd)`** — frozen engine entry point; clears sounds/unresolved/tempents/particles/messages + write buffers at step start; calls `bq_update_flashes` after physics |
+| `frame.blood` | **`Game.step(mut g: Game, dt: f32, cmd: Cmd)`** — frozen engine entry point; clears sounds/unresolved/tempents/particles/messages + write buffers at step start; calls `bq_cleanup_ents` (EF_MUZZLEFLASH) before think/physics and `bq_update_flashes` after physics |
 | `server.blood` | `Cvars`, `Stats`, `Server` (+ `entity_boxes`, `sounds`, `sound_data`, `unresolved_sounds`, `tempents`, `particles`, `messages`, `msg_bufs`/`msg_pos`, `lightstyles`), `impl q1qc.HostOps for Server`, `find_sound_slot`/`flush_sounds`/`resolve_sound_origins`, `take_pending_changelevel`, `flush_models`/`flush_pending`, `bq_msg_append`/`Server.decode_msgs`/`bq_clear_msgs`, `bq_empty_lightstyles`, `Server.lightstyle_value`, `bq_stuffcmd_is_bf`, `bq_flash_track_reset`, `bq_update_flashes`, `Server.trace`/`pointcontents`, `open_fs`/pack probing (Server + `damage_percent`/`bonus_percent`/`prev_health`/`prev_dmg_take`/`prev_dmg_save`) |
 | `spawn.blood` | `Game`, `EntLexer`, ED_LoadFromFile/ParseEdict `load_entities`, `spawn_player`/`spawn_player_parms`/`spawn_player_finish`, `load_game`, `load_game_skill`, `load_game_skill_parms`, `Game.changelevel_parms`, `fill_snapshot`/`Game.fill_snapshot` |
 | `save.blood` | `SaveError`, `SaveData`, `parse_save`, `Game.save_bytes`, `load_game_saved` |
@@ -381,15 +383,16 @@ EF_RED at higher bits). Non-player entities already expose `RenderEntity.effects
 player is excluded from `entities`, hence this field. The field is a raw copy of the
 live QC edict — no clearing in the game server.
 
-**IMPORTANT for the engine: EF_MUZZLEFLASH latches in the shipped progs.** Retail QC's
-weapon fire does `self.effects = self.effects | EF_MUZZLEFLASH` and never clears it; in
-WinQuake the *network layer* clears it for every edict once per frame after the client
-message is built (`SV_CleanupEnts`, sv_main.c:557-566, called at the end of
-`SV_SendClientMessages`). This game has no send/cleanup step, so the bit stays set after
-the first shot (observed: 0 until the first firing frame, then 2 forever, including
-idle frames). The engine should detect the 0 -> bit edge (snapshot-to-snapshot) and/or
-fall back to `weaponframe` changes for the muzzle-flash dlight (flash on the first frame
-of a fire / while weaponframe advances), not "effects & EF_MUZZLEFLASH" alone.
+**EF_MUZZLEFLASH is now cleaned every step (Wave 13).** Retail QC weapon fire does
+`self.effects = self.effects | EF_MUZZLEFLASH` and never clears it; WinQuake clears it for
+every edict once per frame in `SV_CleanupEnts` (sv_main.c:557-566, called at the end of
+`SV_SendClientMessages`). `bq_cleanup_ents(vm, srv)` mirrors that at the START of
+`Game.step`: the snapshot filled after the previous step still saw the bit for exactly
+the frame the edict fired, and a think that fires again during this step sets it again.
+So the bit no longer latches: player/monsters show `effects & 2` only on firing frames
+(engine dlights/halos can rely on the bit, and `view_effects` is 0 -> 2 -> 0 per shot).
+Only EF_MUZZLEFLASH is cleared (C clears nothing else; EF_BRIGHTLIGHT/EF_DIMLIGHT/
+EF_BRIGHTFIELD/EF_RED/EF_BLUE are QC-owned and left alone).
 
 ## Entity ids (Wave 12)
 
@@ -405,6 +408,22 @@ of a fire / while weaponframe advances), not "effects & EF_MUZZLEFLASH" alone.
   `id` rather than vector position; the Vec reorders when entities are removed.
 - **Engine lane**: `engine/entity_models.blood` test literals construct `RenderEntity
   { ... }` and need the new required field (`id: 0` or whatever) added; not touched here.
+
+## Muzzle flash cleanup (Wave 13)
+
+- `entity.blood`: `pub const EF_MUZZLEFLASH: i32 = 2` and
+  `pub fn bq_cleanup_ents(mut vm: q1qc.Vm, srv: Server)`: for e in 1..vm.num_edicts (world
+  0 skipped, freed slots included like C's `NEXT_EDICT` walk) `effects &= ~EF_MUZZLEFLASH`
+  when the bit is set (leaves all other effects bits untouched).
+- `frame.blood`: `Game.step` calls `bq_cleanup_ents` right after the Loading/Active guard
+  and before `refresh_brush_entities` / `bq_apply_cmd` / `bq_client_think` / physics.
+  C runs it at the end of `SV_SendClientMessages` (after the entity state for that frame
+  was sent); clearing at the next step start gives the same one-frame pulse in the
+  snapshot the engine reads after `step`.
+- Both `Snapshot.view_effects` (player) and `RenderEntity.effects` (all other edicts) are
+  raw copies of `edict.effects`, so both pulse: player fire shotgun -> bit 2 on frames 1
+  and 17 (one frame each), 0 on every other frame; a monster's attack sets it on the
+  single frame it fires a shot.
 
 ## HostOps (all implemented; `mut v: Vm` where q1qc passes it)
 
@@ -578,10 +597,15 @@ of a fire / while weaponframe advances), not "effects & EF_MUZZLEFLASH" alone.
   pool (-64,1152,-280) -> waterlevel 1, watertype -3; slime pit (0,2688,-152) ->
   waterlevel 2, watertype -4; lava -5 verified via direct field write (e1m1 has no lava
   in the scanned grid; waterlevel 7 clamps to 3).
-- **View effects (Wave 11)**: boot `view_effects=0` (field 0), 5 idle frames 0; 30 attack
-  frames with the shotgun: `seq = 2 2 2 ...` (all 30), first muzzle frame 1 (ammo 25->24,
-  weaponframe 1 on that frame), 1 edge 0->2, every frame `snap.view_effects ==
-  edict.effects`; 10 post-idle frames => still 2 (latched, see above).
+- **View effects (Wave 11/13)**: boot `view_effects=0` (field 0), 5 idle frames 0; 30
+  attack frames with the shotgun: `seq = 2 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 2 0 0 0 0 0 0 0 0
+  0 0 0 0 0`, muzzle frames 1 and 17 (2/30), 2 edges, every frame `snap.view_effects ==
+  edict.effects`; post-idle `0 0 0 0 0` (no latch).
+- **Muzzle cleanup (Wave 13)**: boot 0 entities with bit 2 of 78; `effects = 2|8` then one
+  step -> `view_effects = 8` (other bits kept); held fire 40 frames -> pulses at 1, 17, 33
+  (3, never adjacent), after stop `0` immediately; monster 88 (128 in front, 240 frames):
+  muzzle at 53, 107, 143, 203 (4 single-frame pulses, never adjacent), hp 100 -> 36; on
+  frame 53 the snapshot entity id 88 `effects = 2`, frame 54 `effects = 0`.
 - **Entity ids (Wave 12)**: e1m1 boot snapshot 78 entities, first 10 ids `8 9 11 12 13 14 15
   22 24 25`; all unique, >0, < num_edicts, ascending, live, != 1, origin == edict origin;
   viewmodel id 1; 4 more idle frames -> identical id sequence; item_shells pickup (edict
@@ -710,6 +734,10 @@ of a fire / while weaponframe advances), not "effects & EF_MUZZLEFLASH" alone.
   can still see it (snapshot is filled after `Game.step` returns), so the edge/weaponframe
   fallback lives in the engine. Only the player's bits are new; `RenderEntity.effects`
   already existed for other edicts (also latched for monsters if QC sets them).
+- **Wave 13 notes**: cleanup skips the world edict (0) like C (`e = 1..num_edicts-1`), so
+  a worldspawn effects bit would not be cleared (QC never sets EF_MUZZLEFLASH on world).
+  Freed slots are also masked, matching C's NEXT_EDICT walk. The old Wave 11 test that
+  asserted the latch was updated to the pulse semantics.
 - **Wave 12 notes**: `id` duplicates the edict index so it's equal to the edict number
   (0 never appears in `entities`; 0 is the world edict). Freed slots can be reused for a
   different entity later; changelevel/load restarts numbering. `Snapshot.viewmodel` uses

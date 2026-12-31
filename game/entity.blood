@@ -254,6 +254,30 @@ pub fn bq_sync_box(vm: q1qc.Vm, mut srv: Server, ed: u64) {
     }
 }
 
+/// EF_MUZZLEFLASH (WinQuake server.h:170): the only effects bit the server
+/// clears per frame (SV_CleanupEnts, sv_main.c:557-566). QC weapon fire sets
+/// it (`self.effects = self.effects | EF_MUZZLEFLASH`) and never clears it.
+pub const EF_MUZZLEFLASH: i32 = 2
+
+/// SV_CleanupEnts (sv_main.c:557-566): `ent->v.effects &= ~EF_MUZZLEFLASH`
+/// for every edict in slots 1..num_edicts (world 0 and freed slots included,
+/// like C's NEXT_EDICT walk). C runs it at the end of SV_SendClientMessages;
+/// here it runs at the START of Game.step so the snapshot filled after the
+/// previous step still saw the bit for exactly the frame that fired, and a
+/// think that fires again during this step sets it again.
+pub fn bq_cleanup_ents(mut vm: q1qc.Vm, srv: Server) {
+    let f_effects = srv.fields.effects
+    let n = vm.num_edicts
+    let e = 1u64
+    while e < n {
+        let eff = bq_ei(vm, e, f_effects)
+        if (eff & EF_MUZZLEFLASH) != 0 {
+            bq_esi(mut vm, e, f_effects, eff & ~EF_MUZZLEFLASH)
+        }
+        e += 1
+    }
+}
+
 /// Rebuild `srv.phys.brushes` and `srv.entity_boxes` from every live edict
 /// (called at frame start and once after load; also a safety net for any
 /// entity that changed solid/origin without a LinkEdict).
