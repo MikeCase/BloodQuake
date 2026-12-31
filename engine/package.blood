@@ -12,5 +12,10 @@ Package {
         linux: Link {
             libs: ["SDL2", "GL"]
         }
+        windows: Link {
+            libs: ["SDL2", "opengl32"]
+            lib_dirs: ["vendor/lib"]
+            c_sources: ["gl_loader_win.c"]
+        }
     } }
 }

@@ -1059,3 +1059,15 @@ Run `blood check` and `blood test` after edits (both auto-sync disk).
   forces all cases. (5) The muzzle light's 0.1 s lifetime spans 7-9 frames depending on fps, so
   "after" frames must be >= 60 to be sure the flash is gone (frame 56 was flash in one run,
   baseline in another).
+
+## Windows build config (experimental)
+
+- `engine/package.blood` has a `windows: Link { libs: ["SDL2", "opengl32"], lib_dirs: ["vendor/lib"],
+  c_sources: ["gl_loader_win.c"] }`; the Linux link is unchanged (`libs: ["SDL2", "GL"]`, no c_sources).
+- `gl_loader_win.c` supplies `glActiveTexture`, `glClientActiveTexture`, `glGenerateMipmap` for
+  Windows (opengl32.dll only exports GL 1.1), loading each via `SDL_GL_GetProcAddress` on first use.
+  It includes no headers on purpose (no SDL include dirs needed). Drop `SDL2.lib` in `vendor/lib/`
+  and `SDL2.dll` in `vendor/bin/` or next to the exe.
+- Verified from Linux: `clang --target=x86_64-pc-windows-msvc -fsyntax-only gl_loader_win.c` and
+  `blood build bqengine.main --target windows-x64 --emit ir` (x86_64-pc-windows-msvc IR, 65 shards).
+  Final link/run needs Windows (MSVC SDK) — not yet exercised.

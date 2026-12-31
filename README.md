@@ -75,6 +75,35 @@ are available; the display settings, sensitivity and invert live in `bloodquake.
 `--freefly`, `--map e1mN` exist for automated checks and debugging (`--help` lists everything).
 `--freefly` is the old noclip world viewer.
 
+### Windows (experimental)
+
+BloodQuake carries the config for Blood's experimental `windows-x64`
+(`x86_64-pc-windows-msvc`) target; the Linux build is untouched. Only `engine/` is platform-specific:
+
+- `engine/package.blood`: `windows: Link { libs: ["SDL2", "opengl32"], lib_dirs: ["vendor/lib"],
+  c_sources: ["gl_loader_win.c"] }`.
+- `engine/gl_loader_win.c`: a ~60-line shim for the three GL entry points Windows' `opengl32.dll`
+  does not export — `glActiveTexture` / `glClientActiveTexture` (GL 1.3) and `glGenerateMipmap`
+  (3.0) — each lazily resolved through `SDL_GL_GetProcAddress`. Everything else the engine calls
+  is GL 1.1 and comes from `opengl32`. No SDL headers are needed in the shim.
+- Drop SDL2's VC development files (`SDL2.lib`) in `engine/vendor/lib/` and `SDL2.dll` in
+  `engine/vendor/bin/` (or beside `bqengine.exe`).
+
+Build on Windows 10/11 x64 (Blood Windows toolchain, LLVM clang + `lld-link`, VS C++ Build Tools,
+Windows SDK) — see Blood's `docs/windows-bootstrap.md`:
+
+```powershell
+cd engine
+blood build
+.\bqengine.exe C:\path\to\Quake\id1
+```
+
+Status: cross-checked from Linux — the shim passes `clang --target=x86_64-pc-windows-msvc
+-fsyntax-only`, and `blood build bqengine.main --target windows-x64 --emit ir` produces
+`x86_64-pc-windows-msvc` IR (65 shards). Linking and running the `.exe` needs a Windows machine
+(MSVC import libs/runtime) and has not been exercised here yet; Blood's Windows target itself is
+experimental in 0.x.
+
 ## Parity with WinQuake / GLQuake
 
 The target is behavioural parity with id's GPL engine, not a reimagining.
