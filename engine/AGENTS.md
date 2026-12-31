@@ -841,3 +841,125 @@ Run `blood check` and `blood test` after edits (both auto-sync disk).
   `e1m1.bsp` is inside `PAK0.PAK` (no loose maps/); read the entity lump via a tiny struct-unpack
   script if you need map facts. Host load from the user's Unity/wine session (load avg 7-10) skews
   all llvmpipe timings — check `uptime` before trusting a frame-time comparison.
+
+## Scars (blood 0.0.23, R10 polish: coloured alias dlights, flashblend halos, F12 screenshots)
+
+- Coloured alias/pickup dlight (per-vertex RGB; GLQuake's own alias path is grey only —
+  gl_rmain.c:329-330 `l = shadedots[lni]*shadelight; glColor3f(l,l,l)` — and its dlights add
+  `radius - dist` to ambient/shade without colour, gl_rmain.c:482-498/679-701): `dlights.blood`
+  gained `DL_DEBUG_KEY = -1`, `ALIAS_DL_MAX = 4`, `ALIAS_DL_REACH = 80`, `AliasDlights { count,
+  org[12], col[12], rad[4] }` (NOT `@derive(Copy)`: 120 bytes > 64 lint limit; params borrow it) and
+  `dl_alias_set(dls, now, origin)` = the <= 4 nearest live lights with `|light - origin| < radius +
+  80` (selection only; `dl_add_at`/`dl_brightness` scalar helpers were REMOVED). `entity_models.blood`:
+  `alias_normal_world(lni, angles)`, `alias_dlight_rgb(dl, wx, wy, wz, nx, ny, nz)` (per light
+  L = origin - vertex, d = |L|; if d < radius: w = max(0, dot(world_normal, L/d)) * (1 - d/radius);
+  add += colour * w), `rot_vec_sc` (hoisted-trig normal rotation), `mdl_mesh_dl` /
+  `mdl_mesh_blend_dl(mdl, prev, cur, t, origin, angles, shade_norm, dl)` (vertex rgb = clamp(shade +
+  add, 0..1); `dl.count == 0` => identical to the old grey path; `mdl_mesh`/`mdl_mesh_blend` wrap
+  them with an empty set). `lighting.blood` is back to the base-only `alias_light_values`/
+  `alias_light` (the scalar dlight add is gone; dlights are RGB now). `play.blood`: alias branch
+  `shade = alias_light_values(raw, false).1`, `dset = dl_alias_set(dls, now, o)` (interpolated
+  origin), `mdl_mesh[_blend]_dl`; viewmodel `alias_light(..., true)` + `dl_alias_set(dls, now,
+  view.origin)` passed to `draw_viewmodel(..., anim, dl)` (the gun gets per-vertex dlight RGB too —
+  extension of C's ambient-only viewmodel add); summary `dlights:` line gained `alias_lit=N`
+  (`PlayRender.alias_dl_ents`, alias entities that got `dset.count > 0` on the last frame).
+  Pickup BspModels are NOT per-vertex coloured (texture * lightmap atlas only; their dlight colour
+  comes from the atlas texels via `update_dlights`). Tests: `dl_alias_set_select`,
+  `alias_dlight_rgb_math` (normal facing / perpendicular / away / outside radius / 45 deg / two
+  lights / world-normal rotation / mesh integration blue tint with clamp / empty set == old mesh).
+- Flashblend halos (`fx.blood`): GLQuake's `gl_flashblend` (cvar default 1, gl_rmain.c:95) is
+  `R_RenderDlights` (gl_rlight.c:113-150): per live dlight a TEXTURELESS triangle fan with centre
+  colour (0.2,0.1,0.0) -> black rim, `rad = radius * 0.35` (gl_rlight.c:84), centre vertex pushed
+  `rad` toward the viewer along vpn, GL_ONE/GL_ONE additive, depth mask off; when the camera is
+  inside `rad` it does `AddLightBlend(1, 0.5, 0, radius*0.0003)` instead and skips the fan.
+  Ours: `make_dlight_halo_texture()` = procedural 64x64 RGBA (white, alpha = `halo_alpha(r)` =
+  (1-r)^2 radial, `upload_texture_rgba_linear`, one texture per session, deleted at exit with
+  `halo_tex`); `draw_dlight_halos(dls, now, camera, halo_tex)` = camera-facing quad at each live
+  light, half-size `radius * DL_HALO_SCALE (0.35)`, colour = `dl.color * halo_intensity(radius)`
+  (`DL_HALO_BASE 0.25 + DL_HALO_GAIN 0.35 * min(radius/400,1)` -> 0.425 for a 200 muzzle/DIMLIGHT,
+  0.556 for a 350 explosion, 0.60 for BRIGHTLIGHT), GL_MODULATE with the radial-alpha texture,
+  blend GL_SRC_ALPHA/GL_ONE (dst + colour*alpha), `Gl.depth_mask(0)` depth test on (walls occlude
+  halos), skip when `|light - camera| < radius*0.35` (view inside; the AddLightBlend screen tint is
+  NOT done — gap). New `Gl.depth_mask(flag: i32) = "glDepthMask"` and `fx.blood` local
+  `FX_GL_TEXTURE_ENV/_MODE/MODULATE`. Draw order in run_play: world -> entities -> `draw_fx`
+  (particles/beams) -> `draw_dlight_halos` -> viewmodel -> tint -> HUD (GLQuake R_RenderScene draws
+  R_RenderDlights at gl_rmain.c:967 before R_DrawViewModel). `--no-flashblend` skips the call
+  (opts.no_flashblend); `dlights:` summary gained `flashblend=on|off`. Test `halo_math`
+  (`halo_alpha`/`halo_intensity`/constants).
+- `--debug-dlight [DIST]`: now keeps a keyed light (`DL_DEBUG_KEY = -1`, life 0.2, refreshed every
+  frame) blue (0.25,0.55,1.0) radius 260 at eye + forward*DIST - 24z, DIST default 150, optional
+  numeric arg (`--debug-dlight 330`; Options.debug_dlight_dist). Walking re-dirties its lightmap
+  faces every frame (debug only); standing still costs nothing after the first frame.
+- Screenshots (`screenshot.blood` new): F12 (SDL scancode 69) and PrintScreen (70) set `shot_pending`
+  on keydown (play: checked right after the fullscreen toggle, before console/menu/gameplay keys so
+  it never leaks; free-fly/demo loops: in the key branch). At the end of the frame, after ALL
+  drawing (world/entities/fx/halos/viewmodel/tint/HUD/menus/console/overlay/cursor) and BEFORE
+  `SDL_GL_SwapWindow`, `capture_screenshot(screen_w, screen_h)` calls `read_framebuffer_rgb(w,h)`
+  (`render.blood`: `glReadPixels(0,0,w,h,GL_RGB,GL_UNSIGNED_BYTE)` with `GL_PACK_ALIGNMENT = 1` —
+  default 4 would skew 3*w rows), flips rows (`flip_rgb_rows`, GL row 0 = bottom), encodes
+  `png_encode(w, h, rgb)` in pure Blood: PNG signature, IHDR RGB8 (depth 8, colour type 2), zlib
+  `0x78 0x01` + stored deflate blocks (BFINAL|BTYPE=00 byte 0x00/0x01, LEN/NLEN LE, <= 65535 raw
+  bytes per block) over filter-0 scanlines (1 + 3*w per row), Adler-32 BE, IDAT chunks <= 65535
+  bytes, IEND; CRC-32 (reflected 0xEDB88320, table built per call) over type+data. File:
+  `screenshots/bloodquake_<unix_ms>.png` relative to the engine cwd (`std.time.wall_ns()/1e6`,
+  needs std.sys.Clock — added to run/run_play/run_3d_loop/run_triangle_loop/main needs),
+  `Fs.make_dir_all("screenshots")`, `_1.._999` suffix if the name exists; on a write error it prints
+  `screenshot: failed to write <path>` and never traps. `capture_screenshot` writes
+  `screenshot: saved <path> (WxH, N bytes)` straight to stdout (not the exit-time `out` buffer, so
+  interactive F12 shows it at once and the line appears once) and returns it; run_play
+  `console.print`s it when the console is open. 1024x768 RGB = 2,360,744 bytes (uncompressed).
+  `--screenshot-at N` (Options.screenshot_at) sets the same pending flag when `presented == N`
+  (any screen; play, free-fly, triangle demo). Console command `screenshot` sets it too (captures
+  with the console overlay drawn; the saved line lands in scrollback AFTER the frame so it is not
+  in that image) and `help` lists `screenshot (or F12 / PrintScreen)`. USAGE + pause hint
+  ("Esc resume  Enter  F5 save  F9 load  F11 fullscreen  F12 shot", 62 chars, fits 1024 like the
+  old line) + main-menu hint ("... F11 fullscreen   F12 screenshot") updated. Tests
+  `png_crc32_adler` (CRC-32("123456789") = 0xCBF43926, "IEND" CRC 0xAE426082, Adler "Wikipedia"
+  0x11E60398), `png_encode_tiny` (decode round-trip, IHDR/IEND checks), `png_encode_multi_block`
+  (100x300 = 2 stored blocks + 2 IDAT chunks), `flip_rows_test` (test name must not equal the fn
+  `flip_rgb_rows`!).
+- Verification (Xvfb :99, host load avg 6-11 — user's Unity game running): `--frames 60
+  --screenshot-at 30` -> `screenshot: saved screenshots/bloodquake_<ms>.png (1024x768, 2360744
+  bytes)`, PIL opens it (RGB 1024x768), manual check zlib.decompress(IDAT) == 768*(1+1024*3)
+  bytes, every filter byte 0, mean rgb (31, 23, 15), 88% non-black — the frame with HUD/message/
+  viewmodel. XTest F12 twice during `--frames 300 --play-input "walk=60,jump=8,fire=20"` -> 2 PNGs
+  (different ms), ammo 23, 300/300 frames, glGetError 0 (no gameplay leak); XTest Print (PrintScreen)
+  also saved. F12 in the pause menu (XTest Esc then F12) -> PNG contains the menu overlay + cursor
+  + new hint. Free-fly `--screenshot-at 20` and `--demo-triangle --screenshot-at 10` both saved
+  valid PNGs (mean rgb 28,22,14 / 43,49,60). Console: `--console-cmd "screenshot,help"` saved a
+  PNG; typing `screenshot`+Enter in the interactive console (XTest grave/type/Return) saved one and
+  `console: lines=3` (banner, prompt, saved line). Smoke `--frames 300 --play-input
+  "walk=60,jump=8,fire=20"`: `dlights: spawned=2 active_peak=1 rebuilds=4 fx_entities=0 dl_faces=532
+  last=120 flashblend=true alias_lit=0`, `entity interp: blends=481 snaps=0 max_step=14.4
+  max_frame_delta=13.93 avg_frame_delta=0.65`, perf fps 39.5 / 25.9 ms (draw 22.4 ms; lightmap update
+  avg_us=1699 max_us=9512 fill_us=4047 upload_us=2238), glGetError 0. Gates:
+  workspace `blood check` ok, `blood lint` 0, `blood test` 231/231 (engine 59/59), `blood build` ok.
+- Screenshots of this lane: `/tmp/opencode/bq_alias_dlight.png` (`--map e1m2 --debug-dlight 330`,
+  halo on: blue glow at the door, the two door grunts blue-tinted, lower-left grunt slightly),
+  `bq_alias_dlight_compare.png` (grunt 173 zoom: base vs `--debug-dlight 330 --no-flashblend`;
+  light-facing pixels e.g. (520,392) base [61,42,33] -> [85,80,84], top deltas (24,38,51) blue;
+  mesh probe of the same grunt: shade 0.345 -> max blue 1.0 vs max red 0.73), `bq_alias_dlight_nohalo.png`
+  + `_base.png`, `bq_dlight_halo.png` vs `bq_dlight_noflash.png` / `bq_nodlight.png` (e1m1 spawn
+  `--debug-dlight`: halo diff is a clean radial blue disc, max +117 blue; diff image
+  `r10_halo_diff.png`), `bq_dlight_flash.png` (ffmpeg frame 43 of `--play-input
+  "walk=8,jump=40,fire=40"`: warm muzzle flash halo veil + lit corridor, frame lum +37.7 over
+  median; `spawned=3`), `r10_shot_at_view.jpg` / `r10_shot_menu_view.jpg` / `r10_shot_console_view.jpg`
+  (F12 captures: play frame, pause menu, console open).
+- Friction / diagnosis lessons: (1) WORLD LIGHTSTYLE FLICKER FOOLS A/B SCREENSHOTS — style1
+  toggles 264<->~308 (~+10-16% on many e1m1 faces) at 10 Hz, so two runs of the "same" capture
+  (different fps -> different game time at the wall-clock capture delay) differ globally with a
+  greenish +10..20/channel delta that looks like a light; to isolate a dlight compare two
+  captures with identical run params and no light, or use `--no-flashblend` for the halo-only
+  delta, or read the CPU atlas (`dbg` counters) — the atlas and GPU readback (`glGetTexImage`,
+  temporarily) agreed exactly (4468 blue texels both, bdiff 0), which is how the lightmap path was
+  cleared. (2) A "blue tint" metric on a BROWN texture (r 120, g 90, b 50) shows up as
+  green-ish/neutral brightening (texel add (0.25,0.55,1.0) * texture => g≈b>r); judge tint by the
+  blue-minus-red of the *change* or by the vertex colours, not by eyeballing b-r. (3) The
+  `--debug-dlight` light follows the camera: any monster closer than DIST is BACKLIT (no ndl on
+  the camera-facing side) — aim with `--play-look` at a monster 150-380 units away
+  (e1m2 spawn: grunt edict 173 at (1592,1296,200), `--play-look "13,285" --debug-dlight 330`, or
+  330 puts the light at the door); monsters that walk up to you lose the tint. (4) Non-scripted
+  state differs across runs at different fps (walk distance, AI); use static views (no play-input)
+  for pixel comparisons. (5) e1m2's visible door/grunts are ~370-530 units from the spawn ledge
+  (the room floor is at z 200 while the spawn eye is 310-319); a dlight 150 ahead of spawn lights
+  the foreground platform only.

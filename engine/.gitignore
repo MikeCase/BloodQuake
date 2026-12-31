@@ -7,3 +7,6 @@
 *.o
 *.obj
 /bqengine
+
+# in-engine F12 screenshots
+screenshots/

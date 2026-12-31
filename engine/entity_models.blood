@@ -248,6 +248,61 @@ pub fn alias_vertex_light(lightnormal: u8, yaw_deg: f32, shade_norm: f32) -> f32
     std.f32.clamp(alias_shade_dot(lightnormal, yaw_deg) * shade_norm, 0.0, 1.0)
 }
 
+/// Model-space normal of `lightnormal` (ANORMS table) rotated into world
+/// space by entity angles: the same Rz(yaw)*Ry(-pitch)*Rx(roll) as the vertex
+/// positions (`rotation_apply`).
+pub fn alias_normal_world(lightnormal: u8, angles: [f32; 3]) -> [f32; 3] {
+    let idx: u64 = if lightnormal.to_u64() >= NUM_NORMALS { 0 } else { lightnormal.to_u64() }
+    let (nx, ny, nz) = rotation_apply(angles, ANORMS[idx * 3], ANORMS[idx * 3 + 1], ANORMS[idx * 3 + 2])
+    [nx, ny, nz]
+}
+
+/// Per-vertex dlight RGB added to an alias model (R8 polish). GLQuake's own
+/// alias path is grey only (`glColor3f(l, l, l)`, gl_rmain.c:329-330) and its
+/// dlights add to ambient/shadelight without colour; our extension keeps the
+/// lightmap-derived grey base and adds colour per vertex for each dlight in
+/// `dl` (the nearest <= ALIAS_DL_MAX lights, dlights.blood `dl_alias_set`):
+///   L = light.origin - vertex_world; d = |L|
+///   if d < radius:  w = max(0, dot(world_normal, L / d)) * (1 - d / radius)
+///                   add += light.color * w
+/// (Q2/GL-style normal-facing falloff, so the lit side of the model takes the
+/// light's colour and the far side stays base-lit). Result is the unclamped
+/// RGB add; callers clamp base + add to 0..1.
+pub fn alias_dlight_rgb(dl: AliasDlights, wx: f32, wy: f32, wz: f32, nx: f32, ny: f32, nz: f32) -> [f32; 3] {
+    let acc = [0.0f32, 0.0, 0.0]
+    for k in 0..dl.count {
+        let k3 = k * 3
+        let lx = dl.org[k3] - wx
+        let ly = dl.org[k3 + 1] - wy
+        let lz = dl.org[k3 + 2] - wz
+        let d2 = lx * lx + ly * ly + lz * lz
+        let rad = dl.rad[k]
+        if d2 >= rad * rad || d2 <= 0.000001 {
+            continue
+        }
+        let d = std.f32.sqrt(d2)
+        let ndl = (nx * lx + ny * ly + nz * lz) / d
+        if ndl <= 0.0 {
+            continue
+        }
+        let w = ndl * (1.0 - d / rad)
+        acc[0] += dl.col[k3] * w
+        acc[1] += dl.col[k3 + 1] * w
+        acc[2] += dl.col[k3 + 2] * w
+    }
+    acc
+}
+
+/// Rotate a vector by Rz(yaw)*Ry(-pitch)*Rx(roll) with precomputed sin/cos
+/// pairs (the vertex loop's hoisted trigs) — used to rotate the normal.
+priv fn rot_vec_sc(rs: f32, rc: f32, ps: f32, pc: f32, ys: f32, yc: f32, x: f32, y: f32, z: f32) -> (f32, f32, f32) {
+    let y1 = y * rc - z * rs
+    let z1 = y * rs + z * rc
+    let x2 = x * pc + z1 * ps
+    let z2 = -x * ps + z1 * pc
+    (x2 * yc - y1 * ys, x2 * ys + y1 * yc, z2)
+}
+
 /// Alias animation blend step in seconds: QC advances entity frames at 10 Hz.
 pub const ANIM_BLEND_STEP: f32 = 0.1
 
@@ -492,11 +547,26 @@ pub fn mdl_mesh(mdl: q1fs.Mdl, frame: i64, origin: [f32; 3], angles: [f32; 3], s
     mdl_mesh_blend(mdl, frame, frame, 1.0, origin, angles, shade_norm)
 }
 
+/// `mdl_mesh` with per-vertex dlight colour (`dl` = `dl_alias_set` at the
+/// entity origin): vertex rgb = clamp(shade + alias_dlight_rgb(...), 0..1).
+pub fn mdl_mesh_dl(mdl: q1fs.Mdl, frame: i64, origin: [f32; 3], angles: [f32; 3], shade_norm: f32, dl: AliasDlights) -> Vec<f32> {
+    mdl_mesh_blend_dl(mdl, frame, frame, 1.0, origin, angles, shade_norm, dl)
+}
+
 /// Same as `mdl_mesh` but blending pose `prev_frame` -> `cur_frame` by `t`
 /// (0..1): positions are lerped in model space before the entity rotation
 /// (every pose has the same vertex count); shading uses the current frame's
 /// lightnormalindex. `t >= 0.999` or prev == cur takes the single-frame path.
 pub fn mdl_mesh_blend(mdl: q1fs.Mdl, prev_frame: i64, cur_frame: i64, t: f32, origin: [f32; 3], angles: [f32; 3], shade_norm: f32) -> Vec<f32> {
+    mdl_mesh_blend_dl(mdl, prev_frame, cur_frame, t, origin, angles, shade_norm, AliasDlights {})
+}
+
+/// `mdl_mesh_blend` with per-vertex dlight colour: each vertex gets
+/// `shade = alias_vertex_light(...)` as its grey base plus
+/// `alias_dlight_rgb` (world normal from the rotated lightnormalindex) added
+/// per channel, clamped to 0..1. With `dl.count == 0` this is identical to
+/// the old grey path (one cheap branch per vertex).
+pub fn mdl_mesh_blend_dl(mdl: q1fs.Mdl, prev_frame: i64, cur_frame: i64, t: f32, origin: [f32; 3], angles: [f32; 3], shade_norm: f32, dl: AliasDlights) -> Vec<f32> {
     let mesh: Vec<f32> = Vec.with_capacity(q1fs.Mdl.triangle_count(mdl) * 3 * VERTEX_FLOATS)
     let frame_count = q1fs.Mdl.frame_count(mdl)
     let sw = mdl.skinwidth.to_f32()
@@ -576,8 +646,23 @@ pub fn mdl_mesh_blend(mdl: q1fs.Mdl, prev_frame: i64, cur_frame: i64, t: f32, or
             let rx = x2 * yaw_c - y1 * yaw_s
             let ry = x2 * yaw_s + y1 * yaw_c
             let rz = z2
-            let shade = alias_vertex_light(pose[vi].lightnormalindex, yaw_deg, shade_norm)
-            push_vertex(mut mesh, rx + origin[0], ry + origin[1], rz + origin[2], u, v, shade, shade, shade)
+            let lni = pose[vi].lightnormalindex
+            let shade = alias_vertex_light(lni, yaw_deg, shade_norm)
+            let wx = rx + origin[0]
+            let wy = ry + origin[1]
+            let wz = rz + origin[2]
+            let vr = shade
+            let vg = shade
+            let vb = shade
+            if dl.count > 0 {
+                let idx: u64 = if lni.to_u64() >= NUM_NORMALS { 0 } else { lni.to_u64() }
+                let (mnx, mny, mnz) = rot_vec_sc(roll_s, roll_c, pitch_s, pitch_c, yaw_s, yaw_c, ANORMS[idx * 3], ANORMS[idx * 3 + 1], ANORMS[idx * 3 + 2])
+                let add = alias_dlight_rgb(dl, wx, wy, wz, mnx, mny, mnz)
+                vr = std.f32.clamp(shade + add[0], 0.0, 1.0)
+                vg = std.f32.clamp(shade + add[1], 0.0, 1.0)
+                vb = std.f32.clamp(shade + add[2], 0.0, 1.0)
+            }
+            push_vertex(mut mesh, wx, wy, wz, u, v, vr, vg, vb)
             c += 1
         }
         t_i += 1
@@ -863,4 +948,77 @@ test "interp_math" {
     // reset drops all entries.
     st2.reset()
     assert st2.entries.len() == 0
+}
+
+test "alias_dlight_rgb_math" {
+    // One blue light at (100, 0, 0), radius 200, colour (0.25, 0.55, 1.0)
+    // (the --debug-dlight blue). One light => count 1, flat arrays.
+    let dl = AliasDlights { count: 1, org: [100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], col: [0.25, 0.55, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], rad: [200.0, 0.0, 0.0, 0.0] }
+    // Vertex at the origin, normal facing the light (+X): d = 100,
+    // w = 1 * (1 - 100/200) = 0.5 -> add = 0.5 * colour.
+    let a = alias_dlight_rgb(dl, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+    assert a[0] > 0.1249 && a[0] < 0.1251 && a[1] > 0.2749 && a[1] < 0.2751 && a[2] > 0.4999 && a[2] < 0.5001
+    // Vertex at (50,0,0): d = 50, w = 1 * (1 - 0.25) = 0.75 -> 0.75 * colour.
+    let b = alias_dlight_rgb(dl, 50.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+    assert b[0] > 0.1874 && b[0] < 0.1876 && b[2] > 0.7499 && b[2] < 0.7501
+    // Vertex exactly at the light origin: degenerate, no add (no trap).
+    let z0 = alias_dlight_rgb(dl, 100.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+    assert z0[0] == 0.0 && z0[2] == 0.0
+    // Normal perpendicular to the light (0,1,0): no contribution.
+    let c = alias_dlight_rgb(dl, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+    assert c[0] == 0.0 && c[1] == 0.0 && c[2] == 0.0
+    // Normal pointing away from the light: no contribution.
+    let d = alias_dlight_rgb(dl, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0)
+    assert d[0] == 0.0 && d[2] == 0.0
+    // Outside the radius (d = 250 > 200): nothing.
+    let e = alias_dlight_rgb(dl, -150.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+    assert e[0] == 0.0 && e[2] == 0.0
+    // 45-degree normal at (50,0,0): w = 0.7071 * 0.75 = 0.5303.
+    let f = alias_dlight_rgb(dl, 50.0, 0.0, 0.0, 0.70710678, 0.70710678, 0.0)
+    assert f[2] > 0.5302 && f[2] < 0.5304
+    // Two lights (blue at +X, warm at -X, both radius 200): at the origin
+    // with normal +X only the +X light contributes (the other faces away).
+    let dl2 = AliasDlights { count: 2, org: [100.0, 0.0, 0.0, -100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], col: [0.25, 0.55, 1.0, 1.0, 0.85, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], rad: [200.0, 200.0, 0.0, 0.0] }
+    let g = alias_dlight_rgb(dl2, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+    assert g[0] > 0.1249 && g[0] < 0.1251 && g[2] > 0.4999 && g[2] < 0.5001
+    // Normal +Z at the origin: both lights are perpendicular -> 0.
+    let h = alias_dlight_rgb(dl2, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+    assert h[0] == 0.0 && h[1] == 0.0 && h[2] == 0.0
+
+    // Model-space normal -> world: +Z at yaw 0 stays +Z; yaw 90 turns +X to +Y.
+    let n0 = alias_normal_world(5, [0.0, 0.0, 0.0])
+    assert n0[2] > 0.999
+    let n1 = alias_normal_world(52, [0.0, 90.0, 0.0])
+    assert n1[0] > -0.001 && n1[0] < 0.001 && n1[1] > 0.999
+
+    // Mesh integration (synthetic 1-triangle model, normal 5 = +Z at yaw 0):
+    // the blue light sits above the triangle at (5, 5, 50), radius 100.
+    // Shade norm 0.2 keeps the grey base (1.707 * 0.2 = 0.341) well below 1 so
+    // the dlight add is not hidden by the clamp.
+    let mdl = anim_test_mdl()
+    let origin: [f32; 3] = [0.0, 0.0, 0.0]
+    let angles: [f32; 3] = [0.0, 0.0, 0.0]
+    let sn: f32 = 0.2
+    let base = mdl_mesh(mdl, 0, origin, angles, sn)
+    // No dlights: mdl_mesh_dl with an empty set == mdl_mesh (grey rgb).
+    let same = mdl_mesh_dl(mdl, 0, origin, angles, sn, AliasDlights {})
+    assert same.len() == base.len() && same[5] == base[5] && same[6] == base[5] && same[7] == base[5]
+    let blue = AliasDlights { count: 1, org: [5.0, 5.0, 50.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], col: [0.25, 0.55, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], rad: [100.0, 0.0, 0.0, 0.0] }
+    let lit = mdl_mesh_dl(mdl, 0, origin, angles, sn, blue)
+    // Vertex 0 at (0,0,0): light offset (5,5,50), d = 50.5, normal +Z:
+    // ndl = 50/50.5 = 0.99, w = 0.99 * (1 - 0.505) = 0.49 -> add (0.12, 0.27, 0.49).
+    let b0 = base[5]
+    assert lit[5] > b0 + 0.11 && lit[5] < b0 + 0.13
+    assert lit[6] > b0 + 0.26 && lit[6] < b0 + 0.28
+    assert lit[7] > b0 + 0.48 && lit[7] < b0 + 0.50
+    // Blue channel gains most: the model is tinted, not just brightened.
+    assert lit[7] - b0 > 2.5 * (lit[5] - b0)
+    // Blend path carries the same dlight colour at t=0.5.
+    let bl = mdl_mesh_blend_dl(mdl, 0, 1, 0.5, origin, angles, sn, blue)
+    let bbase = mdl_mesh_blend(mdl, 0, 1, 0.5, origin, angles, sn)
+    assert bl[7] > bbase[7] + 0.45 && bl[5] > bbase[5] + 0.10
+    // Clamp: a bright white light right above a bright base stays <= 1.
+    let hot = AliasDlights { count: 1, org: [0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], col: [1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], rad: [100.0, 0.0, 0.0, 0.0] }
+    let hl = mdl_mesh_dl(mdl, 0, origin, angles, 0.96, hot)
+    assert hl[5] == 1.0 && hl[6] == 1.0 && hl[7] == 1.0
 }

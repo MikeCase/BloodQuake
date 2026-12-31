@@ -76,10 +76,15 @@ Options (mouse sensitivity, invert, fullscreen) persisted to `bloodquake.cfg`; m
 carries weapons/ammo/armor/health across levels (SetChangeParms/DecodeLevelParms).
 
 Renderer: per-pixel animated lightmaps (multitexture atlas + 64 lightstyles), dynamic lights
-(muzzle flash, explosions, lava/teleport/lightning, EF_BRIGHTLIGHT/DIMLIGHT entities), mipmapped
-linearly filtered textures, GLQuake sky layers and turbulent liquids; entity + pickup lighting from
-the lightmap at each origin; 10 Hz monster/weapon animation frames vertex-blended, and 10 Hz entity
-origins interpolated between snapshots (keyed by edict id, snap > 128 units).
+(muzzle flash, explosions, lava/teleport/lightning, EF_BRIGHTLIGHT/DIMLIGHT entities) with
+per-vertex coloured tint on alias models/viewmodel plus flashblend halo sprites (`--no-flashblend`
+to disable), mipmapped linearly filtered textures, GLQuake sky layers and turbulent liquids; entity
++ pickup lighting from the lightmap at each origin; 10 Hz monster/weapon animation frames
+vertex-blended, and 10 Hz entity origins interpolated between snapshots (keyed by edict id, snap >
+128 units).
+
+F12 (or PrintScreen, console `screenshot`, `--screenshot-at N`) saves the framebuffer incl. HUD and
+menus to `screenshots/bloodquake_<ms>.png` in the engine dir and prints the path.
 
 Console commands: `map <name>`, `restart`, `quit`/`exit`, `fullscreen`, `save`, `load`,
 `sensitivity <v>`, `invertmouse`, `clear`, `help`, plus Quake's `god`, `notarget`, `noclip`,

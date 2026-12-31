@@ -38,8 +38,8 @@
 //     (gl_rmain.c:482-498, 679-701) adds `radius - dist` to ambientlight (and
 //     shadelight for entities; ambientlight only for the viewmodel).
 //   GLQuake dlights are white; ours carry an [r,g,b] 0..1 colour (Q2-style)
-//   which the RGB lightmap atlas keeps and the alias light samples as the
-//   brightest channel (scalar).
+//   which the RGB lightmap atlas keeps and the alias meshes apply per vertex
+//   as RGB (`dl_alias_set` -> entity_models.blood `alias_dlight_rgb`).
 //
 // `DlightState.version` counts real changes of the live light set (new light,
 // changed parameters, decay, expiry) so the lightmap fill can skip work while
@@ -192,35 +192,83 @@ pub fn dl_advance(mut d: DlightState, now: f32, dt: f32) {
     }
 }
 
-/// Brightest channel of a dlight colour (scalar alias-light approximation).
-pub fn dl_brightness(color: [f32; 3]) -> f32 {
-    let m = if color[0] > color[1] { color[0] } else { color[1] }
-    if m > color[2] { m } else { color[2] }
+/// Key used by `--debug-dlight` (negative: entity ids are positive).
+pub const DL_DEBUG_KEY: i32 = -1
+/// Maximum dlights applied per alias model (the nearest ones).
+pub const ALIAS_DL_MAX: u64 = 4
+/// Alias reach margin: a light can reach vertices up to this far past its
+/// radius from the model origin (monster models are ~30-70 units across).
+pub const ALIAS_DL_REACH: f32 = 80.0
+
+/// Compact snapshot of the dlights that can light one alias model (up to
+/// ALIAS_DL_MAX nearest active lights): flat arrays of 4 x (x,y,z). Not Copy
+/// (120 bytes); parameters borrow it and it is built once per entity.
+pub struct AliasDlights {
+    pub count: u64 = 0
+    pub org: [f32; 12] = [0.0; 12]
+    pub col: [f32; 12] = [0.0; 12]
+    pub rad: [f32; 4] = [0.0; 4]
 }
 
-/// Alias / viewmodel dlight add at `pos` (gl_rmain.c:482-498):
-/// `sum(radius - dist)` over live lights with dist < radius, weighted by the
-/// light's brightest colour channel.
-pub fn dl_add_at(d: DlightState, now: f32, pos: [f32; 3]) -> f32 {
+/// Pick the active dlights that can reach an alias model at `origin` (model
+/// origin to light origin < radius + ALIAS_DL_REACH), keeping the
+/// ALIAS_DL_MAX nearest to `origin`. `count == 0` = no dlights (the mesh
+/// builder then skips the per-vertex dlight path entirely).
+pub fn dl_alias_set(d: DlightState, now: f32, origin: [f32; 3]) -> AliasDlights {
+    let out = AliasDlights {}
     if d.active == 0 {
-        return 0.0
+        return out
     }
-    let sum: f32 = 0.0
+    let bd: [f32; 4] = [1.0e30, 1.0e30, 1.0e30, 1.0e30]
+    let bi: [u8; 4] = [0, 0, 0, 0]
+    let found: u64 = 0
     for i in 0..DL_MAX {
         let l = d.lights[i]
         if !l.alive || l.die < now || l.radius <= 0.0 {
             continue
         }
-        let dx = pos[0] - l.origin[0]
-        let dy = pos[1] - l.origin[1]
-        let dz = pos[2] - l.origin[2]
+        let dx = l.origin[0] - origin[0]
+        let dy = l.origin[1] - origin[1]
+        let dz = l.origin[2] - origin[2]
         let dist = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
-        let add = l.radius - dist
-        if add > 0.0 {
-            sum += add * dl_brightness(l.color)
+        if dist >= l.radius + ALIAS_DL_REACH {
+            continue
+        }
+        if found < ALIAS_DL_MAX {
+            bd[found] = dist
+            bi[found] = i.to_u8()
+            found += 1
+        } else {
+            // Replace the farthest kept light when this one is nearer.
+            let w: u64 = 0
+            let wd = bd[0]
+            for k in 1..ALIAS_DL_MAX {
+                if bd[k] > wd {
+                    wd = bd[k]
+                    w = k
+                }
+            }
+            if dist < wd {
+                bd[w] = dist
+                bi[w] = i.to_u8()
+            }
         }
     }
-    sum
+    let v: u64 = 0
+    for k in 0..found {
+        let l = d.lights[bi[k].to_u64()]
+        let k3 = v * 3
+        out.org[k3] = l.origin[0]
+        out.org[k3 + 1] = l.origin[1]
+        out.org[k3 + 2] = l.origin[2]
+        out.col[k3] = l.color[0]
+        out.col[k3 + 1] = l.color[1]
+        out.col[k3 + 2] = l.color[2]
+        out.rad[v] = l.radius
+        v += 1
+    }
+    out.count = found
+    out
 }
 
 /// Collect indices of live lights whose sphere touches the world AABB
@@ -439,26 +487,54 @@ test "dl_spawn_decay_expire" {
     assert d3.active == 0 && !d3.lights[0].alive
 }
 
-test "dl_alias_add_and_brightness" {
+test "dl_alias_set_select" {
     let d = DlightState.new()
-    // radius 100 colour (0.4, 0.5, 1.0): brightness = max channel = 1.0.
-    dl_spawn(mut d, 0.0, 0, [0.0, 0.0, 0.0], [0.4, 0.5, 1.0], 100.0, 10.0, 0.0, 0.0)
+    assert dl_alias_set(d, 0.0, [0.0, 0.0, 0.0]).count == 0
+    // Three lights at increasing distance, radius 100 (reach 180):
+    // (0,0,0) d=0, (50,0,0) d=50, (150,0,0) d=150; one out of reach at 300.
+    dl_spawn(mut d, 0.0, 0, [0.0, 0.0, 0.0], [1.0, 0.2, 0.1], 100.0, 5.0, 0.0, 0.0)
+    dl_spawn(mut d, 0.0, 0, [50.0, 0.0, 0.0], [0.1, 1.0, 0.2], 100.0, 5.0, 0.0, 0.0)
+    dl_spawn(mut d, 0.0, 0, [150.0, 0.0, 0.0], [0.2, 0.1, 1.0], 100.0, 5.0, 0.0, 0.0)
+    dl_spawn(mut d, 0.0, 0, [400.0, 0.0, 0.0], [1.0, 1.0, 1.0], 100.0, 5.0, 0.0, 0.0)
     dl_advance(mut d, 0.0, 0.016)
-    assert dl_brightness([0.4, 0.5, 1.0]) == 1.0 && dl_brightness([0.25, 0.5, 0.3]) == 0.5
-    // At the origin: add = 100; halfway: 50; outside: 0.
-    assert dl_add_at(d, 0.0, [0.0, 0.0, 0.0]) == 100.0
-    let a50 = dl_add_at(d, 0.0, [50.0, 0.0, 0.0])
-    assert a50 > 49.99 && a50 < 50.01
-    assert dl_add_at(d, 0.0, [150.0, 0.0, 0.0]) == 0.0
-    // A warm white light (1.0, 0.85, 0.5) at its origin adds its full radius.
+    let s = dl_alias_set(d, 0.0, [0.0, 0.0, 0.0])
+    assert s.count == 3
+    // Order is slot order here (0, 1, 2): origins/colours/radii carried.
+    assert s.org[0] == 0.0 && s.org[3] == 50.0 && s.org[6] == 150.0 && s.org[9] == 0.0
+    assert s.col[0] == 1.0 && s.col[4] == 1.0 && s.col[8] == 1.0
+    assert s.rad[0] == 100.0 && s.rad[2] == 100.0
+    // From (150,0,0) the light at 400 is out of reach (250 >= 180) but the
+    // three others are in reach: still 3.
+    let s2 = dl_alias_set(d, 0.0, [150.0, 0.0, 0.0])
+    assert s2.count == 3
+    // From (300,0,0): only the lights at 150 (d=150) and 400 (d=100) are in
+    // reach -> 2 entries.
+    let s3 = dl_alias_set(d, 0.0, [300.0, 0.0, 0.0])
+    assert s3.count == 2
+    // Expired lights are skipped.
+    assert dl_alias_set(d, 6.0, [0.0, 0.0, 0.0]).count == 0
+    // More than ALIAS_DL_MAX in reach: only the 4 nearest are kept.
     let d2 = DlightState.new()
-    dl_spawn(mut d2, 0.0, 0, [10.0, 10.0, 10.0], [1.0, 0.85, 0.5], 200.0, 0.5, 0.0, 0.0)
+    for i in 0..7 {
+        let p: [f32; 3] = [(i.to_f32()) * 10.0, 0.0, 0.0]
+        dl_spawn(mut d2, 0.0, 0, p, [1.0, 1.0, 1.0], 500.0, 5.0, 0.0, 0.0)
+    }
     dl_advance(mut d2, 0.0, 0.016)
-    assert dl_add_at(d2, 0.0, [10.0, 10.0, 10.0]) == 200.0
-    // Expired lights add nothing.
-    assert dl_add_at(d2, 1.0, [10.0, 10.0, 10.0]) == 0.0
-    // Empty list: 0.
-    assert dl_add_at(DlightState.new(), 0.0, [0.0, 0.0, 0.0]) == 0.0
+    let s4 = dl_alias_set(d2, 0.0, [0.0, 0.0, 0.0])
+    assert s4.count == ALIAS_DL_MAX
+    // The kept four are the nearest (origins 0,10,20,30 in some order): none
+    // of the farther ones (40,50,60) is present.
+    for k in 0..s4.count {
+        let ox = s4.org[k * 3]
+        assert ox <= 30.0
+    }
+    // A light whose radius only reaches via the model margin (dist 150,
+    // radius 100, reach 180) is included.
+    let d3 = DlightState.new()
+    dl_spawn(mut d3, 0.0, 0, [150.0, 0.0, 0.0], [0.0, 0.0, 1.0], 100.0, 5.0, 0.0, 0.0)
+    dl_advance(mut d3, 0.0, 0.016)
+    assert dl_alias_set(d3, 0.0, [0.0, 0.0, 0.0]).count == 1
+    assert dl_alias_set(d3, 0.0, [-50.0, 0.0, 0.0]).count == 0
 }
 
 test "dl_texel_add_and_near" {
@@ -519,11 +595,18 @@ test "dl_sources" {
     assert d.lights[0].key == 0 && d.lights[1].alive && d.lights[2].alive && d.lights[3].alive && d.lights[4].alive
     // Lightning midpoint got a light at (50, 0, 0) radius 300, life 0.2.
     assert d.lights[4].origin[0] == 50.0 && d.lights[4].radius == 300.0 && d.lights[4].die > 10.19 && d.lights[4].die < 10.21
-    // Four of the five overlap the explosion origin (tarexplosion brightness
-    // 0.9, lightning midpoint is 364 units away): sum ~1252 after one 16 ms
-    // decay tick (350*345.2 + 0.9*295.2 + 345.2 + 295.2).
-    let add = dl_add_at(d, 10.0, o)
-    assert add > 1251.0 && add < 1252.5
+    // The alias selection near the explosion origin sees the four lights in
+    // reach (lightning midpoint is 364 units away, radius 300 + 80 reach =
+    // 380 -> also in reach after the first 16 ms tick? 364 < 380 -> yes).
+    let aset = dl_alias_set(d, 10.0, o)
+    assert aset.count == ALIAS_DL_MAX && aset.rad[0] > 340.0
+    // At the explosion origin a texel add sees the overlapping lights: the
+    // explosion (radius 350 - 4.8 decay) adds (350-4.8)*2 * colour.
+    let near: [u8; 32] = [0; 32]
+    let n = dl_collect_near(d, 10.0, [o[0] - 8.0, o[1] - 8.0, o[2] - 8.0], [o[0] + 8.0, o[1] + 8.0, o[2] + 8.0], mut near)
+    assert n >= 4
+    let ta = dl_texel_add(d, 10.0, o, near, n)
+    assert ta[0] > 650.0 && ta[1] > 500.0 && ta[2] > 300.0
     // More than DL_MAX transient spawns steal the earliest-dying slot.
     let d7 = DlightState.new()
     for i in 0..40 {

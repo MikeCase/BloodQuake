@@ -134,7 +134,7 @@ pub const HEIGHT: i32 = 768
 pub const DEFAULT_FRAMES: u64 = 0
 
 /// Usage text printed for `--help` or a missing id1 target.
-pub const USAGE: str = "usage: bqengine <id1-dir|pak> [--map e1m1] [--frames N] [--novsync] [--fullscreen] [--play-input \"walk=N,jump=N,fire=N\"]\n       bqengine <id1-dir|pak> --freefly [--map e1m1] [--spawn x,y,z,yaw] [--frames N] [--novsync] [--fullscreen]\n       bqengine [--demo-3d | --demo-triangle] [--frames N] [--novsync] [--fullscreen] [--demo-grid N]\n  <id1-dir|pak> plays Quake (QuakeC game + player) by default\n  --freefly    noclip world viewer instead of playing (no weapons, no game logic)\n  --play       explicit form of the default playable mode\n  --width W --height H  window size and exclusive-fullscreen resolution (320..7680; default\n               1024x768, or bloodquake.cfg width=/height=)\n  --window-mode MODE  windowed | borderless | exclusive; \"fullscreen\" is an alias for borderless\n               (borderless = fullscreen desktop at the monitor's native resolution;\n               exclusive = real fullscreen at the closest display mode to WxH)\n  --fullscreen start in borderless fullscreen desktop (same as --window-mode borderless;\n               F11 or Alt+Enter toggles windowed <-> borderless, resizable window)\n  --play-look \"pitch,yaw\"  start play looking at these Quake view angles (degrees, pitch negative = up)\n  --main-menu  start at the main menu even with --frames/--play-input (New Game -> skill)\n  --mute       disable audio (events are not processed)\n  --changelevel-to MAP --changelevel-after N  debug: changelevel to MAP at frame N\n  --window-pos x,y  place the window at desktop pixel x,y right after creation (e.g. 3840,0 for a\n               second monitor; fullscreen then lands on that monitor too)\n  --console-cmd \"cmd1,cmd2\"  debug: run console commands one per frame from frame 2 (play mode)\n  --listen [PORT]  networking STUB: request a Quake listen server (default port 26000); prints a\n               notice and exits 1 — netplay is not implemented in this build\n  --connect HOST[:PORT]  networking STUB: request a client connection (default port 26000);\n               prints a notice and exits 1\n  --net-status print the networking stub status line and exit 0\n  --debug-overlay  start with the F3 debug overlay on (compact page; F3 cycles compact/full/off)\n  --debug-powerups \"god,biosuit,quad,invuln,invis\"  debug: force snapshot powerup flags on\n               (tint + HUD labels) for screenshots; names not listed stay as the game set them\n  --debug-dlight  debug: spawn a persistent blue dlight 150 units ahead of the view at frame 20\n  --debug-flashes \"damage=0.6,bonus=0.2,water=water|slime|lava\"  debug: force snapshot cshift\n               fields on (damage/bonus/contents tint screenshots; water sets waterlevel 3)\n  --say-test \"TEXT\"  debug: at frame 20 emit a centerprint + a sprint message with TEXT\n  --fx-demo    debug: fire one of every TempEnt + a particle burst ahead at frame 20 (play mode)\n  --save-at N  debug: write quicksave.bqs at frame N (play mode)\n  --load-at N  debug: load quicksave.bqs at frame N (play mode)\n  --play-input scripted input for automated checks, fixed order: walk frames (forwardmove=200),\n               jump frames (jump button), fire frames (attack button); e.g. \"walk=120,jump=8,fire=20\"\n  --menu-at N  debug: open the pause menu at frame N (play mode)\n  --toggle-fullscreen-after N  debug: toggle fullscreen once at frame N and print sizes (play mode)\n  --frames N   quit after N frames (default: run until window close / menu Quit)\n  play controls: WASD move, mouse look, Space jump, LMB fire/use, 1..8 impulse, Shift run\n               ` console, F3 debug overlay, Esc pause menu, F5 quicksave, F9 quickload,\n               F11 / Alt+Enter fullscreen\n  console: ` or ~ opens/closes; type a command (help, map e1m2, give shells, god, sensitivity 1.2,\n           invertmouse, resolution 1280x720, windowmode exclusive, save, load, fullscreen,\n           restart, quit); Up/Down history\n  options: Esc/menu -> Options: Mouse Sensitivity, Invert Mouse Y, Display Mode (Windowed /\n           Borderless / Exclusive), Resolution (Left/Right cycles presets), Back; saved to\n           bloodquake.cfg (width=, height=, windowmode=) in the working directory\n  free-fly controls: WASD move, mouse look, Space/Ctrl up/down, Shift fast, Esc quit, F11 / Alt+Enter fullscreen\n"
+pub const USAGE: str = "usage: bqengine <id1-dir|pak> [--map e1m1] [--frames N] [--novsync] [--fullscreen] [--play-input \"walk=N,jump=N,fire=N\"]\n       bqengine <id1-dir|pak> --freefly [--map e1m1] [--spawn x,y,z,yaw] [--frames N] [--novsync] [--fullscreen]\n       bqengine [--demo-3d | --demo-triangle] [--frames N] [--novsync] [--fullscreen] [--demo-grid N]\n  <id1-dir|pak> plays Quake (QuakeC game + player) by default\n  --freefly    noclip world viewer instead of playing (no weapons, no game logic)\n  --play       explicit form of the default playable mode\n  --width W --height H  window size and exclusive-fullscreen resolution (320..7680; default\n               1024x768, or bloodquake.cfg width=/height=)\n  --window-mode MODE  windowed | borderless | exclusive; \"fullscreen\" is an alias for borderless\n               (borderless = fullscreen desktop at the monitor's native resolution;\n               exclusive = real fullscreen at the closest display mode to WxH)\n  --fullscreen start in borderless fullscreen desktop (same as --window-mode borderless;\n               F11 or Alt+Enter toggles windowed <-> borderless, resizable window)\n  --play-look \"pitch,yaw\"  start play looking at these Quake view angles (degrees, pitch negative = up)\n  --main-menu  start at the main menu even with --frames/--play-input (New Game -> skill)\n  --mute       disable audio (events are not processed)\n  --changelevel-to MAP --changelevel-after N  debug: changelevel to MAP at frame N\n  --window-pos x,y  place the window at desktop pixel x,y right after creation (e.g. 3840,0 for a\n               second monitor; fullscreen then lands on that monitor too)\n  --console-cmd \"cmd1,cmd2\"  debug: run console commands one per frame from frame 2 (play mode)\n  --listen [PORT]  networking STUB: request a Quake listen server (default port 26000); prints a\n               notice and exits 1 — netplay is not implemented in this build\n  --connect HOST[:PORT]  networking STUB: request a client connection (default port 26000);\n               prints a notice and exits 1\n  --net-status print the networking stub status line and exit 0\n  --debug-overlay  start with the F3 debug overlay on (compact page; F3 cycles compact/full/off)\n  --debug-powerups \"god,biosuit,quad,invuln,invis\"  debug: force snapshot powerup flags on\n               (tint + HUD labels) for screenshots; names not listed stay as the game set them\n  --debug-dlight [DIST]  debug: keep a blue dlight (0.25,0.55,1.0) radius 260 DIST units ahead\n               of the view (default 150)\n  --no-flashblend  disable the additive dlight halo quads (gl_flashblend 0)\n  --screenshot-at N  debug: save a PNG screenshot when frame N is drawn\n  --debug-flashes \"damage=0.6,bonus=0.2,water=water|slime|lava\"  debug: force snapshot cshift\n               fields on (damage/bonus/contents tint screenshots; water sets waterlevel 3)\n  --say-test \"TEXT\"  debug: at frame 20 emit a centerprint + a sprint message with TEXT\n  --fx-demo    debug: fire one of every TempEnt + a particle burst ahead at frame 20 (play mode)\n  --save-at N  debug: write quicksave.bqs at frame N (play mode)\n  --load-at N  debug: load quicksave.bqs at frame N (play mode)\n  --play-input scripted input for automated checks, fixed order: walk frames (forwardmove=200),\n               jump frames (jump button), fire frames (attack button); e.g. \"walk=120,jump=8,fire=20\"\n  --menu-at N  debug: open the pause menu at frame N (play mode)\n  --toggle-fullscreen-after N  debug: toggle fullscreen once at frame N and print sizes (play mode)\n  --frames N   quit after N frames (default: run until window close / menu Quit)\n  play controls: WASD move, mouse look, Space jump, LMB fire/use, 1..8 impulse, Shift run\n               ` console, F3 debug overlay, Esc pause menu, F5 quicksave, F9 quickload,\n               F11 / Alt+Enter fullscreen, F12 / PrintScreen screenshot\n  console: ` or ~ opens/closes; type a command (help, map e1m2, give shells, god, sensitivity 1.2,\n           invertmouse, resolution 1280x720, windowmode exclusive, save, load, fullscreen,\n           screenshot, restart, quit); Up/Down history\n  options: Esc/menu -> Options: Mouse Sensitivity, Invert Mouse Y, Display Mode (Windowed /\n           Borderless / Exclusive), Resolution (Left/Right cycles presets), Back; saved to\n           bloodquake.cfg (width=, height=, windowmode=) in the working directory\n  free-fly controls: WASD move, mouse look, Space/Ctrl up/down, Shift fast, Esc quit,\n               F11 / Alt+Enter fullscreen, F12 / PrintScreen screenshot\n  screenshots: F12 (or PrintScreen) in play, free-fly, demos, menus and the console saves\n               screenshots/bloodquake_<unix_ms>.png next to the engine and prints\n               \"screenshot: saved <path> (WxH, N bytes)\"\n"
 
 // SDL2 constants (SDL_init.h / SDL_video.h / SDL_events.h / SDL_keycode.h / SDL_scancode.h).
 priv const SDL_INIT_VIDEO: u32 = 0x20
@@ -161,6 +161,8 @@ priv const SDL_SCANCODE_RETURN: u32 = 40
 priv const SDL_SCANCODE_ESCAPE: u32 = 41
 priv const SDL_SCANCODE_SPACE: u32 = 44
 priv const SDL_SCANCODE_F11: u32 = 68
+priv const SDL_SCANCODE_F12: u32 = 69
+priv const SDL_SCANCODE_PRINTSCREEN: u32 = 70
 priv const SDL_SCANCODE_DOWN: u32 = 81
 priv const SDL_SCANCODE_UP: u32 = 82
 priv const SDL_SCANCODE_KP_ENTER: u32 = 88
@@ -212,8 +214,14 @@ pub struct Options {
     pub debug_overlay: bool = false
     pub debug_powerups: str = ""
     pub debug_flashes: str = ""
-    /// `--debug-dlight`: spawn a persistent dlight ahead of the camera at frame 20.
+    /// `--debug-dlight [DIST]`: keep a blue dlight DIST units ahead of the
+    /// view (default 150).
     pub debug_dlight: bool = false
+    pub debug_dlight_dist: f32 = 150.0
+    /// `--no-flashblend`: turn off the additive dlight halo quads (gl_flashblend 0).
+    pub no_flashblend: bool = false
+    /// `--screenshot-at N`: capture a screenshot when frame N is drawn.
+    pub screenshot_at: u64 = 0
     pub say_test: str = ""
     pub net_listen: bool = false
     pub net_port: u16 = 0
@@ -352,6 +360,29 @@ pub fn parse_options(args: [str]) -> Options {
         } else if a == "--debug-dlight" {
             opts.debug_dlight = true
             i += 1
+            // Optional distance: `--debug-dlight 330`.
+            if i < args.len() {
+                let d_opt: Option<f32> = try {
+                    .Some(std.num.parse_f64(args[i])?.to_f32())
+                } catch {
+                    std.Malformed { .. } => .None
+                }
+                match d_opt {
+                    .Some(dv) => {
+                        if dv > 1.0 && dv < 4000.0 {
+                            opts.debug_dlight_dist = dv
+                            i += 1
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        } else if a == "--no-flashblend" {
+            opts.no_flashblend = true
+            i += 1
+        } else if a == "--screenshot-at" && i + 1 < args.len() {
+            opts.screenshot_at = std.num.parse_u64(args[i + 1]) ?? 0
+            i += 2
         } else if a == "--say-test" && i + 1 < args.len() {
             opts.say_test = args[i + 1].clone()
             i += 2
@@ -896,10 +927,11 @@ priv fn frame_done(presented: u64, limit: u64) -> bool {
 }
 
 /// R0 triangle loop: quit on SDL_QUIT / Escape or after `opts.frames` (if > 0).
-priv fn run_triangle_loop(window: SdlWindow, opts: Options) -> LoopStats needs { Sdl, Gl } {
+priv fn run_triangle_loop(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> LoopStats needs { Sdl, Gl, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let presented: u64 = 0
     let start_ms = Sdl.get_ticks64()
     let running = true
+    let shot_pending = false
     while running && !frame_done(presented, opts.frames) {
         let event = SdlEvent { bytes: [0; 56] }
         while Sdl.poll_event(mut event) != 0 {
@@ -908,11 +940,22 @@ priv fn run_triangle_loop(window: SdlWindow, opts: Options) -> LoopStats needs {
                 running = false
             } else if event_is_fullscreen_toggle(kind, event) {
                 toggle_fullscreen(window)
+            } else if (kind == SDL_KEYDOWN || kind == SDL_KEYUP) && (event_u32(event, 16) == SDL_SCANCODE_F12 || event_u32(event, 16) == SDL_SCANCODE_PRINTSCREEN) {
+                if kind == SDL_KEYDOWN {
+                    shot_pending = true
+                }
             }
         }
         if running {
             let (dw, dh) = window_drawable_size(window)
             draw_triangle(dw, dh)
+            if opts.screenshot_at > 0 && presented == opts.screenshot_at {
+                shot_pending = true
+            }
+            if shot_pending {
+                shot_pending = false
+                capture_screenshot(dw, dh)
+            }
             Sdl.gl_swap_window(window)
             presented += 1
         }
@@ -927,9 +970,10 @@ priv fn run_triangle_loop(window: SdlWindow, opts: Options) -> LoopStats needs {
 
 /// Free-fly 3D loop over `scene` batches; runs until SDL_QUIT/Escape or, when
 /// `opts.frames > 0`, after that many frames. Frees the scene's GL textures on exit.
-priv fn run_3d_loop(window: SdlWindow, opts: Options, win_w: i32, win_h: i32, mut out: std.bytes.Bytes, move scene: Scene) -> LoopStats needs { Sdl, Gl } {
+priv fn run_3d_loop(window: SdlWindow, opts: Options, win_w: i32, win_h: i32, mut out: std.bytes.Bytes, move scene: Scene) -> LoopStats needs { Sdl, Gl, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let presented: u64 = 0
     let disp_report_in: u64 = 12
+    let shot_pending = false
     let start_ms = Sdl.get_ticks64()
     let relative_mouse = Sdl.set_relative_mouse_mode(1)
     defer Sdl.set_relative_mouse_mode(0)
@@ -964,6 +1008,9 @@ priv fn run_3d_loop(window: SdlWindow, opts: Options, win_w: i32, win_h: i32, mu
                     toggle_fullscreen_sized(window, win_w, win_h)
                     disp_report_in = 12
                     first_frame = true
+                } else if down && (sc == SDL_SCANCODE_F12 || sc == SDL_SCANCODE_PRINTSCREEN) {
+                    // F12 / PrintScreen: screenshot (never a movement key).
+                    shot_pending = true
                 } else if down && sc == SDL_SCANCODE_ESCAPE {
                     running = false
                 } else if sc == SDL_SCANCODE_W {
@@ -1010,6 +1057,13 @@ priv fn run_3d_loop(window: SdlWindow, opts: Options, win_w: i32, win_h: i32, mu
         }
         draw_brushes(scene.brush_instances.view_of(), scene.brush_meshes.view_of())
         draw_sprites(camera, scene.sprites.view_of())
+        if opts.screenshot_at > 0 && presented == opts.screenshot_at {
+            shot_pending = true
+        }
+        if shot_pending {
+            shot_pending = false
+            capture_screenshot(dw, dh)
+        }
         Sdl.gl_swap_window(window)
         presented += 1
         first_frame = false
@@ -1033,13 +1087,13 @@ priv fn run_3d_loop(window: SdlWindow, opts: Options, win_w: i32, win_h: i32, mu
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, q1fs.FsError, q1fs.HunkError, q1fs.BspError, q1fs.PaletteError, q1fs.WadError, q1qc.ProgsError, q1qc.VmError, bqgame.FieldsError, bqgame.LoadError, SceneError } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, q1fs.FsError, q1fs.HunkError, q1fs.BspError, q1fs.PaletteError, q1fs.WadError, q1qc.ProgsError, q1qc.VmError, bqgame.FieldsError, bqgame.LoadError, SceneError } {
     provide { Sdl, Gl } {
         run()?
     }
 }
 
-priv fn run() -> u8 needs { Sdl, Gl, std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, q1fs.FsError, q1fs.HunkError, q1fs.BspError, q1fs.PaletteError, q1fs.WadError, q1qc.ProgsError, q1qc.VmError, bqgame.FieldsError, bqgame.LoadError, SceneError } {
+priv fn run() -> u8 needs { Sdl, Gl, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, q1fs.FsError, q1fs.HunkError, q1fs.BspError, q1fs.PaletteError, q1fs.WadError, q1qc.ProgsError, q1qc.VmError, bqgame.FieldsError, bqgame.LoadError, SceneError } {
     let out = std.bytes.Bytes.new()
     let opts = parse_options(std.os.args().view_of())
 
@@ -1177,7 +1231,7 @@ priv fn run() -> u8 needs { Sdl, Gl, std.sys.Fs, std.sys.Stdio, std.sys.Env } fa
         }
         run_play(window, opts, mut out)?
     } else if opts.mode is .Triangle {
-        run_triangle_loop(window, opts)
+        run_triangle_loop(window, opts, mut out)
     } else {
         let scene = build_demo_scene(opts.grid)
         run_3d_loop(window, opts, win_w, win_h, mut out, move scene)
@@ -1295,8 +1349,21 @@ test "options_args" {
     assert parse_options([]).debug_flashes.len() == 0
     let f11b: Vec<str> = ["id1", "--debug-dlight"]
     let of11b = parse_options(f11b.view_of())
-    assert of11b.debug_dlight && of11b.mode is .Play
+    assert of11b.debug_dlight && of11b.mode is .Play && !of11b.no_flashblend && of11b.debug_dlight_dist == 150.0
+    let f11b2: Vec<str> = ["id1", "--debug-dlight", "330", "--frames", "40"]
+    let of11b2 = parse_options(f11b2.view_of())
+    assert of11b2.debug_dlight && of11b2.debug_dlight_dist == 330.0 && of11b2.frames == 40 && of11b2.target == "id1"
+    let f11b3: Vec<str> = ["id1", "--debug-dlight", "--frames", "40"]
+    assert parse_options(f11b3.view_of()).debug_dlight_dist == 150.0
     assert !parse_options([]).debug_dlight
+    let f11c: Vec<str> = ["id1", "--no-flashblend"]
+    let of11c = parse_options(f11c.view_of())
+    assert of11c.no_flashblend && of11c.mode is .Play && !of11c.debug_dlight
+    assert !parse_options([]).no_flashblend
+    let f12: Vec<str> = ["id1", "--screenshot-at", "30"]
+    let of12 = parse_options(f12.view_of())
+    assert of12.screenshot_at == 30 && of12.frames == 0 && of12.target == "id1"
+    assert parse_options([]).screenshot_at == 0
     // Display CLI: --width/--height/--window-mode parse, clamp, reject.
     let d0 = parse_options([])
     assert d0.width.is_none() && d0.height.is_none() && d0.window_mode.is_none() && d0.display_warn.len() == 0

@@ -345,8 +345,9 @@ priv fn build_play_cmd(keys: PlayKeys, script: PlayScript, frame: u64, view_angl
 }
 
 /// Cached alias base light for one snapshot index: the raw R_LightPoint value
-/// at `o` for lightstyle epoch `epoch`. Dlights are added on top every frame
-/// (dl_add_at) so a muzzle flash / explosion does not re-trace every entity.
+/// at `o` for lightstyle epoch `epoch`. Dlights are added per vertex as RGB on
+/// top every frame (dl_alias_set -> mdl_mesh_dl) so a muzzle flash / explosion
+/// does not re-trace every entity.
 @derive(Copy) priv struct LcEntry {
     o: [f32; 3] = [0.0, 0.0, 0.0]
     epoch: u64 = 0xFFFFFFFFFFFFFFFF
@@ -371,6 +372,8 @@ priv struct PlayRender {
     /// origin moved or the lightstyle epoch changed (static items pickups and
     /// monsters standing still sample the lightmap once).
     light_cache: Vec<LcEntry>
+    /// Alias entities that got a dlight set (dset.count > 0) this frame.
+    alias_dl_ents: u64
     warnings: u64
     entity_brush: u64
     entity_bsp: u64
@@ -542,16 +545,16 @@ pub fn snapshot_counts(store: q1fs.ModelStore, entities: [RenderEntity]) -> (u64
 ///     submodel 0 / unknown are counted as placeholders and skipped.
 ///   - BspModel -> the cached per-model lit batches (lightmapped pickup boxes)
 ///     with the same brush transform.
-///   - Alias -> `mdl_mesh` / `mdl_mesh_blend` (10 Hz frame interpolation from
-///     `anim`) at the entity origin/angles, RGB skin texture, lit from
-///     `alias_light(bsp, origin, styles)` (ambient/shade clamps of
-///     R_DrawAliasModel).
+///   - Alias -> `mdl_mesh_dl` / `mdl_mesh_blend_dl` (10 Hz frame interpolation
+///     from `anim`) at the entity origin/angles, RGB skin texture, grey base
+///     from `alias_light_values(raw)` (R_DrawAliasModel clamps) plus per-vertex
+///     dlight RGB (`dl_alias_set` at the same origin).
 ///   - Sprite -> camera-facing billboard quad (`store.sprite`), fullbright
 ///     (C R_DrawSpriteModel) RGBA alpha test.
 ///   - None -> placeholder count.
 /// Alias/Sprite/BspModel entities are drawn at `interp.origin_at(i)` (the
-/// 10 Hz origin blend, entity_models.blood InterpState) and lit with
-/// `alias_light_values_dl` (R_LightPoint base + dl_add_at at that origin);
+/// 10 Hz origin blend, entity_models.blood InterpState) and lit with the
+/// cached R_LightPoint base + per-vertex dlight RGB at that origin;
 /// brush entities keep the snapshot origin (doors move every frame already).
 /// Counts are recorded in `pr` for the end-of-run summary.
 priv fn draw_snapshot_entities(mut pr: PlayRender, store: q1fs.ModelStore, brush_meshes: [Vec<LitBatch>], entities: [RenderEntity], camera: Camera, bsp: q1fs.Bsp, styles: LightStyles, style_epoch: u64, anim: AnimState, interp: InterpState, dls: DlightState, now: f32) needs { Gl } {
@@ -561,6 +564,7 @@ priv fn draw_snapshot_entities(mut pr: PlayRender, store: q1fs.ModelStore, brush
     pr.entity_alias = 0
     pr.entity_sprite = 0
     pr.entity_placeholder = 0
+    pr.alias_dl_ents = 0
     if pr.light_cache.len() < entities.len() {
         pr.light_cache = Vec.filled(entities.len(), LcEntry {})
     }
@@ -626,8 +630,10 @@ priv fn draw_snapshot_entities(mut pr: PlayRender, store: q1fs.ModelStore, brush
                 // R_LightPoint value per index (reused while the lightstyle
                 // epoch is unchanged and the origin stays within 12 units of
                 // the last sample — q1fs.light_point is a full BSP trace,
-                // ~0.1 ms), plus this frame's dlight add, then the
-                // R_DrawAliasModel clamps; plus the 10 Hz frame blend.
+                // ~0.1 ms) -> the R_DrawAliasModel clamps give the grey base
+                // shade; dlights add colour per vertex (the nearest <= 4
+                // active lights, dl_alias_set) inside mdl_mesh_dl; plus the
+                // 10 Hz frame blend.
                 let o = interp.origin_at(i)
                 let raw: i32 = 0
                 let cached = i < pr.light_cache.len() && pr.light_cache[i].epoch == style_epoch && {
@@ -642,13 +648,17 @@ priv fn draw_snapshot_entities(mut pr: PlayRender, store: q1fs.ModelStore, brush
                     raw = light_at(bsp, o, styles)
                     pr.light_cache[i] = LcEntry { o, epoch: style_epoch, raw }
                 }
-                let shade = alias_light_values_dl(raw, dl_add_at(dls, now, o), false).1
+                let shade = alias_light_values(raw, false).1
+                let dset = dl_alias_set(dls, now, o)
+                if dset.count > 0 {
+                    pr.alias_dl_ents += 1
+                }
                 let ae = anim.entry(i)
                 if ae.model == re.model && ae.prev != ae.cur && ae.t < 1.0 {
-                    let meshb = mdl_mesh_blend(mdl, ae.prev.to_i64(), ae.cur.to_i64(), ae.t, o, re.angles, shade)
+                    let meshb = mdl_mesh_blend_dl(mdl, ae.prev.to_i64(), ae.cur.to_i64(), ae.t, o, re.angles, shade, dset)
                     draw_textured_mesh(tex, meshb.view_of())
                 } else {
-                    let mesh = mdl_mesh(mdl, re.frame.to_i64(), o, re.angles, shade)
+                    let mesh = mdl_mesh_dl(mdl, re.frame.to_i64(), o, re.angles, shade, dset)
                     draw_textured_mesh(tex, mesh.view_of())
                 }
                 pr.entity_alias += 1
@@ -705,8 +715,10 @@ priv fn draw_snapshot_entities(mut pr: PlayRender, store: q1fs.ModelStore, brush
 /// range to the near 30% so the gun never pokes through walls
 /// (gl_rmain.c:710-713). `bob` (V_CalcBob, see fx.blood) shifts the gun origin
 /// by forward*bob*0.4 and z+bob (view.c V_CalcRefdef); no idle sway (v_idlescale
-/// is 0 in normal play).
-priv fn draw_viewmodel(mut pr: PlayRender, store: q1fs.ModelStore, view: ViewState, vm_opt: Option<RenderEntity>, bob: f32, shade_norm: f32, anim: AnimEntry) needs { Gl } {
+/// is 0 in normal play). Dlights: `dl` = `dl_alias_set` at the eye, applied
+/// per vertex as RGB like the entities (GLQuake adds dlights to the viewmodel
+/// ambient only, colourless, gl_rmain.c:679-701).
+priv fn draw_viewmodel(mut pr: PlayRender, store: q1fs.ModelStore, view: ViewState, vm_opt: Option<RenderEntity>, bob: f32, shade_norm: f32, anim: AnimEntry, dl: AliasDlights) needs { Gl } {
     let .Some(vm) = vm_opt else {
         return
     }
@@ -725,14 +737,15 @@ priv fn draw_viewmodel(mut pr: PlayRender, store: q1fs.ModelStore, view: ViewSta
     let vm_angles = viewmodel_angles(view)
     let vm_origin = viewmodel_bob_origin(view, bob)
     // Viewmodel light: sampled at the eye with the min-24 rule (gl_rmain.c:
-    // 679-708); `shade_norm` comes from alias_light(..., true). Frame blend
-    // mirrors the entity path (weaponframe changes at 10 Hz).
+    // 679-708); `shade_norm` comes from alias_light(..., true), dlights add
+    // per-vertex RGB near the eye. Frame blend mirrors the entity path
+    // (weaponframe changes at 10 Hz).
     Gl.depth_range(0.0, 0.3)
     if anim.model == vm.model && anim.prev != anim.cur && anim.t < 1.0 {
-        let meshb = mdl_mesh_blend(mdl, anim.prev.to_i64(), anim.cur.to_i64(), anim.t, vm_origin, vm_angles, shade_norm)
+        let meshb = mdl_mesh_blend_dl(mdl, anim.prev.to_i64(), anim.cur.to_i64(), anim.t, vm_origin, vm_angles, shade_norm, dl)
         draw_textured_mesh(tex, meshb.view_of())
     } else {
-        let mesh = mdl_mesh(mdl, vm.frame.to_i64(), vm_origin, vm_angles, shade_norm)
+        let mesh = mdl_mesh_dl(mdl, vm.frame.to_i64(), vm_origin, vm_angles, shade_norm, dl)
         draw_textured_mesh(tex, mesh.view_of())
     }
     Gl.depth_range(0.0, 1.0)
@@ -927,7 +940,7 @@ pub fn parms_summary(p: [f32; 16]) -> str {
 /// events -> render world/entities/viewmodel/HUD; a pending changelevel (or
 /// the `--changelevel-after/--changelevel-to` debug hook) reloads geometry +
 /// game at the new map.
-pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> LoopStats needs { Sdl, Gl, std.sys.Fs, std.sys.Stdio } fails { q1fs.FsError, q1fs.HunkError, q1fs.BspError, q1fs.PaletteError, q1fs.WadError, q1qc.ProgsError, q1qc.VmError, std.sys.IoError, bqgame.FieldsError, bqgame.LoadError, SceneError } {
+pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> LoopStats needs { Sdl, Gl, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { q1fs.FsError, q1fs.HunkError, q1fs.BspError, q1fs.PaletteError, q1fs.WadError, q1qc.ProgsError, q1qc.VmError, std.sys.IoError, bqgame.FieldsError, bqgame.LoadError, SceneError } {
     let level = bqgame.level_name_for(opts.map)
     let map_file = bqgame.map_file_for(level)
     out.push_str("play: loading map $level ($map_file)\n")
@@ -960,6 +973,9 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
     let hud = load_hud(game.srv.fs, palette)?
     let hud_ids: Vec<u32> = []
     hud_texture_ids(hud, mut hud_ids)
+    // gl_flashblend halo texture: procedural 64x64 radial-falloff RGBA (one
+    // texture for the session; deleted at exit with the HUD textures).
+    let halo_tex = make_dlight_halo_texture()
 
     let pr = PlayRender {
         palette
@@ -970,6 +986,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
         bsp_lit: []
         bsp_lms: []
         light_cache: Vec.new<LcEntry>()
+        alias_dl_ents: 0
         warnings: 0
         entity_brush: 0
         entity_bsp: 0
@@ -1081,7 +1098,13 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
         out.push_str("debug: --fx-demo fires every temp effect + a particle burst at frame 20\n")
     }
     if opts.debug_dlight {
-        out.push_str("debug: --debug-dlight spawns a persistent blue dlight ahead of the camera at frame 20\n")
+        out.push_str("debug: --debug-dlight keeps a blue dlight ${opts.debug_dlight_dist} units ahead of the view\n")
+    }
+    if opts.no_flashblend {
+        out.push_str("debug: --no-flashblend: dlight halo quads disabled\n")
+    }
+    if opts.screenshot_at > 0 {
+        out.push_str("debug: --screenshot-at ${opts.screenshot_at}: save a PNG when that frame is drawn\n")
     }
     if opts.save_at > 0 {
         out.push_str("debug: quicksave at frame ${opts.save_at} -> $SAVE_PATH\n")
@@ -1202,8 +1225,10 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
     let interp = InterpState.new()
     let prev_view_effects: u32 = 0
     let prev_weaponframe: f32 = 0.0
-    let debug_dlight_done = false
     let dt_clamped: u64 = 0
+    // R10 screenshots: F12 / PrintScreen, console `screenshot`, --screenshot-at N.
+    let shot_pending = false
+    let shot_at_done = false
 
     while running && !frame_done(presented, opts.frames) {
         let frame_t0 = std.perf.now_ns()
@@ -1261,6 +1286,11 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
                 if event_is_fullscreen_toggle(kind, event) {
                     // F11 / Alt+Enter toggles fullscreen in every screen.
                     pending = ACT_FULLSCREEN
+                } else if down && !repeat && (sc == SDL_SCANCODE_F12 || sc == SDL_SCANCODE_PRINTSCREEN) {
+                    // F12 / PrintScreen: screenshot in every screen (play, menus,
+                    // console; captured after drawing, before the swap). Never
+                    // reaches gameplay input.
+                    shot_pending = true
                 } else if down && !repeat && sc == PLAY_F3 {
                     // F3 cycles the debug overlay in every screen (play, pause,
                     // options, console); it is never a gameplay key.
@@ -1424,7 +1454,12 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
             console_pos += 1
         }
 
-        // Debug hooks: save/load at a frame number (same actions as F5 / F9).
+        // Debug hooks: save/load at a frame number (same actions as F5 / F9);
+        // --screenshot-at N captures when frame N is drawn (any screen).
+        if opts.screenshot_at > 0 && !shot_at_done && presented == opts.screenshot_at {
+            shot_at_done = true
+            shot_pending = true
+        }
         if opts.save_at > 0 && presented == opts.save_at && screen == SCREEN_GAME {
             pending = ACT_SAVE
         }
@@ -1528,12 +1563,17 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
                 settings.invert = !settings.invert
                 settings_changed(settings, mut out)
                 console_out(mut console, mut out, "invertmouse = ${invert_label(settings.invert)}")
+            } else if head == "screenshot" {
+                // Captured after this frame's console overlay is drawn (F12 also
+                // works); the "screenshot: saved ..." line goes to the console.
+                shot_pending = true
             } else if head == "clear" {
                 console.clear_lines()
             } else if head == "help" || head == "cmdlist" {
                 console_out(mut console, mut out, "engine: map <name>, restart, save, load, quit, fullscreen")
                 console_out(mut console, mut out, "        resolution <W>x<H>, windowmode <mode>")
                 console_out(mut console, mut out, "        sensitivity <v>, invertmouse, clear")
+                console_out(mut console, mut out, "        screenshot (or F12 / PrintScreen)")
                 console_out(mut console, mut out, "game: god, notarget, noclip, kill, give <item>, impulse <n>")
             } else if head.len() > 0 {
                 let msg = game.console_command(cline)
@@ -1813,13 +1853,15 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
             }
             prev_view_effects = snap.view_effects
             prev_weaponframe = snap.weaponframe
-            if opts.debug_dlight && !debug_dlight_done && presented >= 20 {
-                // --debug-dlight: one long-lived orange light 150 units ahead
-                // of the view (2 frames at 120 fps is too short to inspect).
-                debug_dlight_done = true
+            if opts.debug_dlight {
+                // --debug-dlight: a persistent blue light (0.25, 0.55, 1.0)
+                // radius 260 re-placed 150 units ahead of the view every frame
+                // (keyed DL_DEBUG_KEY: one light, refreshed in place; moving
+                // the camera re-dirties its faces, standing still costs 0).
                 let f = angles_forward(snap.view.angles)
-                let dp = [snap.view.origin[0] + f[0] * 150.0, snap.view.origin[1] + f[1] * 150.0, snap.view.origin[2] + f[2] * 150.0 - 24.0]
-                dl_spawn(mut dls, snap.time, 0, dp, [0.25, 0.55, 1.0], 260.0, 100000.0, 0.0, 0.0)
+                let dd = opts.debug_dlight_dist
+                let dp = [snap.view.origin[0] + f[0] * dd, snap.view.origin[1] + f[1] * dd, snap.view.origin[2] + f[2] * dd - 24.0]
+                dl_spawn(mut dls, snap.time, DL_DEBUG_KEY, dp, [0.25, 0.55, 1.0], 260.0, 0.2, 0.0, 0.0)
             }
             dl_advance(mut dls, snap.time, dt)
             // Entity origin interpolation (10 Hz QC steps -> smooth at 120 fps).
@@ -1982,11 +2024,19 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
         draw_world_scene(scene, camera, snap.time)
         draw_snapshot_entities(mut pr, game.srv.models, scene.brush_meshes.view_of(), snap.entities.view_of(), camera, bsp, scene.lightmaps.styles, scene.lightmaps.style_changes, anim, interp, dls, snap.time)
         draw_fx(fx, pr.palette, camera)
+        // gl_flashblend: additive halo quad per live dlight (GLQuake
+        // R_RenderDlights) over the world/entities/fx and under the viewmodel;
+        // --no-flashblend turns it off.
+        if !opts.no_flashblend {
+            draw_dlight_halos(dls, snap.time, camera, halo_tex)
+        }
         // Viewmodel: hidden while invisible or dead (R_DrawViewModel,
-        // gl_rmain.c:667-676), lit at the eye origin with the min-24 floor.
+        // gl_rmain.c:667-676), lit at the eye origin with the min-24 floor;
+        // dlights near the eye add per-vertex RGB on the gun.
         if !snap.invis && snap.health > 0.0 {
-            let vml = alias_light_dl(bsp, snap.view.origin, scene.lightmaps.styles, true, dls, snap.time)
-            draw_viewmodel(mut pr, game.srv.models, snap.view, snap.viewmodel, bob, vml.1, vm_anim)
+            let vml = alias_light(bsp, snap.view.origin, scene.lightmaps.styles, true)
+            let vm_dl = dl_alias_set(dls, snap.time, snap.view.origin)
+            draw_viewmodel(mut pr, game.srv.models, snap.view, snap.viewmodel, bob, vml.1, vm_anim, vm_dl)
         }
         // Powerup / god-mode tint (R_PolyBlend): full-screen alpha quad before
         // the HUD so the status bar + labels stay crisp; play mode only.
@@ -2110,6 +2160,17 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
             let scy = if whh > 0 { screen_h.to_f32() / whh.to_f32() } else { 1.0 }
             draw_cursor(mouse_wx * scx, mouse_wy * scy, screen_w.to_f32(), screen_h.to_f32())
         }
+        // Screenshot: read the back buffer right after every pass (world,
+        // entities, fx, halos, viewmodel, tint, HUD, menus, console, overlay,
+        // cursor) and before the swap; the PNG write prints the result line
+        // and echoes it to the console scrollback while the console is open.
+        if shot_pending {
+            shot_pending = false
+            let shot_line = capture_screenshot(screen_w, screen_h)
+            if console.open {
+                console.print(shot_line)
+            }
+        }
         let t_draw1 = std.perf.now_ns()
         draw_ns = t_draw1 - t_draw0
         Sdl.gl_swap_window(window)
@@ -2150,7 +2211,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
             fx_entity_lights += 1
         }
     }
-    out.push_str("dlights: spawned=${dls.spawned} active_peak=${dls.active_peak} rebuilds=$dl_lm_rebuilds fx_entities=$fx_entity_lights dl_faces=${scene.lightmaps.dl_faces_total} last=${scene.lightmaps.dl_faces}\n")
+    out.push_str("dlights: spawned=${dls.spawned} active_peak=${dls.active_peak} rebuilds=$dl_lm_rebuilds fx_entities=$fx_entity_lights dl_faces=${scene.lightmaps.dl_faces_total} last=${scene.lightmaps.dl_faces} flashblend=${bool_text(!opts.no_flashblend && halo_tex != 0)} alias_lit=${pr.alias_dl_ents}\n")
     let interp_avg = if interp.moved_frames > 0 { interp.sum_frame_delta / interp.moved_frames.to_f32() } else { 0.0 }
     out.push_str("entity interp: blends=${interp.blends} snaps=${interp.snaps} max_step=${fmt1(interp.max_step)} max_frame_delta=${fmt2(interp.max_frame_delta)} moved_frames=${interp.moved_frames} avg_frame_delta=${fmt2(interp_avg)} dt_clamped=$dt_clamped\n")
     // Entity-light sanity: R_LightPoint raw value at the final view origin and
@@ -2179,6 +2240,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
     for ti in 0..hud_ids.len() {
         delete_texture(hud_ids[ti])
     }
+    delete_texture(halo_tex)
     let end_gl_err = Gl.get_error()
     let gl_err_final = if end_gl_err != 0 { end_gl_err } else { gl_err_latched }
     LoopStats {

@@ -323,9 +323,9 @@ pub fn draw_menu(font_tex: u32, kind: u8, selected: u64, screen_w: i32, screen_h
         }
         if kind == MENU_PAUSE {
             append_text_centered(mut mesh, "WASD move   Mouse look   Space jump   LMB fire   Shift run", cx, sh - 100.0, hint_scale, sw, sh)
-            append_text_centered(mut mesh, "Esc resume   Enter choose   F5 save   F9 load   F11 fullscreen", cx, sh - 70.0, hint_scale, sw, sh)
+            append_text_centered(mut mesh, "Esc resume  Enter  F5 save  F9 load  F11 fullscreen  F12 shot", cx, sh - 70.0, hint_scale, sw, sh)
         } else if kind == MENU_MAIN {
-            append_text_centered(mut mesh, "Up/Down or mouse   Enter/click   F11 fullscreen", cx, sh - 80.0, hint_scale, sw, sh)
+            append_text_centered(mut mesh, "Up/Down or mouse   Enter/click   F11 fullscreen   F12 screenshot", cx, sh - 80.0, hint_scale, sw, sh)
         } else if kind == MENU_OPTIONS {
             append_text_centered(mut mesh, "Up/Down select   Left/Right adjust   Esc back", cx, sh - 80.0, hint_scale, sw, sh)
         } else {

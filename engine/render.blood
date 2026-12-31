@@ -44,12 +44,14 @@ pub extern service Gl {
     fn translatef(x: f32, y: f32, z: f32) = "glTranslatef"
     fn rotatef(angle: f32, x: f32, y: f32, z: f32) = "glRotatef"
     fn depth_range(near: f64, far: f64) = "glDepthRange"
+    fn depth_mask(flag: i32) = "glDepthMask"
     // textures
     fn gen_textures(n: i32, @ptr mut ids: [u32]) = "glGenTextures"
     fn delete_textures(n: i32, @ptr ids: [u32]) = "glDeleteTextures"
     fn bind_texture(target: u32, texture: u32) = "glBindTexture"
     fn tex_image_2d(target: u32, level: i32, internal_format: i32, width: i32, height: i32, border: i32, format: u32, kind: u32, @ptr pixels: [u8]) = "glTexImage2D"
     fn tex_sub_image_2d(target: u32, level: i32, xoffset: i32, yoffset: i32, width: i32, height: i32, format: u32, kind: u32, @ptr pixels: [u8]) = "glTexSubImage2D"
+    fn read_pixels(x: i32, y: i32, width: i32, height: i32, format: u32, kind: u32, @ptr pixels: [u8]) = "glReadPixels"
     fn tex_parameteri(target: u32, pname: u32, param: i32) = "glTexParameteri"
     fn alpha_func(func: u32, threshold: f32) = "glAlphaFunc"
     fn blend_func(sfactor: u32, dfactor: u32) = "glBlendFunc"
@@ -102,6 +104,7 @@ priv const GL_TEXTURE_MAG_FILTER: u32 = 0x2800
 priv const GL_TEXTURE_WRAP_S: u32 = 0x2802
 priv const GL_TEXTURE_WRAP_T: u32 = 0x2803
 priv const GL_UNPACK_ALIGNMENT: u32 = 0x0CF5
+priv const GL_PACK_ALIGNMENT: u32 = 0x0D05
 priv const GL_PROJECTION: u32 = 0x1701
 priv const GL_MODELVIEW: u32 = 0x1700
 priv const GL_VERTEX_ARRAY: u32 = 0x8074
@@ -291,6 +294,22 @@ pub fn upload_texture(width: u64, height: u64, rgb: [u8]) -> u32 needs { Gl } {
     Gl.tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT.to_i32())
     Gl.bind_texture(GL_TEXTURE_2D, 0)
     id
+}
+
+/// Read the current read buffer (the back buffer during the frame, so call
+/// before SDL_GL_SwapWindow) as RGB8 with glReadPixels: `w*h*3` bytes, row 0
+/// is the BOTTOM row (GL origin bottom-left; screenshot.blood flips it).
+/// Zero-length Vec when w/h are not positive. GL_PACK_ALIGNMENT is set to 1 so
+/// 3*w-byte rows are packed tightly.
+pub fn read_framebuffer_rgb(w: i32, h: i32) -> Vec<u8> needs { Gl } {
+    if w <= 0 || h <= 0 {
+        return Vec.new<u8>()
+    }
+    let n = w.to_u64() * h.to_u64() * 3
+    let buf: Vec<u8> = Vec.filled(n, 0u8)
+    Gl.pixel_storei(GL_PACK_ALIGNMENT, 1)
+    Gl.read_pixels(0, 0, w, h, GL_RGB, GL_UNSIGNED_BYTE, buf.view_of())
+    buf
 }
 
 /// Upload an RGBA8 image (`width*height*4` bytes, row-major, top row first)

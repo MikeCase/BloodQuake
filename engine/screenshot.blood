@@ -1,0 +1,481 @@
+// Copyright (C) 1996-1997 Id Software, Inc.
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License
+// as published by the Free Software Foundation; either version 2
+// of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+//
+// See the GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program; if not, write to the Free Software
+// Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+//
+// R10 polish: in-engine screenshots (F12 / PrintScreen, `--screenshot-at N`,
+// console `screenshot`). The current back buffer is read with glReadPixels
+// (GL_RGB, row 0 = bottom) right after all drawing and before the swap, rows
+// are flipped to top-down and encoded as a PNG in pure Blood:
+//   - 8-byte signature; IHDR (RGB8, colour type 2, no interlace); IDAT;
+//     IEND; CRC-32 per chunk (reflected 0xEDB88320, init/final ~0).
+//   - The zlib stream is uncompressed: header 0x78 0x01, then stored deflate
+//     blocks (BFINAL|BTYPE=00 byte, LEN, NLEN = ~LEN, raw bytes) of at most
+//     65535 bytes over the scanline stream (filter byte 0 + 3*w RGB per row),
+//     then an Adler-32 of the raw scanline stream, big-endian.
+//   - IDAT chunks carry at most 65535 bytes of the zlib stream each.
+// Files: screenshots/bloodquake_<unix_ms>.png in the engine working directory
+// (directory created on demand); `_1`, `_2`, .. appended if that name exists.
+
+namespace bqengine
+
+/// Screenshot output directory, relative to the engine's working directory.
+pub const SHOT_DIR: str = "screenshots"
+/// PNG file name prefix inside SHOT_DIR.
+pub const SHOT_PREFIX: str = "bloodquake_"
+
+priv const CRC_POLY: u32 = 0xEDB88320
+priv const ADLER_MOD: u32 = 65521
+
+/// Build the PNG CRC-32 byte table (reflected polynomial 0xEDB88320).
+priv fn crc_table() -> [u32; 256] {
+    let table: [u32; 256] = [0; 256]
+    for i in 0..256u64 {
+        let c: u32 = i.to_u32()
+        for _ in 0..8 {
+            if (c & 1) != 0 {
+                c = CRC_POLY ^ (c >> 1)
+            } else {
+                c = c >> 1
+            }
+        }
+        table[i] = c
+    }
+    table
+}
+
+/// Running PNG CRC-32: start with 0xFFFFFFFF, feed chunks in order, XOR the
+/// result with 0xFFFFFFFF at the end.
+pub fn png_crc32(data: [u8], crc_in: u32) -> u32 {
+    let table = crc_table()
+    let crc: u32 = crc_in
+    for i in 0..data.len() {
+        let idx = ((crc ^ data[i].to_u32()) & 0xFF).to_u64()
+        crc = table[idx] ^ (crc >> 8)
+    }
+    crc
+}
+
+/// Adler-32 of `data` (zlib stream checksum).
+pub fn adler32(data: [u8]) -> u32 {
+    let a: u32 = 1
+    let b: u32 = 0
+    for i in 0..data.len() {
+        a = (a + data[i].to_u32()) % ADLER_MOD
+        b = (b + a) % ADLER_MOD
+    }
+    (b << 16) | a
+}
+
+/// Flip an RGB8 image stored bottom-up (glReadPixels row order) into top-down
+/// PNG scanline order.
+pub fn flip_rgb_rows(pixels: [u8], w: u64, h: u64) -> Vec<u8> {
+    let row = w * 3
+    let out: Vec<u8> = Vec.with_capacity(row * h)
+    for y in 0..h {
+        let src = (h - 1 - y) * row
+        for k in 0..row {
+            out.push(pixels[src + k])
+        }
+    }
+    out
+}
+
+priv fn push_be32(mut v: Vec<u8>, x: u32) {
+    v.push(((x >> 24) & 0xFF).to_u8())
+    v.push(((x >> 16) & 0xFF).to_u8())
+    v.push(((x >> 8) & 0xFF).to_u8())
+    v.push((x & 0xFF).to_u8())
+}
+
+/// Append one PNG chunk: length (BE32), type (4 ASCII bytes), data, CRC-32 of
+/// type + data (BE32).
+priv fn push_chunk(mut out: Vec<u8>, kind: str, data: [u8]) {
+    let n = data.len()
+    push_be32(mut out, n.to_u32())
+    let kbb = std.bytes.Bytes.new()
+    kbb.push_str(kind)
+    let kb = kbb.view_of()
+    let crc: u32 = png_crc32(kb, 0xFFFFFFFF)
+    let crc2: u32 = png_crc32(data, crc)
+    let fin = crc2 ^ 0xFFFFFFFF
+    for i in 0..kb.len() {
+        out.push(kb[i])
+    }
+    for i in 0..data.len() {
+        out.push(data[i])
+    }
+    push_be32(mut out, fin)
+}
+
+/// Encode an RGB8 top-down image as a complete PNG file (stored deflate, no
+/// compression). `rgb.len()` must be at least `w * h * 3`.
+pub fn png_encode(w: u64, h: u64, rgb: [u8]) -> Vec<u8> {
+    let row = w * 3
+    let raw_len = h * (row + 1)
+    let out: Vec<u8> = Vec.with_capacity(raw_len + raw_len / 65535 * 6 + 96)
+    // 8-byte PNG signature.
+    let sig: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
+    for i in 0..8u64 {
+        out.push(sig[i])
+    }
+    // IHDR: width, height, bit depth 8, colour type 2 (RGB), compression 0,
+    // filter method 0, interlace 0.
+    let ihdr: Vec<u8> = Vec.with_capacity(13)
+    push_be32(mut ihdr, w.to_u32())
+    push_be32(mut ihdr, h.to_u32())
+    ihdr.push(8)
+    ihdr.push(2)
+    ihdr.push(0)
+    ihdr.push(0)
+    ihdr.push(0)
+    push_chunk(mut out, "IHDR", ihdr.view_of())
+
+    // Raw scanline stream: filter byte 0 + RGB row per scanline.
+    let raw: Vec<u8> = Vec.with_capacity(raw_len)
+    for y in 0..h {
+        raw.push(0)
+        let base = y * row
+        for k in 0..row {
+            if base + k < rgb.len() {
+                raw.push(rgb[base + k])
+            } else {
+                raw.push(0)
+            }
+        }
+    }
+
+    // zlib stream: 0x78 0x01 + stored deflate blocks (<= 65535 bytes each).
+    let z: Vec<u8> = Vec.with_capacity(raw_len + raw_len / 65535 * 5 + 16)
+    z.push(0x78)
+    z.push(0x01)
+    let raw_view = raw.view_of()
+    let n = raw.len()
+    let pos: u64 = 0
+    while pos < n {
+        let chunk: u64 = if n - pos > 65535 { 65535 } else { n - pos }
+        let bfinal: u8 = if pos + chunk >= n { 1 } else { 0 }
+        z.push(bfinal)
+        z.push((chunk & 0xFF).to_u8())
+        z.push(((chunk >> 8) & 0xFF).to_u8())
+        let nl = (chunk ^ 0xFFFF) & 0xFFFF
+        z.push((nl & 0xFF).to_u8())
+        z.push(((nl >> 8) & 0xFF).to_u8())
+        for k in 0..chunk {
+            z.push(raw_view[pos + k])
+        }
+        pos += chunk
+    }
+    push_be32(mut z, adler32(raw_view))
+
+    // IDAT chunks carrying at most 65535 bytes of the zlib stream each.
+    let zv = z.view_of()
+    let zp: u64 = 0
+    while zp < z.len() {
+        let c: u64 = if z.len() - zp > 65535 { 65535 } else { z.len() - zp }
+        push_chunk(mut out, "IDAT", zv[zp..zp + c])
+        zp += c
+    }
+    let none: [u8; 0] = []
+    push_chunk(mut out, "IEND", none)
+    out
+}
+
+/// Absolute-or-cwd path for a new screenshot file: SHOT_DIR/bloodquake_<ms>.png
+/// with `_1`, `_2`, .. appended when that name is already taken.
+priv fn shot_path(ms: i64) -> str needs { std.sys.Fs } {
+    let base = SHOT_DIR
+    base.push("/")
+    base.push(SHOT_PREFIX)
+    let m = if ms < 0 { 0 } else { ms }
+    base.push(std.text.show(m.to_u64()))
+    let p = base
+    p.push(".png")
+    if !(std.sys.Fs.exists(p) ?? false) {
+        return p
+    }
+    let k: u64 = 1
+    while k < 1000 {
+        let q = "screenshots/bloodquake_"
+        q.push(std.text.show(m.to_u64()))
+        q.push("_")
+        q.push(std.text.show(k))
+        q.push(".png")
+        if !(std.sys.Fs.exists(q) ?? false) {
+            return q
+        }
+        k += 1
+    }
+    p
+}
+
+/// Read the current back buffer (`w` x `h` drawable pixels), flip it, encode
+/// and write `screenshots/bloodquake_<unix_ms>.png`. Prints
+/// `screenshot: saved <path> (WxH, N bytes)` (or `screenshot: failed ...`) to
+/// stdout immediately and returns that line (the play loop also echoes it to
+/// the console scrollback when the console is open). Never traps.
+pub fn capture_screenshot(w: i32, h: i32) -> str needs { Gl, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let line: str = ""
+    if w <= 0 || h <= 0 {
+        line = "screenshot: failed (no drawable to read)"
+    } else {
+        let wu = w.to_u64()
+        let hu = h.to_u64()
+        let bottom_up = read_framebuffer_rgb(w, h)
+        let top_down = flip_rgb_rows(bottom_up.view_of(), wu, hu)
+        let png = png_encode(wu, hu, top_down.view_of())
+        let ms = std.time.wall_ns() / 1000000
+        let dir_ok = try {
+            std.sys.Fs.make_dir_all(SHOT_DIR)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        let path = shot_path(ms)
+        let ok = if dir_ok {
+            try {
+                std.sys.Fs.write(path, png)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+        } else {
+            false
+        }
+        if ok {
+            line = "screenshot: saved ${path} (${w}x${h}, ${png.len()} bytes)"
+        } else {
+            line = "screenshot: failed to write ${path}"
+        }
+    }
+    // Straight to stdout (not via the exit-time summary buffer) so an
+    // interactive F12 shows the result immediately; the line appears once.
+    let sb = std.bytes.Bytes.new()
+    sb.push_str(line)
+    sb.push_byte('\n')
+    let write_ok = try {
+        std.sys.Stdio.write_out(sb.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !write_ok {
+        std.sys.Stdio.eprintln("screenshot: stdout write failed")
+    }
+    line
+}
+
+//=============================================================================
+// Tests (pure: no GL, no file access)
+//=============================================================================
+
+test "png_crc32_adler" {
+    // Standard check value: CRC-32("123456789") = 0xCBF43926.
+    let b: [u8; 9] = [49, 50, 51, 52, 53, 54, 55, 56, 57]
+    assert (png_crc32(b, 0xFFFFFFFF) ^ 0xFFFFFFFF) == 0xCBF43926
+    // Empty data: CRC stays at the initial value.
+    let none: [u8; 0] = []
+    assert png_crc32(none, 0xFFFFFFFF) == 0xFFFFFFFF
+    // "IEND" chunk CRC is the well-known 0xAE426082.
+    let iend: [u8; 4] = [73, 69, 78, 68]
+    assert (png_crc32(iend, 0xFFFFFFFF) ^ 0xFFFFFFFF) == 0xAE426082
+    // Adler-32: "" -> 1, "Wikipedia" -> 0x11E60398, "abc" -> 0x024D0127.
+    assert adler32(none) == 1
+    let wiki: [u8; 9] = [87, 105, 107, 105, 112, 101, 100, 105, 97]
+    assert adler32(wiki) == 0x11E60398
+    let abc: [u8; 3] = [97, 98, 99]
+    assert adler32(abc) == 0x024D0127
+}
+
+/// Test helper: decode a PNG made by `png_encode` back into (w, h, rgb top-down):
+/// checks the signature, walks the chunks verifying every CRC, collects IDAT,
+/// unzlibs the stored blocks. Returns [] on any structural error.
+priv fn png_test_decode(png: [u8]) -> (u64, u64, Vec<u8>) {
+    let fail: (u64, u64, Vec<u8>) = (0, 0, Vec.new<u8>())
+    if png.len() < 8 {
+        return fail
+    }
+    let sig: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
+    for i in 0..8u64 {
+        if png[i] != sig[i] {
+            return fail
+        }
+    }
+    let w: u64 = 0
+    let h: u64 = 0
+    let idat: Vec<u8> = Vec.new<u8>()
+    let p: u64 = 8
+    while p + 12 <= png.len() {
+        let n: u64 = pg_be32(png, p)
+        if p + 12 + n > png.len() {
+            return fail
+        }
+        let t0 = png[p + 4]
+        let t1 = png[p + 5]
+        let t2 = png[p + 6]
+        let t3 = png[p + 7]
+        let body = png[p + 4..p + 8 + n]
+        let crc = pg_be32(png, p + 8 + n)
+        if (png_crc32(body, 0xFFFFFFFF) ^ 0xFFFFFFFF) != crc {
+            return fail
+        }
+        if t0 == 73 && t1 == 72 && t2 == 68 && t3 == 82 {
+            // IHDR
+            if n != 13 {
+                return fail
+            }
+            w = pg_be32(png, p + 8)
+            h = pg_be32(png, p + 12)
+            if png[p + 16] != 8 || png[p + 17] != 2 || png[p + 18] != 0 || png[p + 19] != 0 || png[p + 20] != 0 {
+                return fail
+            }
+        } else if t0 == 73 && t1 == 68 && t2 == 65 && t3 == 84 {
+            // IDAT
+            for k in 0..n {
+                idat.push(png[p + 8 + k])
+            }
+        }
+        p += 12 + n
+    }
+    // Unzlib: 0x78 0x01, stored blocks, Adler-32.
+    if idat.len() < 6 || idat[0] != 0x78 || idat[1] != 0x01 {
+        return fail
+    }
+    let raw: Vec<u8> = Vec.new<u8>()
+    let q: u64 = 2
+    let done = false
+    while !done {
+        if q + 5 > idat.len() {
+            return fail
+        }
+        let hdr = idat[q]
+        if (hdr & 0x06) != 0 {
+            return fail
+        }
+        let ln = idat[q + 1].to_u64() | (idat[q + 2].to_u64() << 8)
+        let nln = idat[q + 3].to_u64() | (idat[q + 4].to_u64() << 8)
+        if (ln ^ 0xFFFF) != nln || q + 5 + ln > idat.len() {
+            return fail
+        }
+        for k in 0..ln {
+            raw.push(idat[q + 5 + k])
+        }
+        q += 5 + ln
+        if (hdr & 1) != 0 {
+            done = true
+        }
+    }
+    if q + 4 != idat.len() {
+        return fail
+    }
+    let ad = pg_be32(idat.view_of(), q)
+    if ad != adler32(raw.view_of()) {
+        return fail
+    }
+    // Unfilter (only filter type 0 is produced) and drop the filter bytes.
+    let row = w * 3
+    let rgb: Vec<u8> = Vec.with_capacity(row * h)
+    if raw.len() != h * (row + 1) {
+        return fail
+    }
+    for y in 0..h {
+        let base = y * (row + 1)
+        if raw[base] != 0 {
+            return fail
+        }
+        for k in 0..row {
+            rgb.push(raw[base + 1 + k])
+        }
+    }
+    (w, h, rgb)
+}
+
+priv fn pg_be32(b: [u8], at: u64) -> u64 {
+    b[at].to_u64() << 24 | b[at + 1].to_u64() << 16 | b[at + 2].to_u64() << 8 | b[at + 3].to_u64()
+}
+
+test "png_encode_tiny" {
+    // 2x2 RGB: red, green / blue, white.
+    let rgb: [u8; 12] = [255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255]
+    let png = png_encode(2, 2, rgb)
+    let (w, h, back) = png_test_decode(png.view_of())
+    assert w == 2 && h == 2 && back.len() == 12
+    for i in 0..12u64 {
+        assert back[i] == rgb[i]
+    }
+    // Structure spot checks: signature, IHDR length/type, IEND at the tail.
+    assert png[0] == 137 && png[1] == 80 && png[2] == 78 && png[3] == 71
+    assert png[8] == 0 && png[9] == 0 && png[10] == 0 && png[11] == 13
+    assert png[12] == 73 && png[13] == 72 && png[14] == 68 && png[15] == 82
+    let n = png.len()
+    assert png[n - 8] == 73 && png[n - 7] == 69 && png[n - 6] == 78 && png[n - 5] == 68
+    // IEND chunk is 12 bytes: length 0 (4) + type (4) + CRC 0xAE426082.
+    assert png[n - 12] == 0 && png[n - 11] == 0 && png[n - 10] == 0 && png[n - 9] == 0
+    assert png[n - 4] == 0xAE && png[n - 3] == 0x42 && png[n - 2] == 0x60 && png[n - 1] == 0x82
+    // Raw stream is filter-0 rows: 1 + 6 bytes per row = 14 bytes; the zlib
+    // stored block is 2 (header) + 5 (block hdr) + 14 + 4 (adler) = 25 bytes.
+    let (w2, h2, back2) = png_test_decode(png.view_of())
+    assert w2 == 2 && h2 == 2 && back2[0] == 255 && back2[4] == 255 && back2[8] == 255 && back2[11] == 255
+}
+
+test "png_encode_multi_block" {
+    // 100x300 RGB: raw = 300 * (1 + 300) = 90300 bytes -> two stored blocks
+    // (65535 + 24765) and two IDAT chunks (the zlib stream is > 65535 bytes).
+    let w: u64 = 100
+    let h: u64 = 300
+    let rgb: Vec<u8> = Vec.with_capacity(w * h * 3)
+    for y in 0..h {
+        for x in 0..(w * 3) {
+            rgb.push(((y + x) & 0xFF).to_u8())
+        }
+    }
+    let png = png_encode(w, h, rgb.view_of())
+    let (dw, dh, back) = png_test_decode(png.view_of())
+    assert dw == 100 && dh == 300 && back.len() == w * h * 3
+    for i in 0..back.len() {
+        assert back[i] == rgb[i]
+    }
+    // Count IDAT chunks: should be 2 for a ~90 KB zlib stream.
+    let nidat: u64 = 0
+    let p: u64 = 8
+    let pv = png.view_of()
+    while p + 12 <= png.len() {
+        let ln = pg_be32(pv, p)
+        if pv[p + 4] == 73 && pv[p + 5] == 68 && pv[p + 6] == 65 && pv[p + 7] == 84 {
+            nidat += 1
+            assert ln <= 65535
+        }
+        p += 12 + ln
+    }
+    assert nidat == 2
+}
+
+test "flip_rows_test" {
+    // 2x2 RGB bottom-up (GL order): row 0 = red, green; row 1 = blue, white.
+    let bu: [u8; 12] = [255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255]
+    let td = flip_rgb_rows(bu, 2, 2)
+    // Top-down: row 0 = blue, white; row 1 = red, green.
+    assert td[0] == 0 && td[1] == 0 && td[2] == 255 && td[3] == 255 && td[4] == 255 && td[5] == 255
+    assert td[6] == 255 && td[7] == 0 && td[8] == 0 && td[9] == 0 && td[10] == 255 && td[11] == 0
+    // 1x1 is identity; 3x1 keeps the single row.
+    let one: [u8; 3] = [1, 2, 3]
+    let f1 = flip_rgb_rows(one, 1, 1)
+    assert f1[0] == 1 && f1[2] == 3
+    let row3: [u8; 9] = [10, 11, 12, 20, 21, 22, 30, 31, 32]
+    let f3 = flip_rgb_rows(row3, 3, 1)
+    for i in 0..9u64 {
+        assert f3[i] == row3[i]
+    }
+}

@@ -547,6 +547,146 @@ pub fn draw_fx(fx: FxState, palette: q1fs.Palette, camera: Camera) needs { Gl } 
 }
 
 //=============================================================================
+// R9 polish: dlight flashblend halos (GLQuake gl_flashblend / R_RenderDlights)
+//=============================================================================
+
+/// Halo texture edge in texels (procedural radial-falloff RGBA).
+pub const HALO_TEX_SIZE: u64 = 64
+/// Halo quad half-size = dlight.radius * DL_HALO_SCALE. GLQuake R_RenderDlight
+/// (gl_rlight.c:84) uses `rad = light->radius * 0.35` for its fan.
+pub const DL_HALO_SCALE: f32 = 0.35
+/// Halo additive intensity = BASE + GAIN * min(radius / 400, 1): small lights
+/// (muzzle flash / EF_DIMLIGHT radius ~200) glow softly, big ones (explosion
+/// / EF_BRIGHTLIGHT radius >= 400) at full strength. GLQuake's textureless fan
+/// has a fixed centre colour (0.2, 0.1, 0.0) -> rim black (gl_rlight.c:92-96).
+pub const DL_HALO_BASE: f32 = 0.25
+pub const DL_HALO_GAIN: f32 = 0.35
+
+priv const FX_GL_TEXTURE_ENV: u32 = 0x2300
+priv const FX_GL_TEXTURE_ENV_MODE: u32 = 0x2200
+priv const FX_GL_MODULATE: i32 = 0x2100
+
+/// Additive halo intensity for a dlight of `radius` (0.25..0.60).
+pub fn halo_intensity(radius: f32) -> f32 {
+    let r = if radius < 0.0 { 0.0 } else { radius }
+    let k = if r > 400.0 { 1.0 } else { r / 400.0 }
+    DL_HALO_BASE + DL_HALO_GAIN * k
+}
+
+/// Alpha of the radial halo texel at normalised distance `r` from the centre
+/// (0 = centre, 1 = quad edge): `(1 - r)^2`, smooth to 0 at the edge.
+pub fn halo_alpha(r: f32) -> f32 {
+    if r >= 1.0 {
+        return 0.0
+    }
+    let k = if r < 0.0 { 1.0 } else { 1.0 - r }
+    k * k
+}
+
+/// Build the procedural halo texture: HALO_TEX_SIZE x HALO_TEX_SIZE RGBA8,
+/// white RGB, alpha = halo_alpha(radial distance), uploaded LINEAR /
+/// GL_CLAMP_TO_EDGE (`upload_texture_rgba_linear`). 0 on failure; delete with
+/// `delete_texture` when the session ends.
+pub fn make_dlight_halo_texture() -> u32 needs { Gl } {
+    let n = HALO_TEX_SIZE
+    let rgba: Vec<u8> = Vec.with_capacity(n * n * 4)
+    let half = n.to_f32() * 0.5
+    let yy: u64 = 0
+    while yy < n {
+        let xx: u64 = 0
+        while xx < n {
+            let dx = (xx.to_f32() + 0.5 - half) / half
+            let dy = (yy.to_f32() + 0.5 - half) / half
+            let r = std.f32.sqrt(dx * dx + dy * dy)
+            let a = halo_alpha(r)
+            rgba.push(255)
+            rgba.push(255)
+            rgba.push(255)
+            rgba.push((a * 255.0 + 0.5).to_u8())
+            xx += 1
+        }
+        yy += 1
+    }
+    upload_texture_rgba_linear(n, n, rgba.view_of())
+}
+
+/// GLQuake gl_flashblend (gl_rlight.c:75-150 R_RenderDlight / R_RenderDlights):
+/// GLQuake draws a textureless triangle fan per dlight with centre colour
+/// (0.2,0.1,0.0) fading to black at radius*0.35 (`rad`), pushed toward the
+/// viewer by `rad`, additive GL_ONE/GL_ONE with depth write off, and when the
+/// camera is inside `rad` it does AddLightBlend (screen tint) instead and
+/// skips the fan. We keep the radius*0.35 size, additive blending and depth
+/// write off, but draw a camera-facing textured quad per live dlight
+/// (procedural radial-falloff alpha, white * dlight colour * halo_intensity)
+/// with GL_SRC_ALPHA/GL_ONE so each light shows its colour. Lights whose
+/// origin is closer to the camera than rad are skipped (view inside; the
+/// AddLightBlend screen tint is not done). Call after the world/entity/fx
+/// passes and before the viewmodel (GLQuake R_RenderScene: R_RenderDlights
+/// at gl_rmain.c:967, R_DrawViewModel later): walls/entities in front of a
+/// halo still occlude it (depth test on), and the gun draws over it.
+pub fn draw_dlight_halos(dls: DlightState, now: f32, camera: Camera, halo_tex: u32) needs { Gl } {
+    if halo_tex == 0 || dls.active == 0 {
+        return
+    }
+    let (rx, ry, rz) = camera_right(camera)
+    let (ux, uy, uz) = camera_up(camera)
+    Gl.enable(FX_GL_BLEND)
+    Gl.blend_func(FX_GL_SRC_ALPHA, FX_GL_ONE)
+    Gl.enable(FX_GL_TEXTURE_2D)
+    Gl.bind_texture(FX_GL_TEXTURE_2D, halo_tex)
+    Gl.tex_envi(FX_GL_TEXTURE_ENV, FX_GL_TEXTURE_ENV_MODE, FX_GL_MODULATE)
+    Gl.depth_mask(0)
+    Gl.begin(FX_GL_TRIANGLES)
+    for i in 0..DL_MAX {
+        let l = dls.lights[i]
+        if !l.alive || l.die < now || l.radius <= 0.0 {
+            continue
+        }
+        let k = l.radius * DL_HALO_SCALE
+        let dx = l.origin[0] - camera.x
+        let dy = l.origin[1] - camera.y
+        let dz = l.origin[2] - camera.z
+        if dx * dx + dy * dy + dz * dz < k * k {
+            continue
+        }
+        let inten = halo_intensity(l.radius)
+        Gl.color4f(l.color[0] * inten, l.color[1] * inten, l.color[2] * inten, 1.0)
+        let ox = l.origin[0]
+        let oy = l.origin[1]
+        let oz = l.origin[2]
+        let ax = ox - rx * k - ux * k
+        let ay = oy - ry * k - uy * k
+        let az = oz - rz * k - uz * k
+        let bx = ox + rx * k - ux * k
+        let by = oy + ry * k - uy * k
+        let bz = oz + rz * k - uz * k
+        let cx = ox + rx * k + ux * k
+        let cy = oy + ry * k + uy * k
+        let cz = oz + rz * k + uz * k
+        let ex = ox - rx * k + ux * k
+        let ey = oy - ry * k + uy * k
+        let ez = oz - rz * k + uz * k
+        Gl.tex_coord2f(0.0, 1.0)
+        Gl.vertex3f(ax, ay, az)
+        Gl.tex_coord2f(0.0, 0.0)
+        Gl.vertex3f(bx, by, bz)
+        Gl.tex_coord2f(1.0, 0.0)
+        Gl.vertex3f(cx, cy, cz)
+        Gl.tex_coord2f(0.0, 1.0)
+        Gl.vertex3f(ax, ay, az)
+        Gl.tex_coord2f(1.0, 0.0)
+        Gl.vertex3f(cx, cy, cz)
+        Gl.tex_coord2f(1.0, 1.0)
+        Gl.vertex3f(ex, ey, ez)
+    }
+    Gl.end()
+    Gl.color4f(1.0, 1.0, 1.0, 1.0)
+    Gl.depth_mask(1)
+    Gl.bind_texture(FX_GL_TEXTURE_2D, 0)
+    Gl.disable(FX_GL_BLEND)
+}
+
+//=============================================================================
 // Camera / viewmodel bob (view.c V_CalcBob, V_CalcRefdef gun offsets)
 //=============================================================================
 
@@ -774,4 +914,24 @@ test "fx_bob_math" {
     let o1 = viewmodel_bob_origin(v1, 1.0)
     // forward = (cos(-55r)cos(90r), cos(-55r)sin(90r), sin(55r)) -> (0, 0.5736, 0.8192)
     assert fx_near(o1[0], 0.0) && fx_near(o1[1], 0.4 * 0.5736) && fx_near(o1[2], 0.4 * 0.8192 + 1.0)
+}
+
+test "halo_math" {
+    // Radial alpha: 1 at the centre, (1-r)^2 inside, 0 at/outside the edge.
+    assert halo_alpha(0.0) == 1.0
+    assert halo_alpha(0.5) == 0.25
+    let a25 = halo_alpha(0.25)
+    assert a25 > 0.5624 && a25 < 0.5626
+    assert halo_alpha(1.0) == 0.0 && halo_alpha(1.5) == 0.0 && halo_alpha(-1.0) == 1.0
+    // Intensity: 0.25 + 0.35 * min(radius/400, 1): muzzle 200 -> 0.425,
+    // DIMLIGHT ~200 -> 0.425, explosion 350 -> 0.55625, BRIGHTLIGHT 400+ -> 0.60.
+    let i200 = halo_intensity(200.0)
+    assert i200 > 0.424 && i200 < 0.426
+    let i350 = halo_intensity(350.0)
+    assert i350 > 0.556 && i350 < 0.557
+    let i400 = halo_intensity(400.0)
+    assert i400 > 0.599 && i400 < 0.601
+    assert halo_intensity(2000.0) == 0.6 && halo_intensity(-5.0) == 0.25
+    // Halo half-size = radius * 0.35 (GLQuake R_RenderDlight rad).
+    assert DL_HALO_SCALE == 0.35 && HALO_TEX_SIZE == 64
 }
