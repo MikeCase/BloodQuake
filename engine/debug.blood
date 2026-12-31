@@ -108,6 +108,7 @@ pub struct DebugInfo {
     pub yaw: f32
     pub speed: f32
     pub onground: bool
+    pub roll: f32
     pub health: f32
     pub armor: f32
     pub ammo: f32
@@ -119,6 +120,7 @@ pub struct DebugInfo {
     pub time: f32
     pub faulted: bool
     pub qc_errors: u64
+    pub lm_rebuilds: u64
     pub stat_frames: u64
     pub qc_calls: u64
     pub thinks: u64
@@ -226,9 +228,9 @@ pub fn overlay_lines(page: u8, d: DebugInfo) -> Vec<str> {
     out.push("fps ${fmt1(d.fps)} (now ${fmt1(d.fps_instant)}) frame ${fmt2(d.frame_ms)} ms vsync=${bool_text(d.vsync)}")
     out.push("us/frame game ${fmt0(d.step_us)} snap ${fmt0(d.snap_us)} draw ${fmt0(d.draw_us)} swap ${fmt0(d.swap_us)} other ${fmt0(d.other_us)}")
     out.push("drawable ${d.drawable_w}x${d.drawable_h} fullscreen=${bool_text(d.fullscreen)} screen=${d.screen} console=${bool_text(d.console_open)}")
-    out.push("pos ${fmt1(d.px)} ${fmt1(d.py)} ${fmt1(d.pz)} ang ${fmt1(d.pitch)} ${fmt1(d.yaw)} spd ${fmt1(d.speed)} gnd=${bool_text(d.onground)}")
+    out.push("pos ${fmt1(d.px)} ${fmt1(d.py)} ${fmt1(d.pz)} ang ${fmt1(d.pitch)} ${fmt1(d.yaw)} spd ${fmt1(d.speed)} gnd=${bool_text(d.onground)} roll ${fmt1(d.roll)}")
     out.push("hp ${fmt0(d.health)} armor ${fmt0(d.armor)} ammo ${fmt0(d.ammo)} weapon ${fmt0(d.weapon)} wframe ${fmt0(d.weaponframe)} vmframe ${d.vm_frame}")
-    out.push("map ${d.map} skill ${d.skill} time ${fmt2(d.time)} faulted=${bool_text(d.faulted)} qc_errors ${d.qc_errors}")
+    out.push("map ${d.map} skill ${d.skill} time ${fmt2(d.time)} faulted=${bool_text(d.faulted)} qc_errors ${d.qc_errors} lm ${d.lm_rebuilds}")
     out.push("snapshot ${d.ent_total} b${d.ent_brush} bsp${d.ent_bsp} al${d.ent_alias} sp${d.ent_sprite} ph${d.ent_ph} edicts ${d.edicts}")
     out.push("drawn ${d.drawn_brush}/${d.drawn_bsp}/${d.drawn_alias}/${d.drawn_sprite} ph${d.drawn_ph} models ${d.models} v${d.model_version}")
     out.push("fx alive ${d.fx_alive} max ${d.fx_max} spawned ${d.fx_spawned} dropped ${d.fx_dropped}")
@@ -309,6 +311,7 @@ priv fn dbg_test_info() -> DebugInfo {
         yaw: 90.0
         speed: 200.0
         onground: true
+        roll: 0.0
         health: 100.0
         armor: 0.0
         ammo: 24.0
@@ -320,6 +323,7 @@ priv fn dbg_test_info() -> DebugInfo {
         time: 4.48
         faulted: false
         qc_errors: 0
+        lm_rebuilds: 3
         stat_frames: 400
         qc_calls: 12345
         thinks: 678
@@ -386,9 +390,9 @@ test "debug_overlay_lines" {
     assert c[1] == "fps 60.0 (now 59.5) frame 16.67 ms vsync=true"
     assert c[2] == "us/frame game 1200 snap 200 draw 3400 swap 100 other 400"
     assert c[3] == "drawable 1024x768 fullscreen=false screen=closed console=false"
-    assert c[4] == "pos 480.0 32.4 46.0 ang 0.0 90.0 spd 200.0 gnd=true"
+    assert c[4] == "pos 480.0 32.4 46.0 ang 0.0 90.0 spd 200.0 gnd=true roll 0.0"
     assert c[5] == "hp 100 armor 0 ammo 24 weapon 1 wframe 0 vmframe 0"
-    assert c[6] == "map e1m1 skill 1 time 4.48 faulted=false qc_errors 0"
+    assert c[6] == "map e1m1 skill 1 time 4.48 faulted=false qc_errors 0 lm 3"
     assert c[7] == "snapshot 78 b29 bsp20 al29 sp0 ph0 edicts 352"
     assert c[8] == "drawn 29/20/29/0 ph0 models 100 v100"
     assert c[9] == "fx alive 120 max 120 spawned 120 dropped 0"

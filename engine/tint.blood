@@ -1,0 +1,294 @@
+// Copyright (C) 1996-1997 Id Software, Inc.
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License
+// as published by the Free Software Foundation; either version 2
+// of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+//
+// See the GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program; if not, write to the Free Software
+// Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+//
+// R7c powerup / god-mode feedback: the Quake powerup colour shift turned into
+// a full-screen translucent tint (GLQuake R_PolyBlend, gl_rmain.c:718-745),
+// plus conchars HUD status labels above the status bar.
+//
+// Colour shift values from V_CalcPowerupCshift (view.c:442-476):
+//   IT_QUAD            (0, 0, 255)   percent 30   -> blue
+//   IT_SUIT            (0, 255, 0)   percent 20   -> green
+//   IT_INVISIBILITY    (100,100,100) percent 100  -> grey (ring of shadows)
+//   IT_INVULNERABILITY (255,255,0)   percent 30   -> yellow (pentagram)
+// with C's else-if priority quad > suit > invis > invuln (only one powerup
+// shift at a time). God mode has no Quake cshift; engine addition: yellow
+// (255, 220, 0) at percent 30, layered first, plus a GOD label.
+// Alpha follows V_CalcBlend (view.c:480-527): a2 = percent/255,
+// a = a + a2*(1 - a), colour = mix(colour, dest, a2/a), then scaled 1.6x and
+// clamped to 0.32 so the palette-shift strengths read as an alpha overlay, and
+// pulsed gently (x0.85..1.0, sin(time*5)) so it breathes instead of sitting
+// static. Drawn before the HUD so the status bar, crosshair and text stay
+// crisp.
+
+namespace bqengine
+
+/// Alpha multiplier applied to V_CalcBlend's `a` for the GL overlay.
+pub const TINT_GAIN: f32 = 1.6
+/// Upper bound on the tint alpha (keeps the world readable + HUD crisp).
+pub const TINT_MAX_ALPHA: f32 = 0.32
+/// Pulse: alpha * (TINT_PULSE_BASE + TINT_PULSE_AMP * sin(time*TINT_PULSE_RATE)).
+pub const TINT_PULSE_BASE: f32 = 0.85
+pub const TINT_PULSE_AMP: f32 = 0.15
+pub const TINT_PULSE_RATE: f32 = 5.0
+
+/// God-mode cshift (engine addition): (255,220,0) at percent 30.
+pub const TINT_GOD_PERCENT: f32 = 30.0
+
+/// Active powerup / god-mode flags (built from the Snapshot fields).
+@derive(Copy) pub struct PowerupFlags {
+    pub god: bool = false
+    pub biosuit: bool = false
+    pub quad: bool = false
+    pub invuln: bool = false
+    pub invis: bool = false
+}
+
+/// Snapshot flags -> PowerupFlags.
+pub fn snapshot_powerups(s: Snapshot) -> PowerupFlags {
+    PowerupFlags { god: s.godmode, biosuit: s.biosuit, quad: s.quad, invuln: s.invuln, invis: s.invis }
+}
+
+/// V_CalcBlend screen-blend accumulation of one cshift: a2 = percent/255,
+/// a' = a + a2*(1 - a), colour' = mix(colour, dest, a2/a').
+priv fn tint_mix(r: f32, g: f32, b: f32, a: f32, dr: f32, dg: f32, db: f32, pct: f32) -> (f32, f32, f32, f32) {
+    let a2 = pct / 255.0
+    let an = a + a2 * (1.0 - a)
+    if an <= 0.0 {
+        return (r, g, b, a)
+    }
+    let w = a2 / an
+    (r * (1.0 - w) + dr * w, g * (1.0 - w) + dg * w, b * (1.0 - w) + db * w, an)
+}
+
+/// Combined tint (r,g,b in 0..1, alpha 0..TINT_MAX_ALPHA) for the active
+/// powerup flags and god mode; alpha is the un-pulsed GL overlay strength.
+/// Returns alpha 0 when nothing is active.
+pub fn powerup_tint(f: PowerupFlags) -> (f32, f32, f32, f32) {
+    let r: f32 = 0.0
+    let g: f32 = 0.0
+    let b: f32 = 0.0
+    let a: f32 = 0.0
+    if f.god {
+        let t = tint_mix(r, g, b, a, 255.0 / 255.0, 220.0 / 255.0, 0.0, TINT_GOD_PERCENT)
+        r = t.0
+        g = t.1
+        b = t.2
+        a = t.3
+    }
+    // V_CalcPowerupCshift's else-if chain: quad > suit > invis > invuln.
+    let dr: f32 = 0.0
+    let dg: f32 = 0.0
+    let db: f32 = 0.0
+    let pct: f32 = 0.0
+    if f.quad {
+        db = 1.0
+        pct = 30.0
+    } else if f.biosuit {
+        dg = 1.0
+        pct = 20.0
+    } else if f.invis {
+        dr = 100.0 / 255.0
+        dg = 100.0 / 255.0
+        db = 100.0 / 255.0
+        pct = 100.0
+    } else if f.invuln {
+        dr = 1.0
+        dg = 1.0
+        pct = 30.0
+    }
+    if pct > 0.0 {
+        let t = tint_mix(r, g, b, a, dr, dg, db, pct)
+        r = t.0
+        g = t.1
+        b = t.2
+        a = t.3
+    }
+    if a <= 0.0 {
+        return (0.0, 0.0, 0.0, 0.0)
+    }
+    let alpha = std.f32.clamp(a * TINT_GAIN, 0.0, TINT_MAX_ALPHA)
+    (r, g, b, alpha)
+}
+
+/// Pulsed tint for display at snapshot `time`: alpha * (0.85 + 0.15*sin(5t)).
+pub fn powerup_tint_pulsed(f: PowerupFlags, time: f32) -> (f32, f32, f32, f32) {
+    let t = powerup_tint(f)
+    if t.3 <= 0.0 {
+        return t
+    }
+    let (sn, _) = std.f32.sin_cos(time * TINT_PULSE_RATE)
+    let pulse = TINT_PULSE_BASE + TINT_PULSE_AMP * sn
+    (t.0, t.1, t.2, t.3 * pulse)
+}
+
+/// Draw the full-screen tint quad (GLQuake R_PolyBlend equivalent). Call after
+/// the 3D scene + viewmodel and before the HUD.
+pub fn draw_tint(r: f32, g: f32, b: f32, a: f32) needs { Gl } {
+    if a <= 0.001 {
+        return
+    }
+    begin_2d_overlay()
+    draw_solid_quad(-1.0, -1.0, 1.0, 1.0, r, g, b, a)
+    end_2d_overlay()
+}
+
+/// Names of the active status labels in draw order: GOD, BIOSUIT, QUAD,
+/// INVULN, INVIS.
+pub fn status_label_names(f: PowerupFlags) -> Vec<str> {
+    let out: Vec<str> = []
+    if f.god {
+        out.push("GOD")
+    }
+    if f.biosuit {
+        out.push("BIOSUIT")
+    }
+    if f.quad {
+        out.push("QUAD")
+    }
+    if f.invuln {
+        out.push("INVULN")
+    }
+    if f.invis {
+        out.push("INVIS")
+    }
+    out
+}
+
+/// Label colour by label name: GOD yellow, BIOSUIT green, QUAD blue, INVULN
+/// gold, INVIS grey.
+pub fn status_label_rgb(name: str) -> (f32, f32, f32) {
+    if name == "GOD" {
+        (1.0, 0.9, 0.25)
+    } else if name == "BIOSUIT" {
+        (0.3, 1.0, 0.3)
+    } else if name == "QUAD" {
+        (0.45, 0.65, 1.0)
+    } else if name == "INVULN" {
+        (1.0, 0.8, 0.3)
+    } else {
+        (0.8, 0.8, 0.88)
+    }
+}
+
+/// Draw the active status labels in conchars just above the status bar (left
+/// aligned): a small dark backing quad + coloured text per label. `mesh` is a
+/// caller-owned scratch buffer. No-op when no flag is active.
+pub fn draw_status_labels(font_tex: u32, f: PowerupFlags, screen_w: i32, screen_h: i32, mut mesh: Vec<f32>) needs { Gl } {
+    let names = status_label_names(f)
+    if names.len() == 0 {
+        return
+    }
+    let sw = screen_w.to_f32()
+    let sh = screen_h.to_f32()
+    let scale: f32 = 2.0
+    let sbar_h = SBAR_H * (sw / SBAR_W)
+    let y = sh - sbar_h - 8.0 * scale - 8.0
+    let x0: f32 = 8.0
+    let pad: f32 = 5.0
+    let gap: f32 = 6.0
+    begin_2d_overlay()
+    // Backing quads first (immediate solid quads).
+    let cx: f32 = x0
+    for i in 0..names.len() {
+        let w = text_width(names[i], scale) + pad * 2.0
+        let bx0 = cx / sw * 2.0 - 1.0
+        let bx1 = (cx + w) / sw * 2.0 - 1.0
+        let by0 = 1.0 - (y - 2.0) / sh * 2.0
+        let by1 = 1.0 - (y + 8.0 * scale + 3.0) / sh * 2.0
+        draw_solid_quad(bx0, by1, bx1, by0, 0.0, 0.0, 0.0, 0.5)
+        cx += w + gap
+    }
+    if font_tex != 0 {
+        mesh.clear()
+        let tx: f32 = x0
+        for i in 0..names.len() {
+            let nm = names[i].clone()
+            let w = text_width(nm, scale) + pad * 2.0
+            let c = status_label_rgb(nm)
+            append_text_2d_rgb(mut mesh, nm, tx + pad, y, scale, sw, sh, c.0, c.1, c.2)
+            tx += w + gap
+        }
+        draw_textured_2d(font_tex, mesh.view_of())
+    }
+    end_2d_overlay()
+}
+
+//=============================================================================
+// Tests
+//=============================================================================
+
+priv fn tint_near(a: f32, b: f32) -> bool {
+    let d = a - b
+    d < 0.002 && d > -0.002
+}
+
+test "powerup_tint_math" {
+    // Nothing active: zero alpha.
+    let none = powerup_tint(PowerupFlags {})
+    assert none.3 == 0.0
+    // Quad: (0,0,255) 30% -> a = 30/255 = 0.1176, *1.6 = 0.1882.
+    let q = powerup_tint(PowerupFlags { quad: true })
+    assert tint_near(q.0, 0.0) && tint_near(q.1, 0.0) && tint_near(q.2, 1.0)
+    assert tint_near(q.3, 30.0 / 255.0 * 1.6)
+    // Biosuit: green (0,255,0) 20% -> 0.1255.
+    let s = powerup_tint(PowerupFlags { biosuit: true })
+    assert tint_near(s.0, 0.0) && tint_near(s.1, 1.0) && tint_near(s.2, 0.0)
+    assert tint_near(s.3, 20.0 / 255.0 * 1.6)
+    // Invulnerability: V_CalcPowerupCshift gives (255,255,0) 30% (yellow).
+    let v = powerup_tint(PowerupFlags { invuln: true })
+    assert tint_near(v.0, 1.0) && tint_near(v.1, 1.0) && tint_near(v.2, 0.0)
+    assert tint_near(v.3, 30.0 / 255.0 * 1.6)
+    // Invisibility: grey (100,100,100) 100% -> a 0.392 clamped to 0.32.
+    let i = powerup_tint(PowerupFlags { invis: true })
+    assert tint_near(i.0, 100.0 / 255.0) && tint_near(i.2, 100.0 / 255.0)
+    assert tint_near(i.3, TINT_MAX_ALPHA)
+    // Priority follows V_CalcPowerupCshift's else-if chain: quad beats suit.
+    let qs = powerup_tint(PowerupFlags { biosuit: true, quad: true, invuln: true, invis: true })
+    assert tint_near(qs.2, 1.0) && tint_near(qs.0, 0.0) && tint_near(qs.3, q.3)
+    // God alone: (255,220,0) 30% -> (1, 0.8627, 0), 0.1882.
+    let g = powerup_tint(PowerupFlags { god: true })
+    assert tint_near(g.0, 1.0) && tint_near(g.1, 220.0 / 255.0) && tint_near(g.2, 0.0)
+    assert tint_near(g.3, 30.0 / 255.0 * 1.6)
+    // God + quad: V_CalcBlend chain: a = 0.1176 + 0.1176*0.8824 = 0.2214;
+    // weight = 0.1176/0.2214 = 0.531 -> r 0.469, g 0.405, b 0.531 -> clamped 0.32.
+    let gq = powerup_tint(PowerupFlags { god: true, quad: true })
+    assert tint_near(gq.0, 0.469) && tint_near(gq.1, 0.405) && tint_near(gq.2, 0.531)
+    assert tint_near(gq.3, TINT_MAX_ALPHA)
+    // Pulse: at t = 0 sin(0) = 0 -> x0.85; at t = pi/10 sin(5t) = 1 -> x1.0.
+    let p0 = powerup_tint_pulsed(PowerupFlags { quad: true }, 0.0)
+    assert tint_near(p0.3, q.3 * 0.85)
+    let p1 = powerup_tint_pulsed(PowerupFlags { quad: true }, 3.14159265 / 10.0)
+    assert tint_near(p1.3, q.3)
+    // Pulse of an inactive tint stays zero.
+    assert powerup_tint_pulsed(PowerupFlags {}, 1.0).3 == 0.0
+}
+
+test "powerup_status_labels" {
+    assert status_label_names(PowerupFlags {}).len() == 0
+    let a = status_label_names(PowerupFlags { god: true })
+    assert a.len() == 1 && a[0] == "GOD"
+    let b = status_label_names(PowerupFlags { god: true, biosuit: true, invis: true })
+    assert b.len() == 3 && b[0] == "GOD" && b[1] == "BIOSUIT" && b[2] == "INVIS"
+    let all = status_label_names(PowerupFlags { god: true, biosuit: true, quad: true, invuln: true, invis: true })
+    assert all.len() == 5 && all[2] == "QUAD" && all[3] == "INVULN" && all[4] == "INVIS"
+    // Distinct label colours keyed by name (GOD yellow, BIOSUIT green, QUAD blue).
+    let c0 = status_label_rgb("GOD")
+    let c1 = status_label_rgb("BIOSUIT")
+    let c2 = status_label_rgb("QUAD")
+    let c3 = status_label_rgb("INVIS")
+    assert c0.0 > c0.2 && c1.1 > c1.0 && c2.2 > c2.0 && c3.0 == c3.1
+}

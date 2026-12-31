@@ -59,6 +59,11 @@ pub extern service Gl {
     fn tex_coord_pointer(size: i32, kind: u32, stride: i32, @ptr pointer: [f32]) = "glTexCoordPointer"
     fn color_pointer(size: i32, kind: u32, stride: i32, @ptr pointer: [f32]) = "glColorPointer"
     fn draw_arrays(mode: u32, first: i32, count: i32) = "glDrawArrays"
+    // multitexture (GL 1.3; exported directly by libGL here) + texenv
+    fn active_texture(texture: u32) = "glActiveTexture"
+    fn client_active_texture(texture: u32) = "glClientActiveTexture"
+    fn tex_envi(target: u32, pname: u32, param: i32) = "glTexEnvi"
+    fn generate_mipmap(target: u32) = "glGenerateMipmap"
     // immediate mode (R0 triangle demo)
     fn begin(mode: u32) = "glBegin"
     fn end() = "glEnd"
@@ -102,6 +107,16 @@ priv const GL_VERTEX_ARRAY: u32 = 0x8074
 priv const GL_COLOR_ARRAY: u32 = 0x8076
 priv const GL_TEXTURE_COORD_ARRAY: u32 = 0x8078
 priv const GL_TRIANGLES: u32 = 0x0004
+priv const GL_LINEAR: u32 = 0x2601
+priv const GL_LINEAR_MIPMAP_LINEAR: u32 = 0x2703
+priv const GL_TEXTURE_MAX_LEVEL: u32 = 0x813D
+pub const GL_CLAMP_TO_EDGE: u32 = 0x812F
+pub const GL_TEXTURE0: u32 = 0x84C0
+pub const GL_TEXTURE1: u32 = 0x84C1
+priv const GL_TEXTURE_ENV: u32 = 0x2300
+priv const GL_TEXTURE_ENV_MODE: u32 = 0x2200
+priv const GL_MODULATE: i32 = 0x2100
+pub const GL_LUMINANCE: u32 = 0x1909
 
 /// Vertical field of view in radians: 74 deg, matching GLQuake's 90 deg horizontal
 /// at 4:3 (2*atan(tan(45) * 3/4) = 73.74 deg).
@@ -121,10 +136,17 @@ pub const MAX_PITCH: f32 = 1.5533431
     pub z: f32
     pub yaw: f32
     pub pitch: f32
+    /// View roll in radians (V_CalcRoll; positive = Quake ROLL direction).
+    pub roll: f32 = 0.0
 }
 
 pub fn Camera.at(x: f32, y: f32, z: f32, yaw: f32, pitch: f32) -> Camera {
-    Camera { x, y, z, yaw, pitch }
+    Camera { x, y, z, yaw, pitch, roll: 0.0 }
+}
+
+/// Camera with a view roll (radians, Quake ROLL sign; see calc_view_roll).
+pub fn Camera.with_roll(c: Camera, roll: f32) -> Camera {
+    Camera { x: c.x, y: c.y, z: c.z, yaw: c.yaw, pitch: c.pitch, roll }
 }
 
 /// Unit view forward vector (includes pitch).
@@ -134,17 +156,34 @@ pub fn camera_forward(c: Camera) -> (f32, f32, f32) {
     (cp * cy, cp * sy, sp)
 }
 
-/// Unit horizontal right vector: forward × world +Z.
+/// Unit right vector: horizontal (forward × world +Z) rotated around the view
+/// forward by `c.roll` (Quake AngleVectors with ROLL: right' = cr*right0 -
+/// sr*up0, up' = cr*up0 + sr*right0).
 pub fn camera_right(c: Camera) -> (f32, f32, f32) {
     let (sy, cy) = std.f32.sin_cos(c.yaw)
-    (sy, -cy, 0.0)
+    let (sp, cp) = std.f32.sin_cos(c.pitch)
+    let r0x = sy
+    let r0y = -cy
+    let r0z = 0.0
+    let u0x = -sp * cy
+    let u0y = -sp * sy
+    let u0z = cp
+    let (sr, cr) = std.f32.sin_cos(c.roll)
+    (cr * r0x - sr * u0x, cr * r0y - sr * u0y, cr * r0z - sr * u0z)
 }
 
-/// Unit up vector: right × forward.
+/// Unit up vector: right × forward, rolled around forward by `c.roll`.
 pub fn camera_up(c: Camera) -> (f32, f32, f32) {
-    let (sp, cp) = std.f32.sin_cos(c.pitch)
     let (sy, cy) = std.f32.sin_cos(c.yaw)
-    (-sp * cy, -sp * sy, cp)
+    let (sp, cp) = std.f32.sin_cos(c.pitch)
+    let r0x = sy
+    let r0y = -cy
+    let r0z = 0.0
+    let u0x = -sp * cy
+    let u0y = -sp * sy
+    let u0z = cp
+    let (sr, cr) = std.f32.sin_cos(c.roll)
+    (cr * u0x + sr * r0x, cr * u0y + sr * r0y, cr * u0z + sr * r0z)
 }
 
 /// Mouse-look: `dx`/`dy` are SDL motion xrel/yrel in pixels, `sens` radians per pixel.
@@ -156,6 +195,7 @@ pub fn Camera.apply_look(c: Camera, dx: f32, dy: f32, sens: f32) -> Camera {
         z: c.z
         yaw: c.yaw - dx * sens
         pitch: std.f32.clamp(c.pitch - dy * sens, -MAX_PITCH, MAX_PITCH)
+        roll: c.roll
     }
 }
 
@@ -171,6 +211,7 @@ pub fn Camera.fly(c: Camera, forward_axis: f32, right_axis: f32, up_axis: f32, s
         z: c.z + (fz * forward_axis + up_axis) * step
         yaw: c.yaw
         pitch: c.pitch
+        roll: c.roll
     }
 }
 
@@ -266,6 +307,107 @@ pub fn upload_texture_rgba(width: u64, height: u64, rgba: [u8]) -> u32 needs { G
     Gl.tex_image_2d(GL_TEXTURE_2D, 0, GL_RGBA.to_i32(), width.to_i32(), height.to_i32(), 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba)
     Gl.tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST.to_i32())
     Gl.tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST.to_i32())
+    Gl.tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT.to_i32())
+    Gl.tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT.to_i32())
+    Gl.bind_texture(GL_TEXTURE_2D, 0)
+    id
+}
+
+/// Upload an RGB8 image with explicit mip levels `mips[0..n]` (level 0 is the
+/// base, each next level half size): MIN_FILTER GL_LINEAR_MIPMAP_LINEAR when
+/// more than one level was given (else GL_LINEAR), MAG_FILTER GL_LINEAR,
+/// REPEAT. Used for world textures (q1fs WorldTexture.mips).
+pub fn upload_texture_mips(width: u64, height: u64, mips: [Vec<u8>]) -> u32 needs { Gl } {
+    if width == 0 || height == 0 || mips.len() == 0 || mips[0].len() < width * height * 3 {
+        return 0
+    }
+    let ids: [u32; 1] = [0]
+    Gl.gen_textures(1, mut ids)
+    let id = ids[0]
+    Gl.bind_texture(GL_TEXTURE_2D, id)
+    Gl.pixel_storei(GL_UNPACK_ALIGNMENT, 1)
+    for level in 0..mips.len() {
+        let lw = width >> level
+        let lh = height >> level
+        if lw == 0 || lh == 0 {
+            break
+        }
+        let need = lw * lh * 3
+        if mips[level].len() < need {
+            break
+        }
+        Gl.tex_image_2d(GL_TEXTURE_2D, level.to_i32(), GL_RGB.to_i32(), lw.to_i32(), lh.to_i32(), 0, GL_RGB, GL_UNSIGNED_BYTE, mips[level].view_of())
+    }
+    let min_filter = if mips.len() > 1 { GL_LINEAR_MIPMAP_LINEAR } else { GL_LINEAR }
+    // Quake miptex levels stop at 8x8 (4 levels for a 64x64 texture), so the
+    // chain is incomplete unless MAX_LEVEL is pinned to the last level given
+    // (otherwise GL treats the texture as mipmap-incomplete and samples white).
+    if mips.len() > 1 {
+        Gl.tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, (mips.len() - 1).to_i32())
+    }
+    Gl.tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, min_filter.to_i32())
+    Gl.tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR.to_i32())
+    Gl.tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT.to_i32())
+    Gl.tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT.to_i32())
+    Gl.bind_texture(GL_TEXTURE_2D, 0)
+    id
+}
+
+/// Upload an RGB8 image with LINEAR filtering and a GPU-generated mip chain
+/// (glGenerateMipmap, MIN_FILTER LINEAR_MIPMAP_LINEAR), REPEAT. Alias skins.
+pub fn upload_texture_linear_mips(width: u64, height: u64, rgb: [u8]) -> u32 needs { Gl } {
+    if width == 0 || height == 0 || rgb.len() < width * height * 3 {
+        return 0
+    }
+    let ids: [u32; 1] = [0]
+    Gl.gen_textures(1, mut ids)
+    let id = ids[0]
+    Gl.bind_texture(GL_TEXTURE_2D, id)
+    Gl.pixel_storei(GL_UNPACK_ALIGNMENT, 1)
+    Gl.tex_image_2d(GL_TEXTURE_2D, 0, GL_RGB.to_i32(), width.to_i32(), height.to_i32(), 0, GL_RGB, GL_UNSIGNED_BYTE, rgb)
+    Gl.generate_mipmap(GL_TEXTURE_2D)
+    Gl.tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR.to_i32())
+    Gl.tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR.to_i32())
+    Gl.tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT.to_i32())
+    Gl.tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT.to_i32())
+    Gl.bind_texture(GL_TEXTURE_2D, 0)
+    id
+}
+
+/// Upload an RGBA8 image with LINEAR filtering and GL_CLAMP_TO_EDGE wrapping
+/// (no mips). Sprites: alpha-tested billboards.
+pub fn upload_texture_rgba_linear(width: u64, height: u64, rgba: [u8]) -> u32 needs { Gl } {
+    if width == 0 || height == 0 || rgba.len() < width * height * 4 {
+        return 0
+    }
+    let ids: [u32; 1] = [0]
+    Gl.gen_textures(1, mut ids)
+    let id = ids[0]
+    Gl.bind_texture(GL_TEXTURE_2D, id)
+    Gl.pixel_storei(GL_UNPACK_ALIGNMENT, 1)
+    Gl.tex_image_2d(GL_TEXTURE_2D, 0, GL_RGBA.to_i32(), width.to_i32(), height.to_i32(), 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba)
+    Gl.tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR.to_i32())
+    Gl.tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR.to_i32())
+    Gl.tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE.to_i32())
+    Gl.tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE.to_i32())
+    Gl.bind_texture(GL_TEXTURE_2D, 0)
+    id
+}
+
+/// Upload an RGBA8 image with LINEAR filtering and REPEAT wrapping (sky layers
+/// scroll across the whole sky dome).
+pub fn upload_texture_rgba_repeat(width: u64, height: u64, rgba: [u8]) -> u32 needs { Gl } {
+    if width == 0 || height == 0 || rgba.len() < width * height * 4 {
+        return 0
+    }
+    let ids: [u32; 1] = [0]
+    Gl.gen_textures(1, mut ids)
+    let id = ids[0]
+    Gl.bind_texture(GL_TEXTURE_2D, id)
+    Gl.pixel_storei(GL_UNPACK_ALIGNMENT, 1)
+    Gl.tex_image_2d(GL_TEXTURE_2D, 0, GL_RGBA.to_i32(), width.to_i32(), height.to_i32(), 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba)
+    Gl.tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR.to_i32())
+    Gl.tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR.to_i32())
     Gl.tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT.to_i32())
     Gl.tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT.to_i32())
     Gl.bind_texture(GL_TEXTURE_2D, 0)
@@ -407,6 +549,75 @@ pub fn draw_textured_mesh(texture: u32, data: [f32]) needs { Gl } {
     draw_mesh(data)
 }
 
+/// Floats per world/brush vertex: x,y,z, u0,v0 (base texture), u1,v1
+/// (lightmap atlas), r,g,b (colour, 1,1,1 for world surfaces).
+pub const WVERTEX_FLOATS: u64 = 10
+/// World vertex byte stride: 10 * sizeof(f32).
+pub const WVERTEX_STRIDE: i32 = 40
+
+/// Append one world/brush vertex (base UV, lightmap atlas UV, RGB colour).
+pub fn push_wvertex(mut data: Vec<f32>, x: f32, y: f32, z: f32, u0: f32, v0: f32, u1: f32, v1: f32, r: f32, g: f32, b: f32) {
+    data.push(x)
+    data.push(y)
+    data.push(z)
+    data.push(u0)
+    data.push(v0)
+    data.push(u1)
+    data.push(v1)
+    data.push(r)
+    data.push(g)
+    data.push(b)
+}
+
+/// Draw a world/brush mesh with two texture units (GLQuake multitexture
+/// equivalent): unit 0 = base texture, unit 1 = lightmap atlas, chained by
+/// GL_MODULATE on both units (so the fragment is base * lightmap * vertex
+/// colour). `tex1 == 0` leaves unit 1 disabled (unlit fallback). Client arrays
+/// are interleaved at `WVERTEX_STRIDE`: positions at 0, uv0 at 3, uv1 at 5,
+/// colour at 8. Leaves unit 0 active with unit 1 disabled and every client
+/// array off, so other passes (aliases, sprites, overlays) are unaffected.
+pub fn draw_lit_mesh(tex0: u32, tex1: u32, data: [f32]) needs { Gl } {
+    let verts = data.len() / WVERTEX_FLOATS
+    if verts == 0 || data.len() % WVERTEX_FLOATS != 0 {
+        return
+    }
+    Gl.enable_client_state(GL_VERTEX_ARRAY)
+    Gl.enable_client_state(GL_COLOR_ARRAY)
+    Gl.vertex_pointer(3, GL_FLOAT, WVERTEX_STRIDE, data)
+    Gl.color_pointer(3, GL_FLOAT, WVERTEX_STRIDE, data[8..])
+    Gl.active_texture(GL_TEXTURE0)
+    Gl.client_active_texture(GL_TEXTURE0)
+    Gl.enable(GL_TEXTURE_2D)
+    Gl.enable_client_state(GL_TEXTURE_COORD_ARRAY)
+    Gl.tex_coord_pointer(2, GL_FLOAT, WVERTEX_STRIDE, data[3..])
+    if tex0 != 0 {
+        Gl.bind_texture(GL_TEXTURE_2D, tex0)
+    }
+    Gl.tex_envi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE)
+    if tex1 != 0 {
+        Gl.active_texture(GL_TEXTURE1)
+        Gl.enable(GL_TEXTURE_2D)
+        Gl.bind_texture(GL_TEXTURE_2D, tex1)
+        Gl.tex_envi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE)
+        Gl.client_active_texture(GL_TEXTURE1)
+        Gl.enable_client_state(GL_TEXTURE_COORD_ARRAY)
+        Gl.tex_coord_pointer(2, GL_FLOAT, WVERTEX_STRIDE, data[5..])
+        Gl.active_texture(GL_TEXTURE0)
+    }
+    Gl.draw_arrays(GL_TRIANGLES, 0, verts.to_i32())
+    if tex1 != 0 {
+        Gl.client_active_texture(GL_TEXTURE1)
+        Gl.disable_client_state(GL_TEXTURE_COORD_ARRAY)
+        Gl.active_texture(GL_TEXTURE1)
+        Gl.disable(GL_TEXTURE_2D)
+        Gl.active_texture(GL_TEXTURE0)
+    }
+    Gl.client_active_texture(GL_TEXTURE0)
+    Gl.disable_client_state(GL_TEXTURE_COORD_ARRAY)
+    Gl.disable_client_state(GL_COLOR_ARRAY)
+    Gl.disable_client_state(GL_VERTEX_ARRAY)
+}
+
 priv fn near(a: f32, b: f32) -> bool {
     let d = a - b
     d < 0.001 && d > -0.001
@@ -443,6 +654,32 @@ test "camera_basis" {
     let up = Camera.at(0.0, 0.0, 0.0, 0.0, 1.0)
     let (pfx, _, pfz) = camera_forward(up)
     assert pfx > 0.0 && pfz > 0.0
+}
+
+test "camera_roll" {
+    // roll 0: basis unchanged. roll 90 deg: right becomes previous up, up
+    // becomes -right (right' = cr*right - sr*up, up' = cr*up + sr*right).
+    let c0 = Camera.at(0.0, 0.0, 0.0, 0.0, 0.0)
+    let c90 = c0.with_roll(std.f32.PI * 0.5)
+    let (r0x, r0y, r0z) = camera_right(c0)
+    let (u0x, u0y, u0z) = camera_up(c0)
+    let (r1x, r1y, r1z) = camera_right(c90)
+    let (u1x, u1y, u1z) = camera_up(c90)
+    assert near(r1x, -u0x) && near(r1y, -u0y) && near(r1z, -u0z)
+    assert near(u1x, r0x) && near(u1y, r0y) && near(u1z, r0z)
+    // Forward is unaffected by roll.
+    let (f0x, f0y, f0z) = camera_forward(c0)
+    let (f1x, f1y, f1z) = camera_forward(c90)
+    assert near(f0x, f1x) && near(f0y, f1y) && near(f0z, f1z)
+    // Small roll keeps the basis orthonormal; look_at_matrix uses it (row 0).
+    let cs = Camera.at(1.0, 2.0, 3.0, 0.7, -0.4).with_roll(0.05)
+    let f = camera_forward(cs)
+    let r = camera_right(cs)
+    let u = camera_up(cs)
+    assert near(len3(r), 1.0) && near(len3(u), 1.0)
+    assert near(dot3(f, r), 0.0) && near(dot3(f, u), 0.0) && near(dot3(r, u), 0.0)
+    let m = look_at_matrix(cs)
+    assert near(m[0], r.0) && near(m[1], u.0) && near(m[2], -f.0)
 }
 
 test "camera_look_and_clamp" {

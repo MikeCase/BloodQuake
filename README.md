@@ -27,7 +27,7 @@ with WASD + mouse from `e1m1.bsp` in the user's PAK0.
 | R4 models | done — MDL/sprite/submodel rendering via ModelStore + snapshot |
 | R5 game | done — QuakeC VM, spawn, entity physics, touch/think, movers, monsters step |
 | R6 player | done — input, movement, jump, weapons fire, triggers/doors; `--play` |
-| R7 polish | done except rendering parity — HUD, sound, fx, save/load, console, options, debug overlay, skill/main menu, map change; net = stub. Left: per-pixel lightmaps/filtering/sky/turb (GL parity), dlights, view roll, interpolation, music (CD tracks), multiplayer |
+| R7 polish | done — HUD, sound, fx, save/load, console, options, debug overlay, skill/main menu, map change + inventory carry, per-pixel lightmaps/lightstyles, mip/linear filtering, sky/turb, view roll, mouse menus, screen messages, powerup tints. Left: entity lightmap sampling/dlights, damage tint shifts, interpolation, music (CD tracks), demos, multiplayer (stub) |
 
 ## Pilot scope
 
@@ -63,8 +63,13 @@ WASD, mouse look, Shift run, Space jump, LMB fire, 1–8 weapon impulse, F11/Alt
 Esc pause menu (Resume / Save Game / Load Game / Restart Map / Options / Fullscreen / Main Menu /
 Quit), F5 quicksave / F9 quickload (`quicksave.bqs`), `~` console, F3 debug overlay (compact → full).
 HUD with sbar face, health, armor, ammo and crosshair; SDL audio mixer for sounds and ambient loops;
-temp-entity particles/beams; map change on exits; big main menu + skill selection + Options
-(mouse sensitivity, invert, fullscreen) persisted to `bloodquake.cfg`.
+temp-entity particles/beams; on-screen centerprint/sprint text (pickups, level text); powerup tints
+and HUD labels (BIOSUIT/QUAD/INVULN/INVIS/GOD); view roll; mouse-driven menus; main menu + skill +
+Options (mouse sensitivity, invert, fullscreen) persisted to `bloodquake.cfg`; map change on exits
+carries weapons/ammo/armor/health across levels (SetChangeParms/DecodeLevelParms).
+
+Renderer: per-pixel animated lightmaps (multitexture atlas + 64 lightstyles), mipmapped linearly
+filtered textures, GLQuake sky layers and turbulent liquids.
 
 Console commands: `map <name>`, `restart`, `quit`/`exit`, `fullscreen`, `save`, `load`,
 `sensitivity <v>`, `invertmouse`, `clear`, `help`, plus Quake's `god`, `notarget`, `noclip`,
@@ -79,11 +84,10 @@ protocol seam. Quake protocol multiplayer comes after Blood stabilizes.
 
 Noclip world viewer (no weapons, no game logic): `bqengine <id1-dir|pak> --freefly [--map e1m1] [--spawn x,y,z,yaw_deg]`.
 
-Known gaps in play mode: rendering is the simplified fixed-function pass (per-vertex lightmap
-colour, nearest filtering/no mipmaps, sky/liquids as plain textures, no lightstyle animation or
-dlights); no frame interpolation between QC animation frames, no view roll; no music (Quake's
-soundtrack is CD tracks, not in the pak); demo playback; menus are keyboard-only; single-player
-only (networking stub).
+Known gaps in play mode: alias entity lighting is a yaw-based shade (no per-entity lightmap
+sampling), no dlights; damage/bonus screen colour shifts not implemented (powerup + god tints are);
+no frame interpolation between QC animation frames; no music (Quake's soundtrack is CD tracks, not
+in the pak); no demo playback; single-player only (networking stub).
 
 ## License
 

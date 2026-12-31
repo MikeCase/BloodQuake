@@ -1,0 +1,501 @@
+// Copyright (C) 1996-1997 Id Software, Inc.
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License
+// as published by the Free Software Foundation; either version 2
+// of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+//
+// See the GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program; if not, write to the Free Software
+// Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+//
+// R7c per-pixel lightmaps: lightstyle animation (R_AnimateLight, r_light.c),
+// R_BuildLightMap intensity scaling (gl_rsurf.c), and a luminance atlas packer.
+// Each q1fs FaceLightmap (raw BSP intensities, pixel-major style-interleaved)
+// is packed into a 1024x1024 GL_LUMINANCE atlas with a 1-texel replicated
+// gutter so GL_LINEAR never bleeds between blocks; several atlases are created
+// when a map overflows one. Texel = min(255, (sum_j raw_j * style_j) >> 7)
+// with style_j = d_lightstylevalue[styles[j]]: 'a'..'z' -> 0..550 in steps of
+// 22 ('m' = 264 = normal light), empty style string -> 256, and the initial
+// R_NewMap value is 264. The reserved bottom-right texel (size-1,size-1) is
+// white (255) and used as the lightmap UV for vertices without a lightmap.
+
+namespace bqengine
+
+/// Atlas edge length in texels (all atlases are square `size x size`).
+pub const LM_ATLAS_SIZE: u64 = 1024
+/// d_lightstylevalue has 256 slots in C; only 64 are ever sent (MAX_LIGHTSTYLES).
+pub const LM_STYLES: u64 = 64
+/// R_NewMap (gl_rmisc.c:384): every style starts at 264 (normal light 'm').
+pub const LM_NORMAL_VALUE: i32 = 264
+/// R_AnimateLight (r_light.c:44): an empty style string means 256.
+pub const LM_EMPTY_VALUE: i32 = 256
+
+priv const LM_GL_TEXTURE_2D: u32 = 0x0DE1
+priv const LM_GL_UNSIGNED_BYTE: u32 = 0x1401
+priv const LM_GL_UNPACK_ALIGNMENT: u32 = 0x0CF5
+priv const LM_GL_LINEAR: i32 = 0x2601
+priv const LM_GL_TEXTURE_MIN_FILTER: u32 = 0x2801
+priv const LM_GL_TEXTURE_MAG_FILTER: u32 = 0x2800
+priv const LM_GL_TEXTURE_WRAP_S: u32 = 0x2802
+priv const LM_GL_TEXTURE_WRAP_T: u32 = 0x2803
+
+/// d_lightstylevalue[64] mirror (8.8 fixed-point light scale).
+pub struct LightStyles {
+    pub values: Vec<i32>
+}
+
+pub fn LightStyles.new() -> LightStyles {
+    let v: Vec<i32> = Vec.with_capacity(LM_STYLES)
+    for _ in 0..LM_STYLES {
+        v.push(LM_NORMAL_VALUE)
+    }
+    LightStyles { values: v }
+}
+
+/// R_AnimateLight (r_light.c:35-53): `i = (int)(time*10)`; empty string ->
+/// 256; else `k = i % len; value = (map[k] - 'a') * 22`. Returns true when any
+/// of the 64 values changed since the last call.
+pub fn LightStyles.animate(mut ls: LightStyles, strings: [str], time: f32) -> bool {
+    let ti = (time * 10.0).to_i64()
+    let changed = false
+    for j in 0..LM_STYLES {
+        let v: i32 = 0
+        let have_str = j < strings.len() && strings[j].len() > 0
+        if have_str {
+            let s = strings[j]
+            let len = s.len().to_i64()
+            let k = if ti >= 0 { ti % len } else { 0 }
+            let c = s.byte(k.to_u64()).to_i64()
+            let kv = (c - 97) * 22
+            v = if kv < 0 {
+                0
+            } else if kv > 100000 {
+                100000
+            } else {
+                kv.to_i32()
+            }
+        } else {
+            v = LM_EMPTY_VALUE
+        }
+        if ls.values[j] != v {
+            ls.values[j] = v
+            changed = true
+        }
+    }
+    changed
+}
+
+/// Current value of style `i` (0..63), 0 when out of range.
+pub fn LightStyles.at(ls: LightStyles, i: u64) -> i32 {
+    if i < ls.values.len() {
+        ls.values[i]
+    } else {
+        0
+    }
+}
+
+/// One face lightmap with its atlas placement (content origin `x`,`y` in
+/// atlas texels — the 1-texel gutter lives at x-1..x+w, y-1..y+h).
+pub struct LmFace {
+    pub atlas: u16
+    pub x: u16
+    pub y: u16
+    pub w: u16
+    pub h: u16
+    pub styles: [u8; 4]
+    pub num_styles: u64
+    pub samples: Vec<u8>
+}
+
+/// One luminance atlas: GL texture id (0 until uploaded) + `size*size` pixels.
+pub struct LightAtlas {
+    pub tex: u32
+    pub pixels: Vec<u8>
+}
+
+/// Lightmap atlas set for one map: packed faces, atlases, current lightstyle
+/// values and rebuild counters (`rebuilds` = atlas re-uploads after style
+/// changes, `style_changes` = animate() calls that changed something).
+pub struct LightmapSet {
+    pub faces: Vec<LmFace>
+    pub atlases: Vec<LightAtlas>
+    pub size: u64
+    pub styles: LightStyles
+    pub rebuilds: u64
+    pub style_changes: u64
+    pub total_texels: u64
+    pub padded_texels: u64
+}
+
+/// R_BuildLightMap intensity for one lightmap texel (gl_rsurf.c:161-223):
+/// `blocklights = sum_j raw_j * d_lightstylevalue[styles[j]]` (8.8 fixed),
+/// stored as `t = blocklights >> 7` clamped to 0..255. (GLQuake stores
+/// 255 - t because it blends with GL_ZERO/ONE_MINUS_SRC_COLOR; we multiply
+/// with GL_MODULATE, so the direct intensity t is the right texel value.)
+pub fn lm_texel_at(samples: [u8], base: u64, num_styles: u64, styles: [u8; 4], values: [i32]) -> u8 {
+    let sum: i64 = 0
+    for j in 0..num_styles {
+        if j < 4 && base + j < samples.len() {
+            let raw = samples[base + j].to_i64()
+            let si = styles[j].to_u64()
+            let v: i64 = if si < values.len() {
+                let iv = values[si].to_i64()
+                if iv < 0 { 0 } else { iv }
+            } else {
+                0
+            }
+            sum += raw * v
+        }
+    }
+    let t = sum >> 7
+    if t < 0 {
+        0
+    } else if t > 255 {
+        255
+    } else {
+        t.to_u8()
+    }
+}
+
+/// Pack face lightmaps into square atlases of `LM_ATLAS_SIZE` (shelf packer,
+/// usable area (size-2)^2 to keep the white texel free). Faces never reorder:
+/// `faces[i]` corresponds to `lightmaps[i]`. Pure: no GL; atlases come back
+/// with tex = 0 and zeroed pixels.
+pub fn lm_build_set(lightmaps: [q1fs.FaceLightmap]) -> LightmapSet {
+    let size = LM_ATLAS_SIZE
+    let lim = size - 2
+    let atlases: Vec<LightAtlas> = []
+    let faces: Vec<LmFace> = Vec.with_capacity(lightmaps.len())
+    let cx: u64 = 0
+    let cy: u64 = 0
+    let row_h: u64 = 0
+    let total_texels: u64 = 0
+    let padded_texels: u64 = 0
+    for i in 0..lightmaps.len() {
+        let lm = lightmaps[i]
+        let w = lm.width
+        let h = lm.height
+        let bw = w + 2
+        let bh = h + 2
+        let fits = w > 0 && h > 0 && w <= 65000 && h <= 65000 && bw <= lim && bh <= lim
+        if !fits {
+            faces.push(LmFace {
+                atlas: 0
+                x: 0
+                y: 0
+                w: 0
+                h: 0
+                styles: lm.styles
+                num_styles: lm.num_styles
+                samples: []
+            })
+            continue
+        }
+        if atlases.len() == 0 {
+            atlases.push(LightAtlas { tex: 0, pixels: Vec.filled(size * size, 0u8) })
+        }
+        if cx + bw > lim {
+            cx = 0
+            cy += row_h
+            row_h = 0
+        }
+        if cy + bh > lim {
+            atlases.push(LightAtlas { tex: 0, pixels: Vec.filled(size * size, 0u8) })
+            cx = 0
+            cy = 0
+            row_h = 0
+        }
+        let ai = atlases.len() - 1
+        faces.push(LmFace {
+            atlas: ai.to_u16()
+            x: (cx + 1).to_u16()
+            y: (cy + 1).to_u16()
+            w: w.to_u16()
+            h: h.to_u16()
+            styles: lm.styles
+            num_styles: lm.num_styles
+            samples: lm.samples.clone()
+        })
+        cx += bw
+        if bh > row_h {
+            row_h = bh
+        }
+        total_texels += w * h
+        padded_texels += bw * bh
+    }
+    LightmapSet {
+        faces
+        atlases
+        size
+        styles: LightStyles.new()
+        rebuilds: 0
+        style_changes: 0
+        total_texels
+        padded_texels
+    }
+}
+
+/// UV of the reserved white texel (bottom-right) for vertices without a
+/// lightmap (lm == 0xFFFFFFFF).
+pub fn LightmapSet.white_uv(lms: LightmapSet) -> (f32, f32) {
+    let p = (lms.size - 1).to_f32() + 0.5
+    let s = lms.size.to_f32()
+    (p / s, p / s)
+}
+
+/// GL texture id of atlas `slot` (0 when missing / not uploaded yet).
+pub fn LightmapSet.atlas_tex(lms: LightmapSet, slot: u64) -> u32 {
+    if slot >= lms.atlases.len() {
+        return 0
+    }
+    match lms.atlases.get_view(slot) {
+        .Some(a) => a.tex
+        .None => 0
+    }
+}
+
+/// Atlas slot + normalized atlas UV for a face lightmap `lm` at local texel
+/// coords (lu, lv): `((face.x + lu) / size, (face.y + lv) / size)`. Vertices
+/// without a lightmap (lm == 0xFFFFFFFF, or an empty/invalid face) map to the
+/// reserved white texel of atlas 0.
+pub fn LightmapSet.face_uv(lms: LightmapSet, lm: u32, lu: f32, lv: f32) -> (u64, f32, f32) {
+    let (wu, wv) = lms.white_uv()
+    let li = lm.to_u64()
+    if lm == 0xFFFFFFFF || li >= lms.faces.len() || lms.atlases.len() == 0 {
+        return (0, wu, wv)
+    }
+    let .Some(f) = lms.faces.get_view(li) else {
+        return (0, wu, wv)
+    }
+    if f.w == 0 || f.h == 0 {
+        return (0, wu, wv)
+    }
+    let slot: u64 = if f.atlas.to_u64() >= lms.atlases.len() { 0 } else { f.atlas.to_u64() }
+    let aw = lms.size.to_f32()
+    (slot, (f.x.to_f32() + lu) / aw, (f.y.to_f32() + lv) / aw)
+}
+
+/// Recompute every atlas pixel from the current `styles.values`: each face
+/// block (w+2)x(h+2) is written with its 1-texel gutter replicating the edge
+/// texel; the last texel of each atlas is the white unlit value.
+pub fn LightmapSet.fill(mut lms: LightmapSet) {
+    let size = lms.size
+    let vals = lms.styles.values.view_of()
+    for fi in 0..lms.faces.len() {
+        let f = lms.faces[fi]
+        let w = f.w.to_u64()
+        let h = f.h.to_u64()
+        if w == 0 || h == 0 {
+            continue
+        }
+        let ai = f.atlas.to_u64()
+        let fx = f.x.to_u64()
+        let fy = f.y.to_u64()
+        let samples = f.samples.view_of()
+        for yy in 0..(h + 2) {
+            let sy = if yy == 0 {
+                0
+            } else if yy - 1 >= h {
+                h - 1
+            } else {
+                yy - 1
+            }
+            for xx in 0..(w + 2) {
+                let sx = if xx == 0 {
+                    0
+                } else if xx - 1 >= w {
+                    w - 1
+                } else {
+                    xx - 1
+                }
+                let base = (sy * w + sx) * f.num_styles
+                let val = lm_texel_at(samples, base, f.num_styles, f.styles, vals)
+                let px = fx - 1 + xx
+                let py = fy - 1 + yy
+                lms.atlases[ai].pixels[py * size + px] = val
+            }
+        }
+    }
+    for a in mut lms.atlases {
+        a.pixels[(size - 1) * size + (size - 1)] = 255
+    }
+}
+
+priv fn lm_upload_pixels(tex: u32, w: u64, h: u64, pixels: [u8]) needs { Gl } {
+    Gl.bind_texture(LM_GL_TEXTURE_2D, tex)
+    Gl.pixel_storei(LM_GL_UNPACK_ALIGNMENT, 1)
+    Gl.tex_image_2d(LM_GL_TEXTURE_2D, 0, GL_LUMINANCE.to_i32(), w.to_i32(), h.to_i32(), 0, GL_LUMINANCE, LM_GL_UNSIGNED_BYTE, pixels)
+}
+
+/// Create a GL_LUMINANCE texture from a luminance buffer, LINEAR filtered and
+/// clamped to the edge (atlas blocks already carry their own gutter).
+pub fn lm_upload_luminance(w: u64, h: u64, pixels: [u8]) -> u32 needs { Gl } {
+    if w == 0 || h == 0 || pixels.len() < w * h {
+        return 0
+    }
+    let ids: [u32; 1] = [0]
+    Gl.gen_textures(1, mut ids)
+    let id = ids[0]
+    lm_upload_pixels(id, w, h, pixels)
+    Gl.tex_parameteri(LM_GL_TEXTURE_2D, LM_GL_TEXTURE_MIN_FILTER, LM_GL_LINEAR)
+    Gl.tex_parameteri(LM_GL_TEXTURE_2D, LM_GL_TEXTURE_MAG_FILTER, LM_GL_LINEAR)
+    Gl.tex_parameteri(LM_GL_TEXTURE_2D, LM_GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE.to_i32())
+    Gl.tex_parameteri(LM_GL_TEXTURE_2D, LM_GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE.to_i32())
+    Gl.bind_texture(LM_GL_TEXTURE_2D, 0)
+    id
+}
+
+/// Create the GL textures for every atlas (after `fill`).
+pub fn LightmapSet.upload(mut lms: LightmapSet) needs { Gl } {
+    let size = lms.size
+    for a in mut lms.atlases {
+        let t = lm_upload_luminance(size, size, a.pixels.view_of())
+        a.tex = t
+    }
+}
+
+/// Re-derive d_lightstylevalue from `strings`/`time` (R_AnimateLight); when
+/// anything changed, rebuild every atlas pixel and re-upload the textures
+/// (glTexImage2D per atlas, ~1 MB each at 10 Hz worst case). Returns true when
+/// the atlases were rebuilt.
+pub fn LightmapSet.update(mut lms: LightmapSet, strings: [str], time: f32) -> bool needs { Gl } {
+    if !lms.styles.animate(strings, time) {
+        return false
+    }
+    lms.style_changes += 1
+    lms.fill()
+    let size = lms.size
+    for ai in 0..lms.atlases.len() {
+        if lms.atlases[ai].tex != 0 {
+            lm_upload_pixels(lms.atlases[ai].tex, size, size, lms.atlases[ai].pixels.view_of())
+        }
+    }
+    lms.rebuilds += 1
+    true
+}
+
+//=============================================================================
+// Tests (pure: no GL)
+//=============================================================================
+
+test "lm_styles_animate" {
+    let ls = LightStyles.new()
+    // R_NewMap: everything 264 before the first animate.
+    for j in 0..LM_STYLES {
+        assert ls.values[j] == 264
+    }
+    let strs: Vec<str> = ["m", "mmnmmommommnonmmonqnmmo", "", "a", "z"]
+    // t = 0: i = 0. "m" -> ('m'-'a')*22 = 264; long style char 0 'm' = 264;
+    // empty -> 256; "a" -> 0; "z" -> 550; missing slots -> 256.
+    assert ls.animate(strs.view_of(), 0.0)
+    assert ls.values[0] == 264 && ls.values[1] == 264 && ls.values[2] == 256
+    assert ls.values[3] == 0 && ls.values[4] == 550 && ls.values[5] == 256 && ls.values[63] == 256
+    // Same time again: nothing changed.
+    assert !ls.animate(strs.view_of(), 0.0)
+    // t = 0.25 -> i = 2: long style index 2 = 'n' -> 286; others repeat.
+    assert ls.animate(strs.view_of(), 0.25)
+    assert ls.values[1] == 286 && ls.values[0] == 264
+    // t = 0.35 -> i = 3: index 3 = 'm' -> 264 -> style 1 flips back.
+    assert ls.animate(strs.view_of(), 0.35)
+    assert ls.values[1] == 264
+    // No strings at all: everything 256.
+    let none: Vec<str> = []
+    assert ls.animate(none.view_of(), 0.0)
+    assert ls.values[0] == 256 && ls.values[3] == 256
+}
+
+test "lm_texel_formula" {
+    let vals: Vec<i32> = [264, 256, 0, 550]
+    let styles: [u8; 4] = [0, 1, 2, 255]
+    // 'm' normal light (264): raw 124 -> (124*264)>>7 = 255.
+    let s1: Vec<u8> = [124]
+    assert lm_texel_at(s1.view_of(), 0, 1, styles, vals.view_of()) == 255
+    // raw 100 -> 26400>>7 = 206; raw 0 -> 0.
+    let s2: Vec<u8> = [100, 0, 64]
+    assert lm_texel_at(s2.view_of(), 0, 1, styles, vals.view_of()) == 206
+    assert lm_texel_at(s2.view_of(), 1, 1, styles, vals.view_of()) == 0
+    // multi-style sum then clamp: 64*264 + 64*256 = 33280 >> 7 = 260 -> 255.
+    let s3: Vec<u8> = [64, 64]
+    let st2: [u8; 4] = [0, 1, 255, 255]
+    assert lm_texel_at(s3.view_of(), 0, 2, st2, vals.view_of()) == 255
+    // style 'a' (0) contributes nothing: 64*0 + 64*264 = 16896 >> 7 = 132.
+    let s4: Vec<u8> = [64, 64]
+    let st3: [u8; 4] = [2, 0, 255, 255]
+    assert lm_texel_at(s4.view_of(), 0, 2, st3, vals.view_of()) == 132
+    // Second texel of the same lightmap (base = 2*num_styles).
+    // Second texel of the same lightmap (base = 2*num_styles): [100, 64] with
+    // styles [2 (0), 0 (264)] -> 100*0 + 64*264 = 16896 >> 7 = 132.
+    let s5: Vec<u8> = [10, 64, 100, 64]
+    assert lm_texel_at(s5.view_of(), 2, 2, st3, vals.view_of()) == 132
+}
+
+test "lm_pack_fill_gutter" {
+    // Two faces: 2x2 single style, and a 3x1 two-style strip.
+    let lm0 = q1fs.FaceLightmap {
+        width: 2
+        height: 2
+        styles: [0, 255, 255, 255]
+        num_styles: 1
+        samples: [100, 50, 10, 0]
+    }
+    let lm1 = q1fs.FaceLightmap {
+        width: 3
+        height: 1
+        styles: [0, 1, 255, 255]
+        num_styles: 2
+        samples: [64, 64, 32, 0, 0, 0]
+    }
+    let lms: Vec<q1fs.FaceLightmap> = [lm0, lm1]
+    let set = lm_build_set(lms.view_of())
+    // One atlas, both faces in row 0: face0 at (1,1) content 2x2 (block 4x4),
+    // face1 at x = 0+4+1 = 5, y = 1, content 3x1 (block 3+2 x 3).
+    assert set.atlases.len() == 1 && set.faces.len() == 2
+    assert set.faces[0].atlas == 0 && set.faces[0].x == 1 && set.faces[0].y == 1 && set.faces[0].w == 2 && set.faces[0].h == 2
+    assert set.faces[1].x == 5 && set.faces[1].y == 1 && set.faces[1].w == 3 && set.faces[1].h == 1
+    assert set.total_texels == 4 + 3 && set.padded_texels == 16 + 15
+    set.fill()
+    let size = set.size
+    let pix = set.atlases[0].pixels
+    // Face0 texels with style 0 = 264: 100 -> 206, 50 -> 103, 10 -> 20, 0 -> 0.
+    assert pix[1 * size + 1] == 206 && pix[1 * size + 2] == 103
+    assert pix[2 * size + 1] == 20 && pix[2 * size + 2] == 0
+    // Gutter replication: top-left gutter (0,0) copies (0,0) = 206; left edge
+    // (0,2) copies texel (0,1) = 20; bottom-right corner (3,3) copies 0.
+    assert pix[0 * size + 0] == 206 && pix[2 * size + 0] == 20 && pix[3 * size + 3] == 0
+    // Face1 texel 0: 64*264 + 64*256 = 33280 >> 7 = 260 -> 255.
+    assert pix[1 * size + 5] == 255
+    // White unlit texel at (size-1, size-1).
+    assert pix[(size - 1) * size + (size - 1)] == 255
+    let (wu, wv) = set.white_uv()
+    let wu_exp = ((size - 1).to_f32() + 0.5) / size.to_f32()
+    assert wu == wu_exp && wv == wu_exp
+}
+
+test "lm_multi_atlas" {
+    // 60x60 faces: block 62x62 -> 16 per row (992 <= 1022), 16 rows -> 256 per
+    // atlas; 260 faces spill into a second atlas.
+    let n: u64 = 260
+    let lms: Vec<q1fs.FaceLightmap> = Vec.with_capacity(n)
+    for i in 0..n {
+        let samples: Vec<u8> = Vec.filled(60 * 60, 16u8)
+        lms.push(q1fs.FaceLightmap {
+            width: 60
+            height: 60
+            styles: [0, 255, 255, 255]
+            num_styles: 1
+            samples
+        })
+    }
+    let set = lm_build_set(lms.view_of())
+    assert set.atlases.len() == 2 && set.faces.len() == 260
+    assert set.faces[0].atlas == 0 && set.faces[255].atlas == 0
+    assert set.faces[256].atlas == 1 && set.faces[256].x == 1 && set.faces[256].y == 1
+    assert set.faces[259].atlas == 1
+}

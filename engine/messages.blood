@@ -1,0 +1,416 @@
+// Copyright (C) 1996-1997 Id Software, Inc.
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License
+// as published by the Free Software Foundation; either version 2
+// of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+//
+// See the GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program; if not, write to the Free Software
+// Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+//
+// R7c on-screen messages: consume `Server.messages` (q1fs/game ScreenMessage,
+// kind = QC PRINT_*: 0 PRINT_BPRINT, 1 PRINT_SPRINT, 2 PRINT_CENTERPRINT,
+// 3 PRINT_DPRINT, 4 PRINT_EPRINT, 5 PRINT_ERROR) and draw them with the
+// conchars font: centerprint big + centred (3 s or until replaced), sprint /
+// bprint as small top-left lines (2.5 s, last 4 kept). dprint/eprint/error are
+// not drawn on screen (play.blood logs them and copies them to the console).
+// Text may contain '\n' (separate lines) and is word-wrapped to the screen.
+
+namespace bqengine
+
+/// Centerprint lifetime in seconds (replaced earlier by a new centerprint).
+pub const MSG_CENTER_TIME: f32 = 3.0
+/// Sprint/bprint line lifetime in seconds.
+pub const MSG_LINE_TIME: f32 = 2.5
+/// Maximum sprint/bprint lines kept on screen.
+pub const MSG_MAX_LINES: u64 = 4
+/// Centerprint text scale (pixels per conchars texel: 24 px per glyph).
+pub const MSG_CENTER_SCALE: f32 = 3.0
+/// Sprint/bprint text scale (16 px per glyph).
+pub const MSG_LINE_SCALE: f32 = 2.0
+/// Centerprint first line top as a fraction of the drawable height.
+pub const MSG_CENTER_YF: f32 = 0.22
+
+/// One sprint/bprint line with its spawn time.
+pub struct MsgLine {
+    pub text: str
+    pub at: f32
+}
+
+/// On-screen message state: current centerprint block + sprint line stack.
+pub struct MessageState {
+    pub center_lines: Vec<str>
+    pub center_at: f32
+    pub center_active: bool
+    pub lines: Vec<MsgLine>
+    /// bprint/sprint fragments not yet terminated by '\n' (QC sends sprint
+    /// text in pieces: "You got the ", "shells", "\n").
+    pub pending: str
+    pub received: u64
+    pub center_count: u64
+    pub line_count: u64
+}
+
+pub fn MessageState.new() -> MessageState {
+    MessageState {
+        center_lines: []
+        center_at: 0.0
+        center_active: false
+        lines: []
+        pending: ""
+        received: 0
+        center_count: 0
+        line_count: 0
+    }
+}
+
+/// Drop everything (new game / map change / load).
+pub fn MessageState.clear(mut ms: MessageState) {
+    ms.center_lines = []
+    ms.center_at = 0.0
+    ms.center_active = false
+    ms.lines = []
+    ms.pending = ""
+}
+
+/// Split `text` on '\n', trimming each line (empty lines are kept so blank
+/// separator lines survive).
+pub fn split_message_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = text.len()
+    let start: u64 = 0
+    for i in 0..n {
+        if text.byte(i) == 10 {
+            out.push(text[start..i].trim().clone())
+            start = i + 1
+        }
+    }
+    out.push(text[start..n].trim().clone())
+    out
+}
+
+/// Word-wrap one line to at most `max_chars` characters: breaks at spaces,
+/// hard-cuts words longer than `max_chars`, drops repeated spaces. An empty
+/// line stays one empty line.
+pub fn wrap_line(line: str, max_chars: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if max_chars == 0 || line.len() <= max_chars {
+        out.push(line.clone())
+        return out
+    }
+    let words = line.split(" ")
+    let cur = ""
+    for wi in 0..words.len() {
+        let w = words[wi]
+        if w.len() == 0 {
+            continue
+        }
+        // Hard-cut an over-long word into max_chars pieces.
+        let pieces: Vec<str> = []
+        if w.len() <= max_chars {
+            pieces.push(w.clone())
+        } else {
+            let pos: u64 = 0
+            while pos < w.len() {
+                let end = if pos + max_chars > w.len() { w.len() } else { pos + max_chars }
+                pieces.push(w[pos..end].clone())
+                pos = end
+            }
+        }
+        for pi in 0..pieces.len() {
+            let p = pieces[pi].clone()
+            if cur.len() == 0 {
+                cur = p
+            } else if cur.len() + 1 + p.len() <= max_chars {
+                cur.push(" ")
+                cur.push(p)
+            } else {
+                out.push(cur)
+                cur = p
+            }
+        }
+    }
+    if cur.len() > 0 {
+        out.push(cur)
+    }
+    if out.len() == 0 {
+        out.push("")
+    }
+    out
+}
+
+/// Split on '\n' then wrap every line to `max_chars`.
+pub fn wrap_message_lines(text: str, max_chars: u64) -> Vec<str> {
+    let raw = split_message_lines(text)
+    let out: Vec<str> = []
+    for i in 0..raw.len() {
+        let w = wrap_line(raw[i], max_chars)
+        for j in 0..w.len() {
+            out.push(w[j].clone())
+        }
+    }
+    out
+}
+
+/// Consume one frame of ScreenMessages at game time `time`:
+/// kind 2 (centerprint) replaces the centre block (shown 3 s or until
+/// replaced); kinds 0/1 (bprint/sprint) append each '\n'-separated line to the
+/// top-left stack (2.5 s, last 4 kept). Other kinds are counted but not drawn.
+pub fn MessageState.consume(mut ms: MessageState, messages: [ScreenMessage], time: f32) {
+    for i in 0..messages.len() {
+        ms.received += 1
+        let kind = messages[i].kind
+        if kind == 2 {
+            // QC centerprint text ends in '\n' like every print; drop trailing
+            // empty lines so the block has no trailing blank row.
+            let raw = messages[i].text.clone()
+            let parts = split_message_lines(raw)
+            let trimmed: Vec<str> = []
+            let keep: u64 = 0
+            for j in 0..parts.len() {
+                if parts[j].len() > 0 {
+                    keep = j + 1
+                }
+            }
+            for j in 0..keep {
+                trimmed.push(parts[j].clone())
+            }
+            ms.center_lines = trimmed
+            ms.center_at = time
+            ms.center_active = true
+            ms.center_count += 1
+        } else if kind == 1 || kind == 0 {
+            // Sprint/bprint fragments accumulate until '\n' (QC sends "You got
+            // the ", "shells", "\n" as three prints); each completed line is
+            // trimmed and pushed onto the top-left stack.
+            ms.pending.push(messages[i].text.clone())
+            let n = ms.pending.len()
+            let line_start: u64 = 0
+            let cut: u64 = 0
+            for j in 0..n {
+                if ms.pending.byte(j) == 10 {
+                    let line = ms.pending[line_start..j].trim().clone()
+                    if line.len() > 0 {
+                        ms.lines.push(MsgLine { text: line, at: time })
+                        ms.line_count += 1
+                    }
+                    line_start = j + 1
+                    cut = j + 1
+                }
+            }
+            if cut > 0 {
+                let rest: str = ms.pending[cut..n].clone()
+                ms.pending = rest
+            }
+            while ms.lines.len() > MSG_MAX_LINES {
+                ms.lines = ms.lines.slice(1, ms.lines.len())
+            }
+        }
+    }
+}
+
+/// Expire the centerprint after MSG_CENTER_TIME and drop sprint lines older
+/// than MSG_LINE_TIME.
+pub fn MessageState.expire(mut ms: MessageState, time: f32) {
+    if ms.center_active && time - ms.center_at > MSG_CENTER_TIME {
+        ms.center_active = false
+    }
+    if ms.lines.len() > 0 {
+        let kept: Vec<MsgLine> = Vec.with_capacity(ms.lines.len())
+        for i in 0..ms.lines.len() {
+            let .Some(l) = ms.lines.get_view(i) else {
+                continue
+            }
+            if time - l.at <= MSG_LINE_TIME {
+                kept.push(MsgLine { text: l.text.clone(), at: l.at })
+            }
+        }
+        ms.lines = kept
+    }
+}
+
+/// True when there is anything to draw at `time`.
+pub fn MessageState.any_visible(ms: MessageState, time: f32) -> bool {
+    if ms.center_active && time - ms.center_at <= MSG_CENTER_TIME {
+        return true
+    }
+    for i in 0..ms.lines.len() {
+        let .Some(l) = ms.lines.get_view(i) else {
+            continue
+        }
+        if time - l.at <= MSG_LINE_TIME {
+            return true
+        }
+    }
+    false
+}
+
+/// Draw the visible messages: sprint/bprint lines stacked top-left (newest at
+/// the bottom), then the centerprint block centred horizontally starting at
+/// 22% of the drawable height (scale 3.0, wrapped to the screen width). Each
+/// line gets a small translucent dark backing; text is white/light. `mesh` is a
+/// caller-owned scratch buffer. Call after the HUD, before the debug overlay.
+pub fn draw_messages(font_tex: u32, ms: MessageState, time: f32, screen_w: i32, screen_h: i32, mut mesh: Vec<f32>) needs { Gl } {
+    if !ms.any_visible(time) {
+        return
+    }
+    let sw = screen_w.to_f32()
+    let sh = screen_h.to_f32()
+    begin_2d_overlay()
+    // Sprint / bprint stack: top-left, oldest first, newest at the bottom.
+    let line_scale = MSG_LINE_SCALE
+    let line_h = 8.0 * line_scale + 6.0
+    let lx: f32 = 10.0
+    let ly: f32 = 12.0
+    for i in 0..ms.lines.len() {
+        let .Some(l) = ms.lines.get_view(i) else {
+            continue
+        }
+        if time - l.at > MSG_LINE_TIME {
+            continue
+        }
+        let txt = l.text.clone()
+        draw_message_line(font_tex, txt, lx, ly, line_scale, sw, sh, 1.0, 0.95, 0.8, mut mesh)
+        ly += line_h
+    }
+    // Centerprint: wrap to the drawable width at scale 3.0.
+    if ms.center_active && time - ms.center_at <= MSG_CENTER_TIME {
+        let cscale = MSG_CENTER_SCALE
+        let maxc = ((sw - 40.0) / (8.0 * cscale)).to_u64()
+        let wrapc = if maxc == 0 { 1 } else { maxc }
+        let clines: Vec<str> = []
+        for i in 0..ms.center_lines.len() {
+            let lraw = ms.center_lines[i].clone()
+            let w = wrap_line(lraw, wrapc)
+            for j in 0..w.len() {
+                clines.push(w[j].clone())
+            }
+        }
+        let ch = 8.0 * cscale + 10.0
+        let cy: f32 = sh * MSG_CENTER_YF
+        for i in 0..clines.len() {
+            let text = clines[i].clone()
+            let w = text_width(text, cscale)
+            let x = (sw - w) * 0.5
+            draw_message_line(font_tex, text, x, cy, cscale, sw, sh, 1.0, 1.0, 1.0, mut mesh)
+            cy += ch
+        }
+    }
+    end_2d_overlay()
+}
+
+/// One message line: translucent dark backing + coloured conchars text.
+priv fn draw_message_line(font_tex: u32, text: str, x: f32, y: f32, scale: f32, sw: f32, sh: f32, r: f32, g: f32, b: f32, mut mesh: Vec<f32>) needs { Gl } {
+    if text.len() == 0 || font_tex == 0 {
+        return
+    }
+    let w = text_width(text, scale)
+    let pad: f32 = 5.0
+    let bx0 = (x - pad) / sw * 2.0 - 1.0
+    let bx1 = (x + w + pad) / sw * 2.0 - 1.0
+    let by0 = 1.0 - (y - 2.0) / sh * 2.0
+    let by1 = 1.0 - (y + 8.0 * scale + 3.0) / sh * 2.0
+    draw_solid_quad(bx0, by1, bx1, by0, 0.0, 0.0, 0.0, 0.45)
+    mesh.clear()
+    append_text_2d_rgb(mut mesh, text, x, y, scale, sw, sh, r, g, b)
+    draw_textured_2d(font_tex, mesh.view_of())
+}
+
+//=============================================================================
+// Tests
+//=============================================================================
+
+priv fn mk_msg(kind: u8, text: str) -> ScreenMessage {
+    ScreenMessage { kind, text: text.clone() }
+}
+
+test "message_split_wrap" {
+    let a = split_message_lines("one line")
+    assert a.len() == 1 && a[0] == "one line"
+    let b = split_message_lines("first\nsecond line\n\nfourth ")
+    assert b.len() == 4 && b[0] == "first" && b[1] == "second line" && b[2].len() == 0 && b[3] == "fourth"
+    // Wrapping: fits -> unchanged; breaks at spaces; hard-cuts long words.
+    let w1 = wrap_line("short text", 20)
+    assert w1.len() == 1 && w1[0] == "short text"
+    let w2 = wrap_line("the quick brown fox jumps", 10)
+    assert w2.len() == 3 && w2[0] == "the quick" && w2[1] == "brown fox" && w2[2] == "jumps"
+    let w3 = wrap_line("abcdefghij", 4)
+    assert w3.len() == 3 && w3[0] == "abcd" && w3[1] == "efgh" && w3[2] == "ij"
+    let w4 = wrap_line("", 10)
+    assert w4.len() == 1 && w4[0].len() == 0
+    let w5 = wrap_message_lines("You got\nthe shotgun", 20)
+    assert w5.len() == 2 && w5[0] == "You got" && w5[1] == "the shotgun"
+    let w6 = wrap_message_lines("alpha beta gamma delta", 11)
+    assert w6.len() == 2 && w6[0] == "alpha beta" && w6[1] == "gamma delta"
+}
+
+test "message_consume_expire" {
+    let ms = MessageState.new()
+    assert !ms.any_visible(0.0)
+    // Centerprint (kind 2) + sprint (kind 1) + bprint (kind 0) + dprint (3).
+    // QC-style fragments: "You got the ", "shells", "\n" form one line; a
+    // trailing message without '\n' stays pending until completed.
+    let msgs: Vec<ScreenMessage> = []
+    msgs.push(mk_msg(2, "You got the shotgun\n"))
+    msgs.push(mk_msg(1, "You got the "))
+    msgs.push(mk_msg(1, "shells"))
+    msgs.push(mk_msg(1, "\nPicked up 2 shells\n"))
+    msgs.push(mk_msg(3, "debug line"))
+    ms.consume(msgs.view_of(), 10.0)
+    assert ms.received == 5
+    assert ms.center_active && ms.center_count == 1 && ms.center_lines.len() == 1 && ms.center_lines[0] == "You got the shotgun"
+    // Two completed sprint lines; dprint is not drawn; pending is empty.
+    assert ms.lines.len() == 2 && ms.lines[0].text == "You got the shells" && ms.lines[1].text == "Picked up 2 shells"
+    assert ms.line_count == 2 && ms.pending.len() == 0
+    // Unfinished fragment: not shown yet, completes with the next message.
+    let msgs_p: Vec<ScreenMessage> = []
+    msgs_p.push(mk_msg(1, "partial "))
+    ms.consume(msgs_p.view_of(), 10.2)
+    assert ms.lines.len() == 2 && ms.pending == "partial "
+    let msgs_q: Vec<ScreenMessage> = []
+    msgs_q.push(mk_msg(1, "line\n"))
+    ms.consume(msgs_q.view_of(), 10.3)
+    assert ms.lines.len() == 3 && ms.lines[2].text == "partial line" && ms.pending.len() == 0
+    assert ms.any_visible(10.5)
+    // At +2.4 s the centerprint (3 s) and all sprint lines (2.5 s) live; at
+    // 12.7 the 10.0 lines expired (+2.7 s) but the 10.3 one is still alive
+    // (+2.4 s); at 13.1 nothing is left.
+    ms.expire(12.4)
+    assert ms.center_active && ms.lines.len() == 3
+    ms.expire(12.7)
+    assert ms.center_active && ms.lines.len() == 1 && ms.lines[0].text == "partial line"
+    ms.expire(13.1)
+    assert !ms.center_active && ms.lines.len() == 0
+    assert !ms.any_visible(13.1)
+    // New centerprint replaces the old one; cap keeps the newest 4 sprint lines.
+    let msgs2: Vec<ScreenMessage> = []
+    msgs2.push(mk_msg(2, "first"))
+    ms.consume(msgs2.view_of(), 20.0)
+    let msgs3: Vec<ScreenMessage> = []
+    msgs3.push(mk_msg(2, "second"))
+    ms.consume(msgs3.view_of(), 21.0)
+    assert ms.center_lines[0] == "second"
+    let flood: Vec<ScreenMessage> = []
+    for i in 0..6u64 {
+        let t = "line "
+        t.push(std.text.show(i))
+        t.push("\n")
+        flood.push(mk_msg(1, t))
+    }
+    ms.consume(flood.view_of(), 25.0)
+    assert ms.lines.len() == MSG_MAX_LINES
+    assert ms.lines[0].text == "line 2" && ms.lines[3].text == "line 5"
+    // expire drops all old sprint lines beyond 2.5 s relative to their time.
+    ms.expire(28.0)
+    assert ms.lines.len() == 0
+    // clear() resets state.
+    ms.clear()
+    assert !ms.any_visible(28.0) && ms.center_lines.len() == 0
+}

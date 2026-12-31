@@ -204,6 +204,81 @@ pub fn append_text_centered(mut mesh: Vec<f32>, text: str, cx_center: f32, y: f3
     append_text_2d(mut mesh, text, x, y, scale, screen_w, screen_h)
 }
 
+/// Shared menu layout (draw + mouse hit-testing): item text scale 3.0 and
+/// row pitch `MENU_ITEM_SCALE*8 + 18` = 42 drawable px; first item row top at
+/// `sh * MENU_ITEMS_Y0F`.
+pub const MENU_ITEM_SCALE: f32 = 3.0
+pub const MENU_ITEM_STEP: f32 = 42.0
+pub const MENU_ITEMS_Y0F: f32 = 0.38
+
+/// Top pixel of menu row 0.
+pub fn menu_items_y0(sh: f32) -> f32 {
+    sh * MENU_ITEMS_Y0F
+}
+
+/// Hit rectangle of item `i` in drawable pixels: the centred label band
+/// (cx +- max(0.30*sw, 220px) so longer Options rows are covered) and one full
+/// row slot (row top - 8 .. top + 34).
+pub fn menu_item_hit(i: u64, sw: f32, sh: f32, mx: f32, my: f32) -> bool {
+    let y0 = menu_items_y0(sh) + i.to_f32() * MENU_ITEM_STEP - 8.0
+    let y1 = y0 + MENU_ITEM_STEP
+    let cx = sw * 0.5
+    let half = if sw * 0.30 > 220.0 { sw * 0.30 } else { 220.0 }
+    mx >= cx - half && mx <= cx + half && my >= y0 && my <= y1
+}
+
+/// Menu row under drawable pixel (mx, my) for menu `kind`, or .None.
+pub fn menu_hit_item(kind: u8, sw: f32, sh: f32, mx: f32, my: f32) -> Option<u64> {
+    let n = menu_count(kind)
+    for i in 0..n {
+        if menu_item_hit(i, sw, sh, mx, my) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// True when the mouse is over the left half of the drawable (Options
+/// sensitivity row: left half = -, right half = +).
+pub fn menu_click_left(mx: f32, sw: f32) -> bool {
+    mx < sw * 0.5
+}
+
+priv const CURSOR_GL_TRIANGLES: u32 = 0x0004
+
+priv fn cursor_v(px: f32, py: f32, sw: f32, sh: f32) needs { Gl } {
+    Gl.vertex2f(px / sw * 2.0 - 1.0, 1.0 - py / sh * 2.0)
+}
+
+/// Filled arrow pointer at pixel (ox, oy): head triangle (0,0)-(0,20)-(14,14)
+/// plus a short tail quad. `r,g,b,a` = colour; drawn over the 2D overlay.
+priv fn cursor_arrow(ox: f32, oy: f32, sw: f32, sh: f32, r: f32, g: f32, b: f32, a: f32) needs { Gl } {
+    Gl.color4f(r, g, b, a)
+    Gl.begin(CURSOR_GL_TRIANGLES)
+    cursor_v(ox, oy, sw, sh)
+    cursor_v(ox, oy + 20.0, sw, sh)
+    cursor_v(ox + 14.0, oy + 14.0, sw, sh)
+    // tail: (4,12) (6.5,19) (10.5,17.5) / (4,12) (10.5,17.5) (8,10.5)
+    cursor_v(ox + 4.0, oy + 12.0, sw, sh)
+    cursor_v(ox + 6.5, oy + 19.0, sw, sh)
+    cursor_v(ox + 10.5, oy + 17.5, sw, sh)
+    cursor_v(ox + 4.0, oy + 12.0, sw, sh)
+    cursor_v(ox + 10.5, oy + 17.5, sw, sh)
+    cursor_v(ox + 8.0, oy + 10.5, sw, sh)
+    Gl.end()
+    Gl.color4f(1.0, 1.0, 1.0, 1.0)
+}
+
+/// Draw the mouse pointer at drawable pixel (mx, my): white arrow with a dark
+/// outline offset by (1.5, 1.5). Menus and the console show it (the play view
+/// captures the mouse in relative mode and hides it).
+pub fn draw_cursor(mx: f32, my: f32, sw: f32, sh: f32) needs { Gl } {
+    begin_2d_overlay()
+    cursor_arrow(mx + 1.5, my + 1.5, sw, sh, 0.0, 0.0, 0.0, 0.85)
+    cursor_arrow(mx, my, sw, sh, 1.0, 1.0, 1.0, 1.0)
+    end_2d_overlay()
+}
+
 /// Draw menu `kind` overlay (dim backdrop, highlighted selection bar,
 /// "BloodQuake" title, subtitle, items, controls hints). `font_tex` is the
 /// conchars RGBA texture (0 -> bars only); `screen_w/h` is the GL drawable
@@ -216,11 +291,11 @@ pub fn draw_menu(font_tex: u32, kind: u8, selected: u64, screen_w: i32, screen_h
     draw_solid_quad(-1.0, -1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.55)
 
     let title_scale: f32 = 4.0
-    let item_scale: f32 = 3.0
+    let item_scale: f32 = MENU_ITEM_SCALE
     let hint_scale: f32 = 2.0
     let title_y = sh * 0.16
-    let items_y0 = sh * 0.38
-    let item_step = item_scale * 8.0 + 18.0
+    let items_y0 = menu_items_y0(sh)
+    let item_step = MENU_ITEM_STEP
     let count = menu_count(kind)
     let sel_y = items_y0 + selected.to_f32() * item_step
     let half_w = sw * 0.18
@@ -242,7 +317,7 @@ pub fn draw_menu(font_tex: u32, kind: u8, selected: u64, screen_w: i32, screen_h
             append_text_centered(mut mesh, "WASD move   Mouse look   Space jump   LMB fire   Shift run", cx, sh - 100.0, hint_scale, sw, sh)
             append_text_centered(mut mesh, "Esc resume   Enter choose   F5 save   F9 load   F11 fullscreen", cx, sh - 70.0, hint_scale, sw, sh)
         } else if kind == MENU_MAIN {
-            append_text_centered(mut mesh, "Up/Down select   Enter choose   F11 fullscreen", cx, sh - 80.0, hint_scale, sw, sh)
+            append_text_centered(mut mesh, "Up/Down or mouse   Enter/click   F11 fullscreen", cx, sh - 80.0, hint_scale, sw, sh)
         } else if kind == MENU_OPTIONS {
             append_text_centered(mut mesh, "Up/Down select   Left/Right adjust   Esc back", cx, sh - 80.0, hint_scale, sw, sh)
         } else {
@@ -272,8 +347,42 @@ test "menu_math" {
     assert menu_row_label(MENU_MAIN, 1, 0.5, true).eq("Options")
     assert menu_move(0, -1, 8) == 7 && menu_move(7, 1, 8) == 0 && menu_move(1, 1, 8) == 2
     assert menu_move(0, -1, 4) == 3 && menu_move(3, 1, 4) == 0
+    // Mouse hit-testing shares the draw layout: rows at sh*0.38 + i*42 px,
+    // centred band cx +- max(0.30*sw, 220).
+    let (sw, sh): (f32, f32) = (1024.0, 768.0)
+    let y0 = menu_items_y0(sh)
+    assert y0 > 291.0 && y0 < 293.0
+    assert menu_item_hit(0, sw, sh, 512.0, y0 + 12.0)
+    assert !menu_item_hit(0, sw, sh, 512.0, y0 + 50.0)
+    // Row 1 centre (y0+42+12) hits item 1; far left misses the band.
+    assert menu_hit_item(MENU_MAIN, sw, sh, 512.0, y0 + 54.0) is .Some(1)
+    assert menu_hit_item(MENU_MAIN, sw, sh, 512.0, y0 - 20.0).is_none()
+    assert menu_hit_item(MENU_MAIN, sw, sh, 40.0, y0 + 12.0).is_none()
+    // Last pause item (7) and the options rows hit correctly.
+    assert menu_hit_item(MENU_PAUSE, sw, sh, 512.0, y0 + 7.0 * 42.0 + 10.0) is .Some(7)
+    assert menu_hit_item(MENU_PAUSE, sw, sh, 512.0, y0 + 8.0 * 42.0 + 10.0).is_none()
+    assert menu_hit_item(MENU_OPTIONS, sw, sh, 512.0, y0 + 3.0 * 42.0 + 10.0) is .Some(3)
+    // Left/right half for the sensitivity row.
+    assert menu_click_left(200.0, sw) && !menu_click_left(800.0, sw) && !menu_click_left(512.0, sw)
     assert menu_move(0, 1, 3) == 1 && menu_move(2, 1, 3) == 0
     assert menu_move(0, -1, 4) == 3 && menu_move(3, 1, 4) == 0
+    // Mouse hit-testing shares the draw layout: rows at sh*0.38 + i*42 px,
+    // centred band cx +- max(0.30*sw, 220).
+    let (sw, sh): (f32, f32) = (1024.0, 768.0)
+    let y0 = menu_items_y0(sh)
+    assert y0 > 291.0 && y0 < 293.0
+    assert menu_item_hit(0, sw, sh, 512.0, y0 + 12.0)
+    assert !menu_item_hit(0, sw, sh, 512.0, y0 + 50.0)
+    // Row 1 centre (y0+42+12) hits item 1; far left misses the band.
+    assert menu_hit_item(MENU_MAIN, sw, sh, 512.0, y0 + 54.0) is .Some(1)
+    assert menu_hit_item(MENU_MAIN, sw, sh, 512.0, y0 - 20.0).is_none()
+    assert menu_hit_item(MENU_MAIN, sw, sh, 40.0, y0 + 12.0).is_none()
+    // Last pause item (7) and the options rows hit correctly.
+    assert menu_hit_item(MENU_PAUSE, sw, sh, 512.0, y0 + 7.0 * 42.0 + 10.0) is .Some(7)
+    assert menu_hit_item(MENU_PAUSE, sw, sh, 512.0, y0 + 8.0 * 42.0 + 10.0).is_none()
+    assert menu_hit_item(MENU_OPTIONS, sw, sh, 512.0, y0 + 3.0 * 42.0 + 10.0) is .Some(3)
+    // Left/right half for the sensitivity row.
+    assert menu_click_left(200.0, sw) && !menu_click_left(800.0, sw) && !menu_click_left(512.0, sw)
     assert text_width("AB", 3.0) == 48.0
     let mesh = Vec.new<f32>()
     append_text_2d(mut mesh, "AB", 0.0, 0.0, 2.0, 1024.0, 768.0)

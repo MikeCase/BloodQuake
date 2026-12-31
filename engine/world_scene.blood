@@ -38,6 +38,32 @@ pub struct DrawBatch {
     pub mesh: Vec<f32>
 }
 
+/// One lit world/brush batch: base texture + lightmap atlas texture (0 = no
+/// lightmap, unit 1 left off) + world-vertex mesh (`WVERTEX_FLOATS` per vertex:
+/// x,y,z, u0,v0 base uv, u1,v1 lightmap atlas uv, r,g,b colour). Drawn with
+/// `draw_lit_mesh` (two GL texture units).
+pub struct LitBatch {
+    pub texture: u32
+    pub lightmap: u32
+    pub mesh: Vec<f32>
+}
+
+/// Sky surface batch (WorldBatch kind 1): world-space triangle positions only
+/// (x,y,z per vertex); the sky UV is derived per frame from the view direction
+/// (gl_warp.c EmitSkyPolys) so the cloud layers scroll with realtime.
+pub struct SkyBatch {
+    pub pos: Vec<f32>
+}
+
+/// Turbulent surface batch (WorldBatch kind 2: water/lava/slime): triangles
+/// subdivided to <= TURB_SUBDIV units like GL_SubdivideSurface, each vertex
+/// x,y,z, os,ot (pos + texture coords in texels). UVs are warped per frame by
+/// `draw_turb` (gl_warp.c EmitWaterPolys).
+pub struct TurbBatch {
+    pub texture: u32
+    pub verts: Vec<f32>
+}
+
 /// Camera-facing sprite quad: GL texture name, world origin, and the frame
 /// rect offsets from gl_model.c Mod_LoadSpriteFrame (`down = origin[1] - h`,
 /// `up = origin[1]`, `left = origin[0]`, `right = w + origin[0]`).
@@ -63,13 +89,20 @@ pub struct DrawBatch {
     pub angles: [f32; 3]
 }
 
-/// GL-ready scene: draw batches (world submodel 0 + alias entities), brush
-/// submodel meshes + instances, sprite billboards, GL texture names to free,
-/// and the camera spawn.
+/// GL-ready scene: lit world batches (submodel 0), sky + turb batches, the
+/// lightmap atlas set (faces + atlases + lightstyles), brush submodel meshes +
+/// instances, static alias batches (free-fly viewer only), sprite billboards,
+/// every GL texture to free, and the camera spawn.
 pub struct Scene {
-    pub batches: Vec<DrawBatch>
-    pub brush_meshes: Vec<Vec<DrawBatch>>
+    pub batches: Vec<LitBatch>
+    pub sky: Vec<SkyBatch>
+    pub turb: Vec<TurbBatch>
+    pub sky_solid: u32
+    pub sky_alpha: u32
+    pub lightmaps: LightmapSet
+    pub brush_meshes: Vec<Vec<LitBatch>>
     pub brush_instances: Vec<BrushInstance>
+    pub entities: Vec<DrawBatch>
     pub sprites: Vec<SpriteBillboard>
     pub texture_ids: Vec<u32>
     pub spawn: Spawn
@@ -102,6 +135,11 @@ pub struct WorldStats {
     pub entity_skipped_nomodel: u64
     pub entity_skipped_unknown: u64
     pub entity_warnings: u64
+    pub lightmap_faces: u64
+    pub lightmap_atlases: u64
+    pub lightmap_texels: u64
+    pub sky_batches: u64
+    pub turb_batches: u64
 }
 
 /// Load-time failures that are not q1fs errors.
@@ -279,7 +317,7 @@ pub fn load_packs(mut fs: q1fs.Fs, target: str) -> u64 needs { std.sys.Fs } fail
 /// Working state while turning entities into draw batches, brush instances
 /// and billboards. The model registry itself is `q1fs.ModelStore`.
 priv struct EntityLoader {
-    batches: Vec<DrawBatch>
+    entities: Vec<DrawBatch>
     brush_instances: Vec<BrushInstance>
     sprites: Vec<SpriteBillboard>
     texture_ids: Vec<u32>
@@ -319,24 +357,368 @@ priv fn brush_angles_consumed(classname: str) -> bool {
     classname.starts_with("trigger_")
 }
 
-/// Convert q1fs WorldBatch lists (u8 light colour) into interleaved f32
-/// DrawBatches using the already-uploaded texture id table.
-priv fn convert_world_batches(batches: [q1fs.WorldBatch], texture_ids: [u32]) -> (Vec<DrawBatch>, u64) {
-    let out: Vec<DrawBatch> = Vec.with_capacity(batches.len())
+/// Turbulent surface subdivision size in Quake units (gl_subdivide_size 64).
+pub const TURB_SUBDIV: f32 = 64.0
+/// TURBSCALE = 256 / (2*pi) from gl_warp.c.
+pub const TURB_SCALE: f32 = 40.743665
+
+// GL state used by the sky pass (render.blood keeps its own private copies).
+priv const WS_GL_BLEND: u32 = 0x0BE2
+priv const WS_GL_SRC_ALPHA: u32 = 0x0302
+priv const WS_GL_ONE_MINUS_SRC_ALPHA: u32 = 0x0303
+
+/// turbsin[] (gl_warp_sin.h): 8*sin(2*pi*(idx & 255)/256).
+pub fn turb_sin_idx(idx: i64) -> f32 {
+    let k = (idx & 255).to_f32()
+    let (s, _) = std.f32.sin_cos(6.283185307 * k / 256.0)
+    s * 8.0
+}
+
+/// One turbulent vertex: x,y,z + texel texture coords (os, ot) from the
+/// base uv scaled by the texture dimensions.
+priv fn turb_vert(v: q1fs.WorldVertex, tw: f32, th: f32) -> [f32; 5] {
+    [v.x, v.y, v.z, v.u * tw, v.v * th]
+}
+
+priv fn turb_edge2(a: [f32; 5], b: [f32; 5]) -> f32 {
+    let dx = a[0] - b[0]
+    let dy = a[1] - b[1]
+    let dz = a[2] - b[2]
+    dx * dx + dy * dy + dz * dz
+}
+
+priv fn turb_mid(a: [f32; 5], b: [f32; 5]) -> [f32; 5] {
+    [
+        (a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5, (a[2] + b[2]) * 0.5,
+        (a[3] + b[3]) * 0.5, (a[4] + b[4]) * 0.5,
+    ]
+}
+
+/// Subdivide one turb triangle until its longest edge is <= TURB_SUBDIV or
+/// `depth` hits 4 (GL_SubdivideSurface splits on a 64-unit grid; a 4-way
+/// midpoint split gives the same vertex density for the per-vertex UV warp).
+priv fn turb_subdivide(a: [f32; 5], b: [f32; 5], c: [f32; 5], depth: u64, mut out: Vec<f32>) {
+    let e2 = TURB_SUBDIV * TURB_SUBDIV
+    let mut_len = turb_edge2(a, b)
+    if turb_edge2(b, c) > mut_len {
+        mut_len = turb_edge2(b, c)
+    }
+    if turb_edge2(c, a) > mut_len {
+        mut_len = turb_edge2(c, a)
+    }
+    if mut_len > e2 && depth < 4 {
+        let ab = turb_mid(a, b)
+        let bc = turb_mid(b, c)
+        let ca = turb_mid(c, a)
+        turb_subdivide(a, ab, ca, depth + 1, mut out)
+        turb_subdivide(ab, b, bc, depth + 1, mut out)
+        turb_subdivide(ca, bc, c, depth + 1, mut out)
+        turb_subdivide(ab, bc, ca, depth + 1, mut out)
+        return
+    }
+    out.push(a[0])
+    out.push(a[1])
+    out.push(a[2])
+    out.push(a[3])
+    out.push(a[4])
+    out.push(b[0])
+    out.push(b[1])
+    out.push(b[2])
+    out.push(b[3])
+    out.push(b[4])
+    out.push(c[0])
+    out.push(c[1])
+    out.push(c[2])
+    out.push(c[3])
+    out.push(c[4])
+}
+
+/// Convert q1fs WorldBatch lists into engine draw batches:
+///   kind 0 -> LitBatch per lightmap atlas (10-float world vertices with base
+///             uv + atlas lightmap uv; vertices with lm == 0xFFFFFFFF get the
+///             white texel). A batch whose faces span several atlases is split
+///             into one LitBatch per atlas.
+///   kind 1 -> SkyBatch (positions only; appended to `sky`).
+///   kind 2 -> TurbBatch (subdivided, texel UVs; appended to `turb`).
+/// Returns (lit batches, vertex count).
+priv fn convert_world_batches(batches: [q1fs.WorldBatch], texture_ids: [u32], lms: LightmapSet, world_textures: [q1fs.WorldTexture], mut sky: Vec<SkyBatch>, mut turb: Vec<TurbBatch>) -> (Vec<LitBatch>, u64) {
+    let out: Vec<LitBatch> = Vec.with_capacity(batches.len())
     let total_verts: u64 = 0
+    let n_slots = if lms.atlases.len() == 0 { 1 } else { lms.atlases.len() }
     for bi in 0..batches.len() {
         let tex_index = batches[bi].texture
         let tid: u32 = if tex_index < texture_ids.len() { texture_ids[tex_index] } else { 0 }
+        let kind = batches[bi].kind
         let vs = batches[bi].vertices.view_of()
-        let mesh: Vec<f32> = Vec.with_capacity(vs.len() * VERTEX_FLOATS)
+        if kind == 1 {
+            let pos: Vec<f32> = Vec.with_capacity(vs.len() * 3)
+            for vi in 0..vs.len() {
+                let v = vs[vi]
+                pos.push(v.x)
+                pos.push(v.y)
+                pos.push(v.z)
+            }
+            if pos.len() > 0 {
+                sky.push(SkyBatch { pos })
+            }
+            continue
+        }
+        if kind == 2 {
+            let tw: f32 = if tex_index < world_textures.len() { world_textures[tex_index].width.to_f32() } else { 64.0 }
+            let th: f32 = if tex_index < world_textures.len() { world_textures[tex_index].height.to_f32() } else { 64.0 }
+            let verts: Vec<f32> = Vec.with_capacity(vs.len() * 5)
+            let i: u64 = 0
+            while i + 2 < vs.len() {
+                turb_subdivide(turb_vert(vs[i], tw, th), turb_vert(vs[i + 1], tw, th), turb_vert(vs[i + 2], tw, th), 0, mut verts)
+                i += 3
+            }
+            if verts.len() > 0 {
+                turb.push(TurbBatch { texture: tid, verts })
+            }
+            continue
+        }
+        let meshes: Vec<Vec<f32>> = Vec.with_capacity(n_slots)
+        for _ in 0..n_slots {
+            meshes.push(Vec.with_capacity(if n_slots == 1 { vs.len() * WVERTEX_FLOATS } else { 64 }))
+        }
         for vi in 0..vs.len() {
             let v = vs[vi]
-            push_vertex(mut mesh, v.x, v.y, v.z, v.u, v.v, v.r.to_f32() / 255.0, v.g.to_f32() / 255.0, v.b.to_f32() / 255.0)
+            let uv = lms.face_uv(v.lm, v.lu, v.lv)
+            let slot: u64 = if uv.0 < n_slots { uv.0 } else { 0 }
+            push_wvertex(mut meshes[slot], v.x, v.y, v.z, v.u, v.v, uv.1, uv.2, v.r.to_f32() / 255.0, v.g.to_f32() / 255.0, v.b.to_f32() / 255.0)
         }
         total_verts += vs.len()
-        out.push(DrawBatch { texture: tid, mesh })
+        for a in 0..meshes.len() {
+            if meshes[a].len() > 0 {
+                out.push(LitBatch { texture: tid, lightmap: lms.atlas_tex(a), mesh: meshes[a].clone() })
+            }
+        }
     }
     (out, total_verts)
+}
+
+/// Build the two 128x128 sky layers from the q1fs sky texture (R_InitSky,
+/// gl_warp.c:1034-1095): the texture is 256x128; the RIGHT half is the solid
+/// sky layer, the LEFT half the cloud/alpha layer whose palette index 0 pixels
+/// (expanded to RGB 0,0,0) become transparent (rgb = average of the layer,
+/// alpha 0). Returns (solid_tex, alpha_tex), (0, 0) if not 256x128.
+priv fn build_sky_textures(tex: q1fs.WorldTexture) -> (u32, u32) needs { Gl } {
+    if tex.width != 256 || tex.height != 128 || tex.rgb.len() < 256 * 128 * 3 {
+        return (0, 0)
+    }
+    let rgb = tex.rgb.view_of()
+    let solid: Vec<u8> = Vec.with_capacity(128 * 128 * 4)
+    let alpha: Vec<u8> = Vec.with_capacity(128 * 128 * 4)
+    for y in 0..128u64 {
+        for x in 0..128u64 {
+            let i = (y * 256 + x + 128) * 3
+            solid.push(rgb[i])
+            solid.push(rgb[i + 1])
+            solid.push(rgb[i + 2])
+            solid.push(255)
+        }
+    }
+    // Average colour of the cloud layer for the transparent texels (R_InitSky).
+    let ar: u64 = 0
+    let ag: u64 = 0
+    let ab: u64 = 0
+    for y in 0..128u64 {
+        for x in 0..128u64 {
+            let i = (y * 256 + x) * 3
+            ar += rgb[i].to_u64()
+            ag += rgb[i + 1].to_u64()
+            ab += rgb[i + 2].to_u64()
+        }
+    }
+    let n: u64 = 128 * 128
+    let avr = (ar / n).to_u8()
+    let avg = (ag / n).to_u8()
+    let avb = (ab / n).to_u8()
+    for y in 0..128u64 {
+        for x in 0..128u64 {
+            let i = (y * 256 + x) * 3
+            let r = rgb[i]
+            let g = rgb[i + 1]
+            let b = rgb[i + 2]
+            if r == 0 && g == 0 && b == 0 {
+                alpha.push(avr)
+                alpha.push(avg)
+                alpha.push(avb)
+                alpha.push(0)
+            } else {
+                alpha.push(r)
+                alpha.push(g)
+                alpha.push(b)
+                alpha.push(255)
+            }
+        }
+    }
+    let s = upload_texture_rgba_repeat(128, 128, solid.view_of())
+    let a = upload_texture_rgba_repeat(128, 128, alpha.view_of())
+    (s, a)
+}
+
+/// EmitSkyPolys speedscale: `(int)(realtime*k) & ~127` subtracted from the
+/// raw value (gl_rsurf.c:366-377): keeps the fractional part, wraps at 128.
+pub fn sky_speedscale(v: f32) -> f32 {
+    let iv = v.to_i64()
+    let base = (iv / 128) * 128
+    v - base.to_f32()
+}
+
+/// Fill `mesh` (8-float layout, white colour) with one sky batch's triangles
+/// and direction-mapped UVs: dir = v - camera; dir.z *= 3; len = |dir|;
+/// s = (speedscale + dir.x*378/len)/128, t = (speedscale + dir.y*378/len)/128
+/// (gl_warp.c EmitSkyPolys: 6*63 = 378, 1/128).
+priv fn sky_fill_mesh(mut mesh: Vec<f32>, b: SkyBatch, camera: Camera, speedscale: f32) {
+    mesh.clear()
+    let pos = b.pos.view_of()
+    let n = pos.len() / 3
+    for i in 0..n {
+        let vx = pos[i * 3]
+        let vy = pos[i * 3 + 1]
+        let vz = pos[i * 3 + 2]
+        let dx = vx - camera.x
+        let dy = vy - camera.y
+        let dz = (vz - camera.z) * 3.0
+        let len = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+        let s: f32 = 0.0
+        let t: f32 = 0.0
+        if len > 0.001 {
+            let k = 378.0 / len
+            s = (speedscale + dx * k) * (1.0 / 128.0)
+            t = (speedscale + dy * k) * (1.0 / 128.0)
+        }
+        push_vertex(mut mesh, vx, vy, vz, s, t, 1.0, 1.0, 1.0)
+    }
+}
+
+/// Draw the sky: solid layer first (speedscale = realtime*8 wrapped at 128),
+/// then the alpha cloud layer over it with alpha blending (realtime*16), per
+/// R_DrawSequentialPoly's SURF_DRAWSKY branch (gl_rsurf.c:510-525).
+pub fn draw_sky(solid: u32, alpha: u32, batches: [SkyBatch], camera: Camera, realtime: f32) needs { Gl } {
+    if solid == 0 || batches.len() == 0 {
+        return
+    }
+    let mesh = Vec.with_capacity(1024)
+    let ss = sky_speedscale(realtime * 8.0)
+    for bi in 0..batches.len() {
+        sky_fill_mesh(mut mesh, batches[bi], camera, ss)
+        draw_textured_mesh(solid, mesh.view_of())
+    }
+    if alpha != 0 {
+        let sa = sky_speedscale(realtime * 16.0)
+        Gl.enable(WS_GL_BLEND)
+        Gl.blend_func(WS_GL_SRC_ALPHA, WS_GL_ONE_MINUS_SRC_ALPHA)
+        for bi in 0..batches.len() {
+            sky_fill_mesh(mut mesh, batches[bi], camera, sa)
+            draw_textured_mesh(alpha, mesh.view_of())
+        }
+        Gl.disable(WS_GL_BLEND)
+    }
+}
+
+/// Draw turbulent surfaces (water/lava/teleporters): per vertex
+/// `is = (int)((ot*0.125 + realtime) * TURBSCALE)`;
+/// `s = (os + 8*sin(2*pi*(is & 255)/256)) / 64`, and `t` swapping os/ot
+/// (gl_warp.c EmitWaterPolys:210-214).
+pub fn draw_turb(batches: [TurbBatch], realtime: f32) needs { Gl } {
+    if batches.len() == 0 {
+        return
+    }
+    let mesh = Vec.with_capacity(4096)
+    for bi in 0..batches.len() {
+        let b = batches[bi]
+        mesh.clear()
+        let vs = b.verts.view_of()
+        let n = vs.len() / 5
+        for i in 0..n {
+            let os = vs[i * 5 + 3]
+            let ot = vs[i * 5 + 4]
+            let is = ((ot * 0.125 + realtime) * TURB_SCALE).to_i64()
+            let it = ((os * 0.125 + realtime) * TURB_SCALE).to_i64()
+            let s = (os + turb_sin_idx(is)) * (1.0 / 64.0)
+            let t = (ot + turb_sin_idx(it)) * (1.0 / 64.0)
+            push_vertex(mut mesh, vs[i * 5], vs[i * 5 + 1], vs[i * 5 + 2], s, t, 1.0, 1.0, 1.0)
+        }
+        draw_textured_mesh(b.texture, mesh.view_of())
+    }
+}
+
+priv fn flat_centroid(flat: [f32], stride: u64) -> (f32, f32, f32) {
+    let n = flat.len() / stride
+    if n == 0 {
+        return (0.0, 0.0, 0.0)
+    }
+    let sx: f32 = 0.0
+    let sy: f32 = 0.0
+    let sz: f32 = 0.0
+    for i in 0..n {
+        sx += flat[i * stride]
+        sy += flat[i * stride + 1]
+        sz += flat[i * stride + 2]
+    }
+    let nf = n.to_f32()
+    (sx / nf, sy / nf, sz / nf)
+}
+
+/// Average position of the first sky batch (debug: where sky geometry sits).
+pub fn sky_centroid(batches: Vec<SkyBatch>) -> Option<(f32, f32, f32)> {
+    let .Some(b) = batches.get_view(0) else {
+        return .None
+    }
+    .Some(flat_centroid(b.pos.view_of(), 3))
+}
+
+/// Bounding box (min x,y,z, max x,y,z) of the first sky batch (debug: where
+/// sky geometry sits so test views can aim at it).
+pub fn sky_bounds(batches: Vec<SkyBatch>) -> Option<(f32, f32, f32, f32, f32, f32)> {
+    let .Some(b) = batches.get_view(0) else {
+        return .None
+    }
+    let pos = b.pos.view_of()
+    let n = pos.len() / 3
+    if n == 0 {
+        return .None
+    }
+    let minx: f32 = pos[0]
+    let miny: f32 = pos[1]
+    let minz: f32 = pos[2]
+    let maxx: f32 = pos[0]
+    let maxy: f32 = pos[1]
+    let maxz: f32 = pos[2]
+    for i in 0..n {
+        let x = pos[i * 3]
+        let y = pos[i * 3 + 1]
+        let z = pos[i * 3 + 2]
+        if x < minx { minx = x }
+        if y < miny { miny = y }
+        if z < minz { minz = z }
+        if x > maxx { maxx = x }
+        if y > maxy { maxy = y }
+        if z > maxz { maxz = z }
+    }
+    .Some((minx, miny, minz, maxx, maxy, maxz))
+}
+
+/// Average position of the first turbulent batch (debug: where water sits).
+pub fn turb_centroid(batches: Vec<TurbBatch>) -> Option<(f32, f32, f32)> {
+    let .Some(b) = batches.get_view(0) else {
+        return .None
+    }
+    .Some(flat_centroid(b.verts.view_of(), 5))
+}
+
+/// Draw the whole world: lit batches (multitexture: base x lightmap atlas),
+/// then sky layers, then turbulent surfaces. `realtime` drives the sky scroll
+/// and water warp (`snap.time` in play; elapsed seconds in the free-fly viewer).
+pub fn draw_world_scene(scene: Scene, camera: Camera, realtime: f32) needs { Gl } {
+    let nb = scene.batches.len()
+    for bi in 0..nb {
+        draw_lit_mesh(scene.batches[bi].texture, scene.batches[bi].lightmap, scene.batches[bi].mesh.view_of())
+    }
+    draw_sky(scene.sky_solid, scene.sky_alpha, scene.sky.view_of(), camera, realtime)
+    draw_turb(scene.turb.view_of(), realtime)
 }
 
 /// Upload (or reuse) the RGB texture for skin `skin_req` of the alias model
@@ -364,7 +746,7 @@ priv fn mdl_texture(mut loader: EntityLoader, store: q1fs.ModelStore, id: q1fs.M
         return 0
     }
     let rgb = expand_rgb(palette, pixels)
-    let tex = upload_texture(w, h, rgb.view_of())
+    let tex = upload_texture_linear_mips(w, h, rgb.view_of())
     if tex == 0 {
         loader.warnings += 1
         return 0
@@ -396,7 +778,7 @@ priv fn sprite_texture(mut loader: EntityLoader, store: q1fs.ModelStore, id: q1f
     }
     let (w32, h32) = dims
     let rgba = expand_rgba(palette, pixels)
-    let tex = upload_texture_rgba(w32.to_u64(), h32.to_u64(), rgba.view_of())
+    let tex = upload_texture_rgba_linear(w32.to_u64(), h32.to_u64(), rgba.view_of())
     if tex == 0 {
         loader.warnings += 1
         return 0
@@ -459,7 +841,7 @@ priv fn append_entities(mut loader: EntityLoader, mut fs: q1fs.Fs, mut store: q1
                 let tris = mesh.len() / VERTEX_FLOATS / 3
                 loader.entity_triangles += tris
                 loader.entity_vertices += tris * 3
-                loader.batches.push(DrawBatch { texture: tex, mesh })
+                loader.entities.push(DrawBatch { texture: tex, mesh })
                 note_model(mut loader, id.to_u64())
                 loader.entity_alias += 1
             }
@@ -521,7 +903,7 @@ priv fn append_entities(mut loader: EntityLoader, mut fs: q1fs.Fs, mut store: q1
 /// submodel's map-space batches, restore. Mirrors R_DrawBrushModel +
 /// R_RotateForEntity; shared submodel meshes mean dynamic entities only update
 /// their BrushInstance origin/angles.
-pub fn draw_brushes(instances: [BrushInstance], meshes: [Vec<DrawBatch>]) needs { Gl } {
+pub fn draw_brushes(instances: [BrushInstance], meshes: [Vec<LitBatch>]) needs { Gl } {
     for i in 0..instances.len() {
         let inst = instances[i]
         let sm = inst.submodel.to_u64()
@@ -539,7 +921,7 @@ pub fn draw_brushes(instances: [BrushInstance], meshes: [Vec<DrawBatch>]) needs 
         Gl.rotatef(inst.angles[0], 0.0, 1.0, 0.0)
         Gl.rotatef(inst.angles[2], 1.0, 0.0, 0.0)
         for bi in 0..sub_count {
-            draw_textured_mesh(meshes[sm][bi].texture, meshes[sm][bi].mesh.view_of())
+            draw_lit_mesh(meshes[sm][bi].texture, meshes[sm][bi].lightmap, meshes[sm][bi].mesh.view_of())
         }
         Gl.pop_matrix()
     }
@@ -606,12 +988,55 @@ priv fn load_map_geometry(target: str, map_file: str, with_entities: bool) -> (S
 
     let world = q1fs.build_world(bsp, palette)
     let tex_count = world.textures.len()
-    let texture_ids: Vec<u32> = Vec.with_capacity(tex_count + 32)
+    let texture_ids: Vec<u32> = Vec.with_capacity(tex_count + 64)
     for ti in 0..tex_count {
         let w = world.textures[ti].width
         let h = world.textures[ti].height
-        let rgb = world.textures[ti].rgb.view_of()
-        texture_ids.push(upload_texture(w, h, rgb))
+        let tex = if world.textures[ti].mips.len() > 0 {
+            upload_texture_mips(w, h, world.textures[ti].mips.view_of())
+        } else {
+            upload_texture(w, h, world.textures[ti].rgb.view_of())
+        }
+        texture_ids.push(tex)
+    }
+
+    // Lightmap atlas set: pack every face lightmap (1-texel gutter), fill with
+    // the default lightstyle value (264 = normal 'm' light) and upload the
+    // GL_LUMINANCE atlas textures.
+    let lms = lm_build_set(world.lightmaps.view_of())
+    lms.fill()
+    lms.upload()
+    for ai in 0..lms.atlases.len() {
+        let at = lms.atlas_tex(ai)
+        if at != 0 {
+            texture_ids.push(at)
+        }
+    }
+
+    // Sky layers: the texture of the first kind-1 (SURF_DRAWSKY) batch, split
+    // into solid (right half) + alpha cloud (left half) 128x128 RGBA textures.
+    let sky_index: Option<u64> = .None
+    for bi in 0..world.batches.len() {
+        if world.batches[bi].kind == 1 {
+            if sky_index is .None {
+                sky_index = .Some(world.batches[bi].texture)
+            }
+        }
+    }
+    let sky_solid: u32 = 0
+    let sky_alpha: u32 = 0
+    if sky_index is .Some(si) {
+        if si < world.textures.len() {
+            let st = build_sky_textures(world.textures[si])
+            sky_solid = st.0
+            sky_alpha = st.1
+            if sky_solid != 0 {
+                texture_ids.push(sky_solid)
+            }
+            if sky_alpha != 0 {
+                texture_ids.push(sky_alpha)
+            }
+        }
     }
 
     // Static world = submodel 0's face range (the world model). World.batches
@@ -623,18 +1048,20 @@ priv fn load_map_geometry(target: str, map_file: str, with_entities: bool) -> (S
     } else {
         world.batches.view_of()
     }
-    let converted = convert_world_batches(world_src, texture_ids.view_of())
+    let sky: Vec<SkyBatch> = Vec.with_capacity(4)
+    let turb: Vec<TurbBatch> = Vec.with_capacity(8)
+    let converted = convert_world_batches(world_src, texture_ids.view_of(), lms, world.textures.view_of(), mut sky, mut turb)
     let batches = converted.0
     let total_verts = converted.1
 
     // Per-submodel brush meshes (map coordinates); index = submodel number.
     // Submodel 0 is the world already in `batches`, so its slot stays empty.
-    let brush_meshes: Vec<Vec<DrawBatch>> = Vec.with_capacity(world.submodels.len())
+    let brush_meshes: Vec<Vec<LitBatch>> = Vec.with_capacity(world.submodels.len())
     for si in 0..world.submodels.len() {
         if si == 0 {
-            brush_meshes.push(Vec.new<DrawBatch>())
+            brush_meshes.push(Vec.new<LitBatch>())
         } else {
-            let conv = convert_world_batches(world.submodels[si].batches.view_of(), texture_ids.view_of())
+            let conv = convert_world_batches(world.submodels[si].batches.view_of(), texture_ids.view_of(), lms, world.textures.view_of(), mut sky, mut turb)
             brush_meshes.push(conv.0)
         }
     }
@@ -642,7 +1069,7 @@ priv fn load_map_geometry(target: str, map_file: str, with_entities: bool) -> (S
     let entities = if with_entities { parse_entities(bsp.entities) } else { Vec.new<Entity>() }
     let entity_count = entities.len()
     let loader = EntityLoader {
-        batches
+        entities: Vec.new<DrawBatch>()
         brush_instances: Vec.with_capacity(64)
         sprites: Vec.with_capacity(16)
         texture_ids
@@ -670,7 +1097,7 @@ priv fn load_map_geometry(target: str, map_file: str, with_entities: bool) -> (S
         bsp_textures: bsp.textures.len()
         bsp_entity_bytes: bsp.entities.len()
         textures: tex_count
-        batches: loader.batches.len()
+        batches: batches.len() + loader.entities.len()
         vertices: total_verts + loader.entity_vertices
         triangles: total_verts / 3 + loader.entity_triangles
         brush_submodels: submodel_count
@@ -686,11 +1113,22 @@ priv fn load_map_geometry(target: str, map_file: str, with_entities: bool) -> (S
         entity_skipped_nomodel: loader.skipped_nomodel
         entity_skipped_unknown: loader.skipped_unknown
         entity_warnings: loader.warnings
+        lightmap_faces: lms.faces.len()
+        lightmap_atlases: lms.atlases.len()
+        lightmap_texels: lms.total_texels
+        sky_batches: sky.len()
+        turb_batches: turb.len()
     }
     let scene = Scene {
-        batches: loader.batches
+        batches
+        sky
+        turb
+        sky_solid
+        sky_alpha
+        lightmaps: lms
         brush_meshes
         brush_instances: loader.brush_instances
+        entities: loader.entities
         sprites: loader.sprites
         texture_ids: loader.texture_ids
         spawn
@@ -771,6 +1209,17 @@ pub fn append_world_stats(mut out: std.bytes.Bytes, s: WorldStats, map_file: str
     out.push_u64(s.entity_skipped_unknown)
     out.push_str(" warnings=")
     out.push_u64(s.entity_warnings)
+    out.push_byte('\n')
+    out.push_str("lightmaps: faces=")
+    out.push_u64(s.lightmap_faces)
+    out.push_str(" atlases=")
+    out.push_u64(s.lightmap_atlases)
+    out.push_str(" texels=")
+    out.push_u64(s.lightmap_texels)
+    out.push_str(" sky_batches=")
+    out.push_u64(s.sky_batches)
+    out.push_str(" turb_batches=")
+    out.push_u64(s.turb_batches)
     out.push_byte('\n')
 }
 

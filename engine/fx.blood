@@ -584,6 +584,29 @@ pub fn view_bob(bob_time: f32, speed: f32, onground: bool) -> f32 {
     }
 }
 
+// V_CalcRoll (view.c): cl_rollangle 2.0 deg, cl_rollspeed 200 units/s.
+pub const ROLL_ANGLE: f32 = 2.0
+pub const ROLL_SPEED: f32 = 200.0
+
+/// V_CalcRoll (view.c:81-103) for a player with `velocity` (Quake units/s)
+/// and view yaw `yaw_deg`: side = dot(velocity, right(yaw)) where right =
+/// (sin yaw, -cos yaw, 0); roll = sign(side) * min(|side|, cl_rollspeed) *
+/// cl_rollangle / cl_rollspeed. Result is Quake ROLL degrees (=-2..2), added
+/// to the view angles (`viewangles[ROLL] += side`, V_CalcViewRoll). Positive
+/// when moving toward the view's right; the camera turns it into
+/// `Camera.roll` radians (right' = cr*right - sr*up, Quake AngleVectors).
+pub fn calc_view_roll(velocity: [f32; 3], yaw_deg: f32) -> f32 {
+    let (sy, cy) = std.f32.sin_cos(yaw_deg * DEG_TO_RAD)
+    let side = velocity[0] * sy - velocity[1] * cy
+    let mag = if side < 0.0 { -side } else { side }
+    let s = if mag < ROLL_SPEED {
+        mag * ROLL_ANGLE / ROLL_SPEED
+    } else {
+        ROLL_ANGLE
+    }
+    if side < 0.0 { -s } else { s }
+}
+
 /// Viewmodel origin for bob `bob`: V_CalcRefdef sets `view->origin = eye`,
 /// then `+= forward*bob*0.4` and `+= up*bob` (z += bob). The eye is
 /// `view.origin` (snapshot view origin already includes viewheight).
@@ -729,6 +752,18 @@ test "fx_bob_math" {
     assert view_bob(0.15, 300.0, true) > 3.9
     assert view_bob(0.15, 300.0, false) == 0.0
     assert view_bob(0.15, 0.0, true) == 0.0
+
+    // V_CalcRoll: yaw 0 right = (0,-1,0): velocity +right (0,-100,0) -> +roll
+    // 100*2/200 = 1.0 deg; velocity along the view (100,0,0) -> 0.
+    assert fx_near(calc_view_roll([0.0, -100.0, 0.0], 0.0), 1.0)
+    assert fx_near(calc_view_roll([0.0, 100.0, 0.0], 0.0), -1.0)
+    assert fx_near(calc_view_roll([100.0, 0.0, 0.0], 0.0), 0.0)
+    // Clamped at cl_rollangle (2 deg) past cl_rollspeed (200).
+    assert fx_near(calc_view_roll([0.0, -500.0, 0.0], 0.0), 2.0)
+    assert fx_near(calc_view_roll([0.0, 500.0, 0.0], 0.0), -2.0)
+    // yaw 90 looks +Y: right = (1,0,0); velocity +X gives +roll, +Y gives 0.
+    assert fx_near(calc_view_roll([100.0, 0.0, 0.0], 90.0), 1.0)
+    assert fx_near(calc_view_roll([0.0, 100.0, 0.0], 90.0), 0.0)
 
     // Viewmodel bob offsets: eye + forward*bob*0.4, z + bob.
     let v0 = ViewState { origin: [10.0, 20.0, 30.0], angles: [0.0, 0.0, 0.0] }

@@ -139,6 +139,9 @@ priv fn view_from_spawn(sp: Spawn, look: Option<(f32, f32)>) -> [f32; 3] {
     pub walk: u64 = 0
     pub jump: u64 = 0
     pub fire: u64 = 0
+    /// Extra phase after `fire`: N frames sidemove +350 (strafe right) — lets
+    /// scripted tests exercise view roll (V_CalcRoll needs lateral velocity).
+    pub strafe: u64 = 0
 }
 
 /// Parse `walk=N,jump=N,fire=N` (comma-separated, any order; unknown keys and
@@ -158,6 +161,8 @@ pub fn parse_play_input(s: str) -> PlayScript {
                 sc.jump = n
             } else if k == "fire" {
                 sc.fire = n
+            } else if k == "strafe" {
+                sc.strafe = n
             }
         }
     }
@@ -200,6 +205,27 @@ pub fn parse_play_look(s: str) -> Option<(f32, f32)> {
     .Some((p, y))
 }
 
+/// `--debug-powerups "god,biosuit,quad,invuln,invis"`: force the listed
+/// snapshot powerup flags on (tint + HUD label screenshots without needing the
+/// pickups); unlisted flags stay as the game filled them.
+pub fn apply_debug_powerups(mut s: Snapshot, spec: str) {
+    let parts = spec.split(",")
+    for i in 0..parts.len() {
+        let p = parts[i].trim()
+        if p == "god" || p == "godmode" {
+            s.godmode = true
+        } else if p == "biosuit" || p == "suit" {
+            s.biosuit = true
+        } else if p == "quad" {
+            s.quad = true
+        } else if p == "invuln" || p == "invulnerability" {
+            s.invuln = true
+        } else if p == "invis" || p == "invisibility" {
+            s.invis = true
+        }
+    }
+}
+
 /// Keys / buttons held between SDL events during play.
 @derive(Copy) priv struct PlayKeys {
     forward: bool = false
@@ -220,8 +246,10 @@ priv fn build_play_cmd(keys: PlayKeys, script: PlayScript, frame: u64, view_angl
     let walk_on = frame < script.walk
     let jump_end = script.walk + script.jump
     let fire_end = jump_end + script.fire
+    let strafe_end = fire_end + script.strafe
     let jump_on = frame >= script.walk && frame < jump_end
     let fire_on = frame >= jump_end && frame < fire_end
+    let strafe_on = frame >= fire_end && frame < strafe_end
     let mul: f32 = if keys.fast { 2.0 } else { 1.0 }
     let fwd = axis(keys.forward, keys.back) + (if walk_on { 1.0 } else { 0.0 })
     let f = if fwd > 1.0 {
@@ -231,7 +259,14 @@ priv fn build_play_cmd(keys: PlayKeys, script: PlayScript, frame: u64, view_angl
     } else {
         fwd
     }
-    let side = axis(keys.right, keys.left)
+    let side_raw = axis(keys.right, keys.left) + (if strafe_on { 1.0 } else { 0.0 })
+    let side = if side_raw > 1.0 {
+        1.0
+    } else if side_raw < -1.0 {
+        -1.0
+    } else {
+        side_raw
+    }
     let b_attack: u8 = if keys.attack || fire_on { 1 } else { 0 }
     let b_jump: u8 = if keys.jump || jump_on { 2 } else { 0 }
     Cmd {
@@ -287,7 +322,7 @@ priv fn alias_tex(mut pr: PlayRender, store: q1fs.ModelStore, id: q1fs.ModelId, 
         return 0
     }
     let rgb = expand_rgb(pr.palette, pixels)
-    let tex = upload_texture(w, h, rgb.view_of())
+    let tex = upload_texture_linear_mips(w, h, rgb.view_of())
     if tex == 0 {
         pr.warnings += 1
         return 0
@@ -334,7 +369,7 @@ priv fn sprite_tex(mut pr: PlayRender, store: q1fs.ModelStore, id: q1fs.ModelId,
     }
     let (w32, h32) = dims
     let rgba = expand_rgba(pr.palette, pixels)
-    let tex = upload_texture_rgba(w32.to_u64(), h32.to_u64(), rgba.view_of())
+    let tex = upload_texture_rgba_linear(w32.to_u64(), h32.to_u64(), rgba.view_of())
     if tex == 0 {
         pr.warnings += 1
         return 0
@@ -365,7 +400,11 @@ priv fn bsp_model_batches(mut pr: PlayRender, store: q1fs.ModelStore, id: q1fs.M
         let w = data.textures[ti].width
         let h = data.textures[ti].height
         let rgb = data.textures[ti].rgb.view_of()
-        let tex = upload_texture(w, h, rgb)
+        let tex = if data.textures[ti].mips.len() > 0 {
+            upload_texture_mips(w, h, data.textures[ti].mips.view_of())
+        } else {
+            upload_texture(w, h, rgb)
+        }
         if tex != 0 {
             pr.texture_ids.push(tex)
         }
@@ -418,7 +457,7 @@ pub fn snapshot_counts(store: q1fs.ModelStore, entities: [RenderEntity]) -> (u64
 ///   - Sprite -> camera-facing billboard quad (`store.sprite`), RGBA alpha test.
 ///   - None (kind-0 placeholders like `maps/b_*.bsp`) -> skipped.
 /// Counts are recorded in `pr` for the end-of-run summary.
-priv fn draw_snapshot_entities(mut pr: PlayRender, store: q1fs.ModelStore, brush_meshes: [Vec<DrawBatch>], entities: [RenderEntity], camera: Camera) needs { Gl } {
+priv fn draw_snapshot_entities(mut pr: PlayRender, store: q1fs.ModelStore, brush_meshes: [Vec<LitBatch>], entities: [RenderEntity], camera: Camera) needs { Gl } {
     pr.sprites.clear()
     pr.entity_brush = 0
     pr.entity_bsp = 0
@@ -445,7 +484,7 @@ priv fn draw_snapshot_entities(mut pr: PlayRender, store: q1fs.ModelStore, brush
                 Gl.rotatef(re.angles[0], 0.0, 1.0, 0.0)
                 Gl.rotatef(re.angles[2], 1.0, 0.0, 0.0)
                 for bi in 0..sub_count {
-                    draw_textured_mesh(brush_meshes[sm][bi].texture, brush_meshes[sm][bi].mesh.view_of())
+                    draw_lit_mesh(brush_meshes[sm][bi].texture, brush_meshes[sm][bi].lightmap, brush_meshes[sm][bi].mesh.view_of())
                 }
                 Gl.pop_matrix()
                 pr.entity_brush += 1
@@ -716,6 +755,30 @@ priv fn push_fx_demo(mut srv: bqgame.Server, view: ViewState) {
     srv.particles.push(Particle { origin: fx_demo_pt(o, fwd, right, up, 95.0, 55.0, 20.0), dir: [0.0, 0.0, 1.0], color: 20, count: 30 })
 }
 
+/// Log every ScreenMessage as `msg[kind]: text`, feed the on-screen message
+/// state (centerprint / sprint / bprint) and route dprint/eprint/error
+/// (kinds 3/4/5, everything not drawn) to the console scrollback.
+priv fn handle_messages(mut ms: MessageState, mut console: Console, mut out: std.bytes.Bytes, msgs: [ScreenMessage], time: f32) {
+    for i in 0..msgs.len() {
+        let k = msgs[i].kind
+        out.push_str("msg[$k]: ")
+        out.push_str(msgs[i].text)
+        out.push_byte('\n')
+        if k != 0 && k != 1 && k != 2 {
+            console.print(msgs[i].text.clone())
+        }
+    }
+    ms.consume(msgs, time)
+}
+
+/// One-line summary of the carried changelevel spawn parms. Layout of the QC
+/// SetChangeParms result (`Game.changelevel_parms` -> parm1..9, decoded back by
+/// `DecodeLevelParms`): [0]=items [1]=health [2]=armorvalue [3]=ammo_shells
+/// [4]=ammo_nails [5]=ammo_rockets [6]=ammo_cells [7]=weapon [8]=armortype*100.
+pub fn parms_summary(p: [f32; 16]) -> str {
+    "items=${fmt0(p[0])} health=${fmt0(p[1])} armor=${fmt0(p[2])} shells=${fmt0(p[3])} nails=${fmt0(p[4])} rockets=${fmt0(p[5])} cells=${fmt0(p[6])} weapon=${fmt0(p[7])}"
+}
+
 /// Run the playable loop (`--play`). Loads map geometry, the HUD/font assets
 /// and boots the game (skill 1) via `bqgame.load_game_skill`; opens SDL queued
 /// audio and a software mixer. Screens: SCREEN_GAME (play, HUD, audio, game
@@ -823,6 +886,20 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
     let (d0w, d0h) = window_drawable_size(window)
     out.push_str("window: size=${win_sz_w}x${win_sz_h} drawable=${d0w}x${d0h} fullscreen=${fullscreen_text(window_is_fullscreen(window))}\n")
     out.push_str("world: map=$map_file textures=${wstats.textures} batches=${wstats.batches} vertices=${wstats.vertices} triangles=${wstats.triangles} brush_submodels=${wstats.brush_submodels}\n")
+    out.push_str("world geometry: batches=${scene.batches.len()} sky_batches=${scene.sky.len()} turb_batches=${scene.turb.len()} sky_tex=${bool_text(scene.sky_solid != 0)}\n")
+    match sky_centroid(scene.sky) {
+        .Some(c) => out.push_str("sky centroid: ${c.0} ${c.1} ${c.2}\n")
+        .None => {}
+    }
+    match sky_bounds(scene.sky) {
+        .Some(b) => out.push_str("sky bbox: ${b.0} ${b.1} ${b.2} .. ${b.3} ${b.4} ${b.5}\n")
+        .None => {}
+    }
+    match turb_centroid(scene.turb) {
+        .Some(c) => out.push_str("turb centroid: ${c.0} ${c.1} ${c.2}\n")
+        .None => {}
+    }
+    out.push_str("lightmaps: faces=${wstats.lightmap_faces} atlases=${wstats.lightmap_atlases} texels=${wstats.lightmap_texels}\n")
     out.push_str("play: level=$level game_models=${game.srv.models.count()} game_models_version=${game.srv.models.version()} faulted=${faulted_text(game.srv.faulted)}\n")
     out.push_str("snapshot: entities=${snap.entities.len()} brush=$start_brush bsp=$start_bsp alias=$start_alias sprite=$start_sprite placeholder=$start_ph\n")
     append_viewmodel_line(mut out, game.srv.models, snap.viewmodel)
@@ -847,7 +924,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
     out.push_byte('\n')
     out.push_str("play view start: x=${snap.view.origin[0]} y=${snap.view.origin[1]} z=${snap.view.origin[2]} angles=(${snap.view.angles[0]}, ${snap.view.angles[1]}, ${snap.view.angles[2]})\n")
     if opts.play_input.len() > 0 {
-        out.push_str("play-input: walk=${script.walk} jump=${script.jump} fire=${script.fire}\n")
+        out.push_str("play-input: walk=${script.walk} jump=${script.jump} fire=${script.fire} strafe=${script.strafe}\n")
     }
     if opts.menu_at > 0 {
         out.push_str("debug: pause menu opens at frame ${opts.menu_at}\n")
@@ -890,9 +967,14 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
         }
         out.push_str("debug: --console-cmd runs ${console_queue.len()} command(s) from frame 2\n")
     }
+    let messages = MessageState.new()
+    let say_test_done = false
     let console_pos: u64 = 0
     let console_swallow_text = false
     let options_back: u8 = MENU_MAIN
+    // Boot-time screen messages (worldspawn/load prints) exist until the
+    // first Game.step; consume them once here.
+    handle_messages(mut messages, mut console, mut out, game.srv.messages.view_of(), snap.time)
     // Debug overlay (F3 cycles off/compact/full; --debug-overlay starts compact),
     // smoothed frame perf breakdown, latched glGetError for the summary, and the
     // last sampled audio queue size for the audio row.
@@ -946,6 +1028,14 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
     let pitch_min: f32 = snap.view.angles[0]
     let pitch_max: f32 = snap.view.angles[0]
     let fx_demo_done = false
+    // V_CalcRoll view roll (degrees; 0 in menus/console) + peak for the summary.
+    let roll: f32 = 0.0
+    let roll_max: f32 = 0.0
+    // Absolute pointer position in window coordinates (last SDL_MOUSEMOTION /
+    // click); -1 until the pointer moves. Used for menu hover/click + cursor.
+    let mouse_wx: f32 = -1.0
+    let mouse_wy: f32 = -1.0
+    let lm_last_change_time: f32 = 0.0
 
     while running && !frame_done(presented, opts.frames) {
         let frame_t0 = std.perf.now_ns()
@@ -956,6 +1046,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
         mouse_dx = 0.0
         mouse_dy = 0.0
         bob = 0.0
+        roll = 0.0
         let pending: u8 = ACT_NONE
         let console_want_close = false
 
@@ -1088,16 +1179,71 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
                     }
                 }
             } else if kind == SDL_MOUSEBUTTONDOWN || kind == SDL_MOUSEBUTTONUP {
-                // SDL_MouseButtonEvent: button at byte 16 (SDL_BUTTON_LEFT = 1).
-                if screen == SCREEN_GAME && !console.open && event.bytes[16] == 1 {
-                    keys.attack = kind == SDL_MOUSEBUTTONDOWN
+                // SDL_MouseButtonEvent: button byte 16 (left = 1), state byte 17
+                // (1 = pressed), x/y Sint32 at bytes 20/24 (window pixels).
+                let btn = event.bytes[16]
+                let wmx = event_u32(event, 20).to_i32().to_f32()
+                let wmy = event_u32(event, 24).to_i32().to_f32()
+                if btn == 1 {
+                    if screen == SCREEN_GAME {
+                        if !console.open {
+                            keys.attack = kind == SDL_MOUSEBUTTONDOWN
+                        }
+                    } else if !console.open && kind == SDL_MOUSEBUTTONDOWN {
+                        // Menus: LMB clicks the row under the absolute pointer
+                        // (window -> drawable pixels). Options row 0 picks the
+                        // left/right half (+-0.05), row 1 toggles invert; other
+                        // rows run the normal Enter action for that item.
+                        mouse_wx = wmx
+                        mouse_wy = wmy
+                        let (dww, dhh) = window_drawable_size(window)
+                        let (www, whh) = window_size(window)
+                        let scx = if www > 0 { dww.to_f32() / www.to_f32() } else { 1.0 }
+                        let scy = if whh > 0 { dhh.to_f32() / whh.to_f32() } else { 1.0 }
+                        let dmx = wmx * scx
+                        let dmy = wmy * scy
+                        match menu_hit_item(screen, dww.to_f32(), dhh.to_f32(), dmx, dmy) {
+                            .Some(item) => {
+                                menu_sel = item
+                                if screen == MENU_OPTIONS && item == 0 {
+                                    if menu_click_left(dmx, dww.to_f32()) {
+                                        pending = ACT_OPT_DEC
+                                    } else {
+                                        pending = ACT_OPT_INC
+                                    }
+                                } else if screen == MENU_OPTIONS && item == 1 {
+                                    pending = ACT_OPT_INVERT
+                                } else {
+                                    pending = menu_enter(screen, item)
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
                 }
             } else if kind == SDL_MOUSEMOTION {
-                // SDL_MouseMotionEvent: xrel at byte 28, yrel at byte 32 (Sint32).
-                // Ignore the startup warp, menus, non-playing screens.
-                if !first_frame && screen == SCREEN_GAME && !console.open {
-                    mouse_dx += event_u32(event, 28).to_i32().to_f32()
-                    mouse_dy += event_u32(event, 32).to_i32().to_f32()
+                // SDL_MouseMotionEvent: absolute x,y at bytes 20/24, relative
+                // xrel/yrel at bytes 28/32. Relative motion drives mouse-look in
+                // play (ignored on the startup warp / while the console is open);
+                // in menus the absolute pointer hovers/selects rows.
+                mouse_wx = event_u32(event, 20).to_i32().to_f32()
+                mouse_wy = event_u32(event, 24).to_i32().to_f32()
+                if screen == SCREEN_GAME && !console.open {
+                    if !first_frame {
+                        mouse_dx += event_u32(event, 28).to_i32().to_f32()
+                        mouse_dy += event_u32(event, 32).to_i32().to_f32()
+                    }
+                } else if screen != SCREEN_GAME && !console.open {
+                    let (dww, dhh) = window_drawable_size(window)
+                    let (www, whh) = window_size(window)
+                    let scx = if www > 0 { dww.to_f32() / www.to_f32() } else { 1.0 }
+                    let scy = if whh > 0 { dhh.to_f32() / whh.to_f32() } else { 1.0 }
+                    match menu_hit_item(screen, dww.to_f32(), dhh.to_f32(), mouse_wx * scx, mouse_wy * scy) {
+                        .Some(item) => {
+                            menu_sel = item
+                        }
+                        .None => {}
+                    }
                 }
             }
         }
@@ -1231,6 +1377,8 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
             mixer.reset(game.srv.sound_data.len())
             fx.reset()
             fx.consume(game.srv.tempents.view_of(), game.srv.particles.view_of())
+            messages.clear()
+            handle_messages(mut messages, mut console, mut out, game.srv.messages.view_of(), snap.time)
             bob_time = 0.0
             log_seen = 0
             view_angles = start_view
@@ -1259,6 +1407,8 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
                     mixer.reset(game.srv.sound_data.len())
                     fx.reset()
                     fx.consume(game.srv.tempents.view_of(), game.srv.particles.view_of())
+                    messages.clear()
+                    handle_messages(mut messages, mut console, mut out, game.srv.messages.view_of(), snap.time)
                     bob_time = 0.0
                     log_seen = 0
                     log_seen = drain_logs(mut out, log_seen, game.srv.log.view_of())
@@ -1315,6 +1465,8 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
             mixer.reset(game.srv.sound_data.len())
             fx.reset()
             fx.consume(game.srv.tempents.view_of(), game.srv.particles.view_of())
+            messages.clear()
+            handle_messages(mut messages, mut console, mut out, game.srv.messages.view_of(), snap.time)
             bob_time = 0.0
             log_seen = 0
             view_angles = start_view
@@ -1372,6 +1524,22 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
             let t_step1 = std.perf.now_ns()
             step_ns = t_step1 - t_step0
             game.fill_snapshot(mut snap)
+            if opts.debug_powerups.len() > 0 {
+                apply_debug_powerups(mut snap, opts.debug_powerups)
+            }
+            if opts.say_test.len() > 0 && !say_test_done && presented >= 20 {
+                say_test_done = true
+                let cp = opts.say_test.clone()
+                cp.push("\n")
+                game.srv.messages.push(ScreenMessage { kind: 2, text: cp })
+                // QC sprint pieces: text fragments ending in '\n' complete a line.
+                let sp = "You got the "
+                game.srv.messages.push(ScreenMessage { kind: 1, text: sp })
+                let sp2 = "shells\n"
+                game.srv.messages.push(ScreenMessage { kind: 1, text: sp2 })
+            }
+            handle_messages(mut messages, mut console, mut out, game.srv.messages.view_of(), snap.time)
+            messages.expire(snap.time)
             log_seen = drain_logs(mut out, log_seen, game.srv.log.view_of())
             snap_ns = std.perf.now_ns() - t_step1
 
@@ -1389,6 +1557,18 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
             }
             if vpitch > pitch_max {
                 pitch_max = vpitch
+            }
+            // V_CalcRoll from the player velocity; zeroed in menus/console.
+            roll = calc_view_roll(snap.velocity, snap.view.angles[1])
+            let abs_roll = if roll < 0.0 { -roll } else { roll }
+            if abs_roll > roll_max {
+                roll_max = abs_roll
+            }
+            // Lightstyles: R_AnimateLight on game.srv.lightstyles at snap.time;
+            // rebuild + re-upload the lightmap atlases when any of the 64
+            // values changed (~10 Hz for flickering styles).
+            if scene.lightmaps.update(game.srv.lightstyles.view_of(), snap.time) {
+                lm_last_change_time = snap.time
             }
 
             // FX: debug demo pushes one TempEnt of every effect + a host
@@ -1436,6 +1616,9 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
                     forced_change_done = true
                     let next_level = bqgame.level_name_for(next_raw)
                     let next_file = bqgame.map_file_for(next_level)
+                    // Carry the player's inventory/health across the level the
+                    // way Quake's changelevel spawn parms do.
+                    let parms = game.changelevel_parms()
                     clear_play_textures(mut pr)
                     for ti in 0..scene.texture_ids.len() {
                         delete_texture(scene.texture_ids[ti])
@@ -1443,12 +1626,14 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
                     let geom2 = load_play_geometry(opts.target, next_file)?
                     scene = geom2.0
                     level = next_level.clone()
-                    game = bqgame.load_game_skill(opts.target, next_level, cur_skill)?
+                    game = bqgame.load_game_skill_parms(opts.target, next_level, cur_skill, parms)?
                     snap = Snapshot.empty()
                     game.fill_snapshot(mut snap)
                     mixer.reset(game.srv.sound_data.len())
                     fx.reset()
                     fx.consume(game.srv.tempents.view_of(), game.srv.particles.view_of())
+                    messages.clear()
+                    handle_messages(mut messages, mut console, mut out, game.srv.messages.view_of(), snap.time)
                     bob_time = 0.0
                     log_seen = 0
                     start_view = view_from_spawn(scene.spawn, look_override)
@@ -1456,35 +1641,47 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
                     keys = PlayKeys {}
                     pending_impulse = 0
                     last_ms = Sdl.get_ticks64()
-                    out.push_str("play: changelevel -> $next_level\n")
+                    out.push_str("play: changelevel -> $next_level (carried parms: ${parms_summary(parms)})\n")
                 }
                 .None => {}
             }
         }
 
         let (screen_w, screen_h) = window_drawable_size(window)
-        // Quake pitch positive looks down; Camera.pitch positive looks up. Roll
-        // is not applied to the camera.
-        let camera = Camera.at(snap.view.origin[0], snap.view.origin[1], snap.view.origin[2] + bob, snap.view.angles[1] * DEG_TO_RAD, -snap.view.angles[0] * DEG_TO_RAD)
+        // Quake pitch positive looks down; Camera.pitch positive looks up.
+        // V_CalcRoll roll (degrees) is applied around the view forward; it is 0
+        // in menus and while the console is open.
+        let camera_base = Camera.at(snap.view.origin[0], snap.view.origin[1], snap.view.origin[2] + bob, snap.view.angles[1] * DEG_TO_RAD, -snap.view.angles[0] * DEG_TO_RAD)
+        let camera = camera_base.with_roll(roll * DEG_TO_RAD)
         let t_draw0 = std.perf.now_ns()
         Gl.clear_color(0.05, 0.06, 0.09, 1.0)
         begin_frame_3d(camera, screen_w, screen_h)
         Gl.clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
-        let batch_count = scene.batches.len()
-        for bi in 0..batch_count {
-            draw_textured_mesh(scene.batches[bi].texture, scene.batches[bi].mesh.view_of())
-        }
+        draw_world_scene(scene, camera, snap.time)
         draw_snapshot_entities(mut pr, game.srv.models, scene.brush_meshes.view_of(), snap.entities.view_of(), camera)
         draw_fx(fx, pr.palette, camera)
         draw_viewmodel(mut pr, game.srv.models, snap.view, snap.viewmodel, bob)
+        // Powerup / god-mode tint (R_PolyBlend): full-screen alpha quad before
+        // the HUD so the status bar + labels stay crisp; play mode only.
+        let pf = snapshot_powerups(snap)
+        if screen == SCREEN_GAME && !console.open {
+            let tn = powerup_tint_pulsed(pf, snap.time)
+            draw_tint(tn.0, tn.1, tn.2, tn.3)
+        }
         if screen == SCREEN_GAME || screen == MENU_PAUSE {
             draw_hud(hud, snap.health, snap.armor, snap.currentammo, screen_w, screen_h)
+            if screen == SCREEN_GAME {
+                draw_status_labels(hud.font_tex, pf, screen_w, screen_h, mut menu_mesh)
+            }
         }
         if screen != SCREEN_GAME {
             draw_menu(hud.font_tex, screen, menu_sel, screen_w, screen_h, settings.sens, settings.invert, mut menu_mesh)
         }
         if console.open {
             draw_console(hud.font_tex, console, screen_w, screen_h, mut menu_mesh)
+        }
+        if screen == SCREEN_GAME {
+            draw_messages(hud.font_tex, messages, snap.time, screen_w, screen_h, mut menu_mesh)
         }
         if overlay_page != OVERLAY_OFF {
             // Poll glGetError while the overlay is visible and latch the first
@@ -1518,6 +1715,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
                 yaw: snap.view.angles[1]
                 speed: snap.speed
                 onground: snap.onground
+                roll: roll
                 health: snap.health
                 armor: snap.armor
                 ammo: snap.currentammo
@@ -1529,6 +1727,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
                 time: game.srv.time
                 faulted: game.srv.faulted
                 qc_errors: game.srv.stats.qc_errors
+                lm_rebuilds: scene.lightmaps.rebuilds
                 stat_frames: game.srv.stats.frames
                 qc_calls: game.srv.stats.qc_calls
                 thinks: game.srv.stats.thinks
@@ -1576,6 +1775,14 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
             }
             draw_debug_overlay(hud.font_tex, overlay_page, info, screen_w, screen_h, mut menu_mesh)
         }
+        // Mouse pointer in menus and the console (hidden while playing: the
+        // pointer is captured in relative mode there).
+        if (screen != SCREEN_GAME || console.open) && mouse_wx >= 0.0 {
+            let (www, whh) = window_size(window)
+            let scx = if www > 0 { screen_w.to_f32() / www.to_f32() } else { 1.0 }
+            let scy = if whh > 0 { screen_h.to_f32() / whh.to_f32() } else { 1.0 }
+            draw_cursor(mouse_wx * scx, mouse_wy * scy, screen_w.to_f32(), screen_h.to_f32())
+        }
         let t_draw1 = std.perf.now_ns()
         draw_ns = t_draw1 - t_draw0
         Sdl.gl_swap_window(window)
@@ -1593,10 +1800,12 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
     out.push_str("play snapshot end: entities=${snap.entities.len()} brush=$end_brush bsp=$end_bsp alias=$end_alias sprite=$end_sprite placeholder=$end_ph\n")
     out.push_str("play drawn: last-frame brush=${pr.entity_brush} bsp=${pr.entity_bsp} alias=${pr.entity_alias} sprite=${pr.entity_sprite} placeholder=${pr.entity_placeholder} warnings=${pr.warnings}\n")
     out.push_str("fx: tempents=${fx.tempents} particle_events=${fx.particle_events} spawned=${fx.spawned} dropped=${fx.dropped} max_alive=${fx.max_alive} beams=${fx.beams_spawned} alive_end=${fx.particles.len()}\n")
-    out.push_str("play feel: bob_max=${bob_max} pitch_min=${pitch_min} pitch_max=${pitch_max} bob_time=${bob_time}\n")
+    out.push_str("play feel: bob_max=${bob_max} pitch_min=${pitch_min} pitch_max=${pitch_max} bob_time=${bob_time} roll_max=${roll_max}\n")
+    out.push_str("lightmaps: faces=${scene.lightmaps.faces.len()} atlases=${scene.lightmaps.atlases.len()} texels=${scene.lightmaps.total_texels} rebuilds=${scene.lightmaps.rebuilds} style_changes=${scene.lightmaps.style_changes} style0=${scene.lightmaps.styles.at(0)} style1=${scene.lightmaps.styles.at(1)} last_change_time=${lm_last_change_time}\n")
     out.push_str("perf: fps=${fmt1(perf.fps)} frame_ms=${fmt2(perf.frame_ms)} game_us=${fmt0(perf.step_us)} snap_us=${fmt0(perf.snap_us)} draw_us=${fmt0(perf.draw_us)} swap_us=${fmt0(perf.swap_us)} other_us=${fmt0(perf.other_us)}\n")
     out.push_str("sound: events=${mixer.events} started=${mixer.started} voices_active=${mixer.voices_active} decoded=${mixer.decoded_ok} failed=${mixer.decoded_fail} decoded_bytes=${mixer.decoded_bytes} mixed_frames=${mixer.mixed_frames} queued_bytes=$queued_bytes audio=$audio_label\n")
     out.push_str("console: commands=${console.commands} history=${console.history.len()} lines=${console.lines.len()} open=${bool_text(console.open)}\n")
+    out.push_str("messages: received=${messages.received} center=${messages.center_count} sprint=${messages.line_count} center_open=${bool_text(messages.center_active)} lines=${messages.lines.len()}\n")
     let final_saved = save_settings(settings)
     out.push_str("settings end: ${settings_line(settings)} (saved=${bool_text(final_saved)})\n")
 
@@ -1663,6 +1872,10 @@ priv fn append_viewmodel_line(mut out: std.bytes.Bytes, store: q1fs.ModelStore, 
 }
 
 test "play_input_script" {
+    let st = parse_play_input("strafe=30")
+    assert st.strafe == 30 && st.walk == 0 && st.jump == 0 && st.fire == 0
+    let st2 = parse_play_input("walk=120,jump=8,fire=20,strafe=40")
+    assert st2.walk == 120 && st2.jump == 8 && st2.fire == 20 && st2.strafe == 40
     let a = parse_play_input("walk=120,jump=8,fire=20")
     assert a.walk == 120 && a.jump == 8 && a.fire == 20
     let b = parse_play_input("")
@@ -1724,4 +1937,16 @@ test "play_look_parse" {
     assert b is .Some(v) && v.0 == 55.0 && v.1 == 90.0
     assert parse_play_look("garbage") is .None
     assert parse_play_look("10") is .None
+}
+
+test "debug_powerups_override" {
+    let s = Snapshot.empty()
+    assert !s.godmode && !s.biosuit && !s.quad && !s.invuln && !s.invis
+    apply_debug_powerups(mut s, "god,biosuit")
+    assert s.godmode && s.biosuit && !s.quad && !s.invuln && !s.invis
+    let s2 = Snapshot.empty()
+    apply_debug_powerups(mut s2, "quad, invis ,invuln")
+    assert !s2.godmode && !s2.biosuit && s2.quad && s2.invuln && s2.invis
+    apply_debug_powerups(mut s2, "bogus")
+    assert !s2.godmode && s2.quad
 }
