@@ -126,6 +126,16 @@ pub struct Snapshot {
     pub quad: bool
     pub invuln: bool
     pub invis: bool
+    /// Damage / bonus screen-flash strength, 0..1 (Wave 10). These are the
+    /// C client's cshifts[CSHIFT_DAMAGE] / cshifts[CSHIFT_BONUS] `percent`
+    /// divided by 255 (the alpha V_CalcBlend uses): damage max 150/255 =
+    /// 0.588, bonus max 50/255 = 0.196. Decay in the same units.
+    pub damage_flash: f32
+    pub bonus_flash: f32
+    /// Player waterlevel 0..3 and watertype: CONTENTS_WATER -3, SLIME -4,
+    /// LAVA -5, 0 = none/dry (engine builds the contents tint, V_SetContentsColor).
+    pub waterlevel: u8
+    pub watertype: i32
 }
 
 pub fn ViewState.zero() -> ViewState {
@@ -163,5 +173,9 @@ pub fn Snapshot.empty() -> Snapshot {
         quad: false
         invuln: false
         invis: false
+        damage_flash: 0.0
+        bonus_flash: 0.0
+        waterlevel: 0
+        watertype: 0
     }
 }

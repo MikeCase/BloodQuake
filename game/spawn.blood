@@ -645,6 +645,8 @@ priv fn bq_load_game_impl(target: str, map_name: str, skill: i32, use_saved: boo
     } else {
         spawn_player(mut vm, mut srv)?
     }
+    // Flash trackers start at the spawned player's values (no phantom damage).
+    bq_flash_track_reset(mut srv, vm)
     refresh_brush_entities(vm, mut srv)
 
     Game { vm, srv }
@@ -699,6 +701,15 @@ pub fn fill_snapshot(vm: q1qc.Vm, srv: Server, mut out: Snapshot) {
     out.quad = (vm.get_edict_float(pe, f.super_damage_finished) ?? 0.0) > srv.time
     out.invuln = (vm.get_edict_float(pe, f.invincible_finished) ?? 0.0) > srv.time
     out.invis = (vm.get_edict_float(pe, f.invisible_finished) ?? 0.0) > srv.time
+    // Screen flashes: C cshift percent / 255 (V_CalcBlend alpha).
+    out.damage_flash = srv.damage_percent / 255.0
+    out.bonus_flash = srv.bonus_percent / 255.0
+    // Water: player waterlevel 0..3 and watertype (-3 water, -4 slime, -5 lava, 0 none).
+    let wlv = (vm.get_edict_float(pe, f.waterlevel) ?? 0.0).to_i32_sat()
+    let wl: i32 = if wlv < 0 { 0 } else if wlv > 3 { 3 } else { wlv }
+    out.waterlevel = wl.to_u8()
+    let wtv = (vm.get_edict_float(pe, f.watertype) ?? 0.0).to_i32_sat()
+    out.watertype = if wl > 0 { wtv } else { 0 }
 
     let wm_ofs = vm.get_edict_string_ofs(pe, f.weaponmodel) ?? 0
     if wm_ofs != 0 {

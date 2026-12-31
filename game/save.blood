@@ -371,5 +371,6 @@ pub fn load_game_saved(target: str, map_name: str, skill: i32, data: [u8]) -> Ga
     g.vm.set_active(true)
     refresh_brush_entities(g.vm, mut g.srv)
     bq_clear_msgs(mut g.srv)
+    bq_flash_track_reset(mut g.srv, g.vm)
     g
 }

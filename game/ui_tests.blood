@@ -938,3 +938,207 @@ test "bq ui changelevel parms: e1m1 inventory carries to e1m2" {
         std.sys.Stdio.eprintln("changelevel parms: e1m1 inventory restored on e1m2; fresh/zero/dead fall back to defaults")
     }
 }
+
+//=============================================================================
+// Wave 10: damage / bonus screen flashes + water contents fields
+//=============================================================================
+
+test "bq ui flashes: damage and bonus cshift mirror (C view.c constants)" {
+    provide { std.sys.Host } {
+        let maybe = t_bq_p_id1()?
+        let .Some(dir) = maybe else {
+            return
+        }
+        let pe = PLAYER_EDICT
+        let snap = Snapshot.empty()
+        assert snap.damage_flash == 0.0 && snap.bonus_flash == 0.0
+        let idle = t_bq_play_cmd(0.0, 0.0, 0.0, 0, 0, 90.0)
+
+        // ---- Bonus: pickup item_shells -> QC stuffcmd("bf") -> percent = 50
+        // (V_BonusFlash_f), decay dt*100 per frame, flash = percent / 255.
+        let gb = load_game(dir, "e1m1")?
+        let f = 0u64
+        while f < 12 {
+            gb.step(1.0 / 30.0, idle)
+            f += 1
+        }
+        gb.fill_snapshot(mut snap)
+        std.sys.Stdio.eprintln("flashes boot: dmg=${snap.damage_flash} bonus=${snap.bonus_flash}")
+        assert snap.bonus_flash == 0.0 && gb.srv.bonus_percent == 0.0
+        let item = 0u64
+        let n = gb.vm.num_edicts
+        let e = 1u64
+        while e < n {
+            if !gb.vm.is_free(e) && t_bq_class_of(gb.vm, gb.srv, e) == "item_shells" {
+                let oo = bq_ev(gb.vm, e, gb.srv.fields.origin)
+                if oo[1] > 700.0 && oo[1] < 760.0 && oo[2] > 70.0 && oo[2] < 90.0 {
+                    item = e
+                    break
+                }
+            }
+            e += 1
+        }
+        assert item != 0
+        let io = bq_ev(gb.vm, item, gb.srv.fields.origin)
+        bq_esv(mut gb.vm, pe, gb.srv.fields.origin, [io[0], io[1], io[2] + 24.0])
+        gb.step(1.0 / 30.0, idle)
+        gb.fill_snapshot(mut snap)
+        // 50 - 100/30 = 46.6667 -> /255 = 0.183007
+        let b0 = gb.srv.bonus_percent
+        std.sys.Stdio.eprintln("bonus after pickup step: percent=${b0} flash=${snap.bonus_flash} damage=${snap.damage_flash}")
+        assert std.f32.abs(b0 - 46.666668) < 0.01
+        assert std.f32.abs(snap.bonus_flash - b0 / 255.0) < 0.00001
+        assert snap.damage_flash == 0.0
+        // Next frame: -100/30 = 3.3333.
+        gb.step(1.0 / 30.0, idle)
+        gb.fill_snapshot(mut snap)
+        let b1 = gb.srv.bonus_percent
+        assert std.f32.abs(b1 - 43.333336) < 0.01
+        assert std.f32.abs(snap.bonus_flash - b1 / 255.0) < 0.00001
+        // 0.5 s (15 frames at 100/s) to zero: after 14 more frames it is 0.
+        let bf = 0u64
+        while bf < 14 {
+            gb.step(1.0 / 30.0, idle)
+            bf += 1
+        }
+        gb.fill_snapshot(mut snap)
+        std.sys.Stdio.eprintln("bonus decayed: percent=${gb.srv.bonus_percent} flash=${snap.bonus_flash} after ${bf + 2} frames")
+        assert gb.srv.bonus_percent == 0.0 && snap.bonus_flash == 0.0
+
+        // ---- Damage: monster hits the player (pattern of monster-hurts-player).
+        let gd = load_game(dir, "e1m1")?
+        let i2 = 0u64
+        while i2 < 5 {
+            gd.step(1.0 / 30.0, idle)
+            i2 += 1
+        }
+        let pick = t_bq_pick_monster_spot(mut gd, 128.0, false)
+        let yaw = pick.1
+        let cmd = t_bq_play_cmd(0.0, 0.0, 0.0, 0, 0, yaw)
+        let hp0 = bq_ef(gd.vm, pe, gd.srv.fields.health)
+        let hit1 = 0u64
+        let peak1 = 0.0f32
+        let flash1 = 0.0f32
+        let fr = 0u64
+        let first_after = 0.0f32
+        while fr < 120 {
+            gd.step(1.0 / 30.0, cmd)
+            fr += 1
+            gd.fill_snapshot(mut snap)
+            if hit1 == 0 && snap.damage_flash > 0.0 {
+                hit1 = fr
+                peak1 = gd.srv.damage_percent
+                flash1 = snap.damage_flash
+            } else if hit1 != 0 && fr == hit1 + 1 {
+                first_after = gd.srv.damage_percent
+            }
+            if hit1 != 0 && fr > hit1 + 10 && snap.damage_flash == 0.0 && fr < 100 {
+                // first hit decayed to 0 before the next hit at ~frame 107
+            }
+        }
+        let hp1 = bq_ef(gd.vm, pe, gd.srv.fields.health)
+        std.sys.Stdio.eprintln("damage: hp ${hp0}->${hp1} first hit frame=${hit1} percent=${peak1} flash=${flash1} next frame percent=${first_after} after120 percent=${gd.srv.damage_percent} flash=${snap.damage_flash}")
+        assert hit1 > 0
+        // Monster hit 16: count = max(10, 16*0.5=8) = 10 -> +3*10 = 30 percent,
+        // decay 150/30 = 5 in the same frame -> 25 -> 25/255 = 0.09803922.
+        assert hp1 < hp0
+        assert std.f32.abs(peak1 - 25.0) < 0.01
+        assert std.f32.abs(flash1 - 25.0 / 255.0) < 0.00001
+        assert std.f32.abs(first_after - 20.0) < 0.01
+        assert gd.srv.damage_percent == 0.0 && snap.damage_flash == 0.0
+
+        // ---- Health-drop fallback (no dmg_take change): D = 40 -> count =
+        // max(10, 20) = 20 -> +60 percent, -5 same frame -> 55 -> 55/255.
+        let gf = load_game(dir, "e1m1")?
+        let i3 = 0u64
+        while i3 < 5 {
+            gf.step(1.0 / 30.0, idle)
+            i3 += 1
+        }
+        let h = bq_ef(gf.vm, pe, gf.srv.fields.health)
+        bq_esf(mut gf.vm, pe, gf.srv.fields.health, h - 40.0)
+        gf.step(1.0 / 30.0, idle)
+        gf.fill_snapshot(mut snap)
+        std.sys.Stdio.eprintln("health-drop fallback: hp ${h}->${bq_ef(gf.vm, pe, gf.srv.fields.health)} percent=${gf.srv.damage_percent} flash=${snap.damage_flash}")
+        assert std.f32.abs(gf.srv.damage_percent - 55.0) < 0.01
+        assert std.f32.abs(snap.damage_flash - 55.0 / 255.0) < 0.00001
+        // Health increase (heal / respawn) adds no flash.
+        bq_esf(mut gf.vm, pe, gf.srv.fields.health, 100.0)
+        let p_before = gf.srv.damage_percent
+        gf.step(1.0 / 30.0, idle)
+        assert gf.srv.damage_percent < p_before
+        assert std.f32.abs(gf.srv.damage_percent - (p_before - 5.0)) < 0.01
+    }
+}
+
+test "bq ui water: snapshot waterlevel and watertype from player contents" {
+    provide { std.sys.Host } {
+        let maybe = t_bq_p_id1()?
+        let .Some(dir) = maybe else {
+            return
+        }
+        let pe = PLAYER_EDICT
+        let idle = t_bq_play_cmd(0.0, 0.0, 0.0, 0, 0, 90.0)
+        let snap = Snapshot.empty()
+        assert snap.waterlevel == 0 && snap.watertype == 0
+
+        // Dry at spawn: field watertype is CONTENTS_EMPTY (-1) but the
+        // snapshot reports 0 (none) when waterlevel is 0.
+        let g0 = load_game(dir, "e1m1")?
+        let f = 0u64
+        while f < 5 {
+            g0.step(1.0 / 30.0, idle)
+            f += 1
+        }
+        g0.fill_snapshot(mut snap)
+        std.sys.Stdio.eprintln("water dry: wl=${snap.waterlevel} wt=${snap.watertype} field_wl=${bq_ei(g0.vm, pe, g0.srv.fields.waterlevel)} field_wt=${bq_ei(g0.vm, pe, g0.srv.fields.watertype)}")
+        assert snap.waterlevel == 0 && snap.watertype == 0
+
+        // Water pool at (-64,1152,-280): waterlevel 1, watertype -3.
+        let gw = load_game(dir, "e1m1")?
+        let fw = 0u64
+        while fw < 3 {
+            gw.step(1.0 / 30.0, idle)
+            fw += 1
+        }
+        bq_esv(mut gw.vm, pe, gw.srv.fields.origin, [-64.0, 1152.0, -280.0])
+        let fw2 = 0u64
+        while fw2 < 3 {
+            gw.step(1.0 / 30.0, idle)
+            fw2 += 1
+        }
+        gw.fill_snapshot(mut snap)
+        std.sys.Stdio.eprintln("water pool: wl=${snap.waterlevel} wt=${snap.watertype} origin=(${t_bq_porg(gw.vm, gw.srv)[0]},${t_bq_porg(gw.vm, gw.srv)[1]},${t_bq_porg(gw.vm, gw.srv)[2]})")
+        assert snap.waterlevel == 1 && snap.watertype == -3
+
+        // Slime pit at (0,2688,-152): waterlevel 2, watertype -4.
+        let gs = load_game(dir, "e1m1")?
+        let fs = 0u64
+        while fs < 3 {
+            gs.step(1.0 / 30.0, idle)
+            fs += 1
+        }
+        bq_esv(mut gs.vm, pe, gs.srv.fields.origin, [0.0, 2688.0, -152.0])
+        let fs2 = 0u64
+        while fs2 < 3 {
+            gs.step(1.0 / 30.0, idle)
+            fs2 += 1
+        }
+        gs.fill_snapshot(mut snap)
+        std.sys.Stdio.eprintln("slime pit: wl=${snap.waterlevel} wt=${snap.watertype}")
+        assert snap.waterlevel == 2 && snap.watertype == -4
+
+        // Lava (-5) is a straight field passthrough: e1m1 has none reachable,
+        // so write the player fields and read the snapshot (no step, which
+        // would recompute from contents).
+        bq_esi(mut g0.vm, pe, g0.srv.fields.waterlevel, 3)
+        bq_esi(mut g0.vm, pe, g0.srv.fields.watertype, -5)
+        g0.fill_snapshot(mut snap)
+        std.sys.Stdio.eprintln("lava fields: wl=${snap.waterlevel} wt=${snap.watertype}")
+        assert snap.waterlevel == 3 && snap.watertype == -5
+        // Clamp: waterlevel 7 -> 3.
+        bq_esi(mut g0.vm, pe, g0.srv.fields.waterlevel, 7)
+        g0.fill_snapshot(mut snap)
+        assert snap.waterlevel == 3
+    }
+}

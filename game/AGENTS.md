@@ -24,20 +24,23 @@ Wave 9: `ScreenMessage` queue (`Server.messages` from `HostOps.print`: bprint/sp
 centerprint text for the HUD) and changelevel parms (`Game.changelevel_parms` +
 `load_game_skill_parms`: SV_SaveSpawnparms -> SV_SpawnServer -> Host_Spawn_f so inventory
 carries across maps).
+Wave 10: screen-flash signals on Snapshot (`damage_flash`, `bonus_flash`, C client
+cshifts damage/bonus percent / 255, mirrored server-side from dmg_take/dmg_save and
+stuffcmd("bf")) plus `waterlevel`/`watertype` for the engine's contents tint.
 
 | File | What |
 |---|---|
 | `fields.blood` | `Fields` (81 entvars offsets incl. the 4 powerup timers), `G` (globals incl. `force_retouch`, `parm1..16`), `Funcs`, `FieldsError`, typed offset accessors, `bq_vec`/`bq_parse_f32` |
 | `entity.blood` | tolerant edict/global accessors, `bq_exec` (catch VmError), `refresh_brush_entities` (rebuilds brushes + entity boxes), `bq_sync_brush`/`bq_sync_box`, `bq_link_edict`/`bq_unlink_edict`, `bq_sv_move` (= `q1fs.sv_move_with_boxes` over world + brushes + `Server.entity_boxes`), `bq_point_contents`, `bq_test_entity_position`, `bq_touch_links`, `bq_impact`, `bq_emit_sound`, `bq_anglemod` |
 | `phys.blood` | `bq_movevars`, PlayerState read/write, velocity/water/stuck checks, `bq_push_entity`, `bq_fly_move`, `bq_walk_move`, CheckBottom/DropToFloor, `bq_movestep`/`bq_step_direction`/`bq_changeyaw`/`bq_new_chase_dir`/`bq_movetogoal`, `bq_aim` (exact PF_aim now that boxes are hit), `bq_checkclient`, `bq_run_think`, `bq_physics_*`, `bq_sv_physics`, `bq_apply_cmd`, `bq_client_think` |
-| `frame.blood` | **`Game.step(mut g: Game, dt: f32, cmd: Cmd)`** — frozen engine entry point; clears sounds/unresolved/tempents/particles + write buffers at step start |
-| `server.blood` | `Cvars`, `Stats`, `Server` (+ `entity_boxes`, `sounds`, `sound_data`, `unresolved_sounds`, `tempents`, `particles`, `messages`, `msg_bufs`/`msg_pos`, `lightstyles`), `impl q1qc.HostOps for Server`, `find_sound_slot`/`flush_sounds`/`resolve_sound_origins`, `take_pending_changelevel`, `flush_models`/`flush_pending`, `bq_msg_append`/`Server.decode_msgs`/`bq_clear_msgs`, `bq_empty_lightstyles`, `Server.lightstyle_value`, `Server.trace`/`pointcontents`, `open_fs`/pack probing |
+| `frame.blood` | **`Game.step(mut g: Game, dt: f32, cmd: Cmd)`** — frozen engine entry point; clears sounds/unresolved/tempents/particles/messages + write buffers at step start; calls `bq_update_flashes` after physics |
+| `server.blood` | `Cvars`, `Stats`, `Server` (+ `entity_boxes`, `sounds`, `sound_data`, `unresolved_sounds`, `tempents`, `particles`, `messages`, `msg_bufs`/`msg_pos`, `lightstyles`), `impl q1qc.HostOps for Server`, `find_sound_slot`/`flush_sounds`/`resolve_sound_origins`, `take_pending_changelevel`, `flush_models`/`flush_pending`, `bq_msg_append`/`Server.decode_msgs`/`bq_clear_msgs`, `bq_empty_lightstyles`, `Server.lightstyle_value`, `bq_stuffcmd_is_bf`, `bq_flash_track_reset`, `bq_update_flashes`, `Server.trace`/`pointcontents`, `open_fs`/pack probing (Server + `damage_percent`/`bonus_percent`/`prev_health`/`prev_dmg_take`/`prev_dmg_save`) |
 | `spawn.blood` | `Game`, `EntLexer`, ED_LoadFromFile/ParseEdict `load_entities`, `spawn_player`/`spawn_player_parms`/`spawn_player_finish`, `load_game`, `load_game_skill`, `load_game_skill_parms`, `Game.changelevel_parms`, `fill_snapshot`/`Game.fill_snapshot` |
 | `save.blood` | `SaveError`, `SaveData`, `parse_save`, `Game.save_bytes`, `load_game_saved` |
 | `console.blood` | **`Game.console_command(mut g: Game, cmd: str) -> str`** — god/notarget/noclip/kill/give/impulse |
-| `snapshot.blood` | `RenderEntity`, `ViewState`, `Cmd`, `Snapshot` (+ Wave 4 `armor`/`items`/`weaponframe`, Wave 5 `speed`/`onground`, Wave 7 `velocity`, Wave 8 `godmode`/`biosuit`/`quad`/`invuln`/`invis`), `SoundEvent`, `TempEffect`, `TempEnt`, `Particle`, `ScreenMessage` |
+| `snapshot.blood` | `RenderEntity`, `ViewState`, `Cmd`, `Snapshot` (+ Wave 4 `armor`/`items`/`weaponframe`, Wave 5 `speed`/`onground`, Wave 7 `velocity`, Wave 8 `godmode`/`biosuit`/`quad`/`invuln`/`invis`, Wave 10 `damage_flash`/`bonus_flash`/`waterlevel`/`watertype`), `SoundEvent`, `TempEffect`, `TempEnt`, `Particle`, `ScreenMessage` |
 | `boot_tests.blood` | cvars + lexer/parser; real e1m1 boot (dir + single-PAK + snapshot/trace) |
-| `ui_tests.blood` | sounds/sound_data/fire events, HUD fields, BspModel pickups + logs, skill, changelevel, pickup touch, monster/weapon frames, lightstyles, status flags, screen messages, changelevel parms |
+| `ui_tests.blood` | sounds/sound_data/fire events, HUD fields, BspModel pickups + logs, skill, changelevel, pickup touch, monster/weapon frames, lightstyles, status flags, screen messages, changelevel parms, damage/bonus flashes, water contents |
 | `fx_tests.blood` | particles (QC SpawnBlood + hitscan blood), tempent decoder (all TE_* shapes, other SVC_*, per-step clear), real TE_GUNSHOT + spawn_tfog TE_TELEPORT, snapshot speed/onground, save/load roundtrip + resume determinism + error cases |
 | `console_tests.blood` | god/notarget flag toggles, give (set/add/items/armor), kill (ClientKill + already-dead), impulse (range/dead/QC consume), noclip (wall pass-through, upmove, toggle-off collision), unknown/engine commands |
 | `phys_tests.blood` | real e1m1: walk, jump, fire, trigger/door walk, brush trace + drop, hitscan-vs-monster, monster-hurts-player, traceline boxes, solid monster blocking |
@@ -74,6 +77,8 @@ let msg = game.console_command("give shells 50")   // no needs; "" = silent, els
 game.srv.messages                                  // per-step ScreenMessage { kind, text } print queue
 let p = game.changelevel_parms()                   // [f32;16] SV_SaveSpawnparms / SetChangeParms
 let g2 = load_game_skill_parms(target, "e1m2", 1, p)?  // boot e1m2 with that inventory
+snap.damage_flash / snap.bonus_flash               // cshift percent/255 (0..0.588 / 0.196)
+snap.waterlevel / snap.watertype                   // 0..3 + -3 water / -4 slime / -5 lava / 0
 ```
 
 `Game { pub vm, pub srv }`; `Server` owns `fs`, `models`, `phys`, `entity_boxes` (Vec<q1fs.
@@ -324,6 +329,43 @@ privileged client here).
   - `load_game_skill`/`load_game` fresh spawn unchanged (SetNewParms). `load_game_saved`
     untouched (its own state restore).
 
+## Screen flashes + contents (Wave 10)
+
+Mirrors the WinQuake client's colour-shift state (client.h `cshift_t { destcolor[3],
+percent }`, percent in 0..255 units; view.c):
+- `Snapshot.damage_flash = srv.damage_percent / 255.0`: cshifts[CSHIFT_DAMAGE].percent
+  (C view.c:337-341) clamped 0..150, so max 150/255 = 0.588. `Snapshot.bonus_flash =
+  srv.bonus_percent / 255.0`: cshifts[CSHIFT_BONUS].percent (view.c:408) = 50, max 50/255 =
+  0.196. This is the alpha `V_CalcBlend` would use (`a2 = percent/255`, view.c:497).
+- Damage trigger (V_ParseDamage, view.c:315-341; server side sv_main.c:589-599 sends
+  `svc_damage` [byte dmg_save][byte dmg_take] and resets those fields): our QC never
+  resets dmg_take/dmg_save, so per-step deltas of the player's `dmg_take` (blood) and
+  `dmg_save` (armor) are exactly the bytes C sends: `count = blood*0.5 + armor*0.5; if
+  count < 10 count = 10; percent += 3*count; clamp 0..150`. Fallback when neither field
+  moved but `prev_health - health = D > 0` (direct health edits / non-QC damage): blood =
+  D. Health increase (heal/respawn) adds nothing.
+- Bonus trigger: `stuffcmd("bf")`. C binds console command `bf` to `V_BonusFlash_f`
+  (view.c:403-409, 1074) which sets CSHIFT_BONUS percent = 50; QC pickups call
+  `stuffcmd(other, "bf\n")` (items.qc/weapon_touch, client.qc powerup pickups).
+  `bq_stuffcmd_is_bf(cmd)` splits on bytes <= 32, case-insensitive token match `bf`;
+  `HostOps.stuffcmd` then sets `bonus_percent = 50` (overwrite, like C). The retail
+  PutClientInServer does NOT send `bf` (boot stuffcmd_requests 0), so bonus starts 0.
+- Decay (V_UpdatePalette, view.c:557-564 / 643-650), run at the end of every `Game.step`
+  after events (same-frame decay like C): damage `-= dt*150` (5 per 1/30 frame), bonus
+  `-= dt*100` (3.333 per 1/30 frame), clamped at 0. So a 16-damage monster hit -> count
+  max(10,8)=10 -> +30, snapshot after that step 25/255 = 0.098, zero 5 more frames later;
+  a pickup -> 50 -> 46.667/255 = 0.183, zero after 15 frames (0.5 s).
+- Trackers `prev_health/prev_dmg_take/prev_dmg_save` are synced by
+  `bq_flash_track_reset` after boot spawn and after `load_game_saved` (no phantom damage);
+  map load/changelevel = new Server => percents and trackers reset. `save_bytes` does not
+  store damage/bonus percent (they decay out in <=0.5 s).
+- `Snapshot.waterlevel` = player `waterlevel` clamped 0..3 (u8); `Snapshot.watertype` =
+  player `watertype` when waterlevel > 0 else 0: CONTENTS_WATER -3, SLIME -4, LAVA -5
+  (player field is CONTENTS_EMPTY -1 when dry). Engine builds the contents colour
+  (V_SetContentsColor, view.c:418-434: water 130,80,50 @128; slime 0,25,5 @150; lava
+  255,80,0 @150; empty @0). C picks the colour from r_viewleaf->contents (eye point); we
+  expose the player's CheckWater value (feet/waist/eye contents of the body).
+
 ## HostOps (all implemented; `mut v: Vm` where q1qc passes it)
 
 | Callback | Behaviour |
@@ -345,7 +387,8 @@ privileged client here).
 | `particle` | fx line + counter + `Particle` (Wave 5) |
 | `write_message` | fx line + counter + append to per-dest byte stream, decodes `SVC_TEMPENTITY` into `TempEnt`s (Wave 5) |
 | `lightstyle` | fx line + counter + `lightstyles[style] = value` when style < 64 (Wave 7) |
-| `stuffcmd`/`localcmd`/`makestatic`/`on_break`/`changelevel` | fx line + counter; `changelevel` sets `pending_changelevel`; `makestatic` logs only |
+| `stuffcmd` | fx line + counter; a `bf` token sets `bonus_percent = 50` (Wave 10) |
+| `localcmd`/`makestatic`/`on_break`/`changelevel` | fx line + counter; `changelevel` sets `pending_changelevel`; `makestatic` logs only |
 
 ## Collision / entity boxes (Wave 3)
 
@@ -483,6 +526,18 @@ privileged client here).
   shells 50, nails 30, rockets 12, cells 7, weapon 1, currentammo 50, weaponmodel
   `progs/v_shot.mdl`, qc_errors 0. All-zero parms -> fresh (4353/100/25). Dead player
   (health 0) -> SetNewParms parms (`4097 100 0 25 0 0 0 1 0 ...`) -> fresh e1m2 spawn.
+- **Flashes (Wave 10)**: boot `damage_flash=0 bonus_flash=0`; item_shells pickup ->
+  `bonus_percent 50 - 3.333 = 46.666668`, `bonus_flash=0.18300654` (46.667/255), next
+  frame 43.333336, 0 after 16 frames total; damage_flash 0. Monster hits player (128 in
+  front, 16 dmg each): hp 100 -> 84 -> 68, first hit frame 53, `damage_percent=25.0`,
+  `damage_flash=0.09803922` (25/255), next frame 20.0 (decay 5/frame), 0 before next hit
+  at frame 107; after 120 frames percent 0, flash 0. Health-drop fallback (health 100 ->
+  60, no dmg_take): D=40 -> count 20 -> +60, -5 -> 55, flash 0.21568628 (55/255); heal to
+  100 adds nothing (55 -> 50).
+- **Water (Wave 10)**: dry at spawn snapshot 0/0 (fields waterlevel 0, watertype -1);
+  pool (-64,1152,-280) -> waterlevel 1, watertype -3; slime pit (0,2688,-152) ->
+  waterlevel 2, watertype -4; lava -5 verified via direct field write (e1m1 has no lava
+  in the scanned grid; waterlevel 7 clamps to 3).
 - Pilot box tests: 8 tests cover all six faces, min/max edge asymmetry, diagonal corner,
   misses, startsolid both/inside-out, zero length, Minkowski expansion (`PLAYER_MINS/MAXS`
   floor hit z 24+eps), two-box nearest, passent, NOMONSTERS (boxes skipped, brushes still
@@ -593,6 +648,14 @@ privileged client here).
   fires at LinkEdict.
 - Calling failing helpers inside the refactored spawn path needs `?` on tail/return calls
   (`spawn_player_finish(...)?`, `return load_game_skill(...)?`, `bq_load_game_impl(...)?`).
+- **Wave 10 gaps**: no destcolor output (engine knows the C colours; damage colour depends
+  on armor>blood / armor>0 in C which we don't expose); damage trigger uses dmg_take/
+  dmg_save deltas (C sends those bytes via svc_damage; there is no svc_damage message in
+  this game) with a health-drop fallback, so an armor-only hit (dmg_save>0, health
+  unchanged) still flashes via the dmg_save delta; bonus only triggers on `bf` stuffcmd
+  (what QC sends — not on item touch directly); flash state not serialized in save_bytes;
+  contents tint needs engine V_SetContentsColor (player watertype is body-based, C uses
+  view-leaf contents).
 - `for ... else { false }` for searched loops (lint); `Vec.truncate(n)` trims; `??` needs a
   fallback; `"${f32}"` formats; `t_bq_*` test helpers, keep names unique in package.
 - Console scar: `i64` has no `.to_i32_sat()` (clamp by hand then `.to_i32()`); `u8` byte

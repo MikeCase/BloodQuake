@@ -241,6 +241,16 @@ pub struct Server {
     /// SVC/TE ids already logged as unknown (log once).
     pub unknown_svc_logged: Vec<u8> = Vec.new<u8>()
     pub unknown_te_logged: Vec<u8> = Vec.new<u8>()
+    /// Screen-flash state mirroring the C client's cshifts (Wave 10):
+    /// cshifts[CSHIFT_DAMAGE].percent (0..150) and cshifts[CSHIFT_BONUS].percent
+    /// (0..50) in C's 0..255 colour-shift units. Snapshot exposes percent/255.
+    pub damage_percent: f32 = 0.0
+    pub bonus_percent: f32 = 0.0
+    /// Previous-frame player values used to derive svc_damage / health drops
+    /// (reset after boot and after load_game_saved).
+    pub prev_health: f32 = 0.0
+    pub prev_dmg_take: f32 = 0.0
+    pub prev_dmg_save: f32 = 0.0
     /// Light styles (svc_lightstyle strings), 64 entries (style 0..63),
     /// `""` = unset/default. Filled by HostOps.lightstyle (worldspawn/light
     /// entities + map lights, 22 calls at e1m1 boot) and NOT cleared per step:
@@ -820,6 +830,86 @@ priv fn Server.decode_dest(mut s: Server, d: u64) {
     }
 }
 
+/// True when a stuffcmd line contains the console command `bf` (the C client
+/// binds "bf" to V_BonusFlash_f; QC sends "bf\n" on pickups). Tokens split on
+/// bytes <= 32; command names are case-insensitive like Cmd_ExecuteString.
+pub fn bq_stuffcmd_is_bf(cmd: str) -> bool {
+    let n = cmd.len()
+    let i = 0u64
+    while i < n {
+        while i < n && cmd.byte(i) <= 32 {
+            i += 1
+        }
+        let start = i
+        while i < n && cmd.byte(i) > 32 {
+            i += 1
+        }
+        if i > start {
+            let tok = ""
+            let k = start
+            while k < i {
+                let c = cmd.byte(k)
+                if c >= 'A' && c <= 'Z' {
+                    std.text.push_byte(mut tok, (c + 32) & 127)
+                } else {
+                    std.text.push_byte(mut tok, c & 127)
+                }
+                k += 1
+            }
+            if tok == "bf" {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Sync the flash trackers to the player's current fields (after boot spawn
+/// or a save restore) so the first step has no phantom damage.
+pub fn bq_flash_track_reset(mut srv: Server, vm: q1qc.Vm) {
+    let pe = PLAYER_EDICT
+    srv.prev_health = bq_ef(vm, pe, srv.fields.health)
+    srv.prev_dmg_take = bq_ef(vm, pe, srv.fields.dmg_take)
+    srv.prev_dmg_save = bq_ef(vm, pe, srv.fields.dmg_save)
+}
+
+/// One frame of damage / bonus cshift mirroring (C client view.c):
+///  - V_ParseDamage: armor = dmg_save, blood = dmg_take (SV_WriteClientdata
+///    resets those per frame; our QC never resets them, so frame deltas are
+///    the sent bytes). count = blood*0.5 + armor*0.5; if count < 10 count = 10;
+///    percent += 3*count; clamp 0..150. Fallback when neither field moved but
+///    health dropped by D: blood = D (covers direct health edits).
+///  - V_BonusFlash_f already set bonus_percent = 50 from stuffcmd("bf").
+///  - decay (V_UpdatePalette): damage percent -= dt*150, bonus -= dt*100,
+///    both clamped at 0.
+pub fn bq_update_flashes(mut srv: Server, vm: q1qc.Vm, dt: f32) {
+    let pe = PLAYER_EDICT
+    let f = srv.fields
+    let hp = bq_ef(vm, pe, f.health)
+    let tk = bq_ef(vm, pe, f.dmg_take)
+    let sv = bq_ef(vm, pe, f.dmg_save)
+    let d_take = tk - srv.prev_dmg_take
+    let d_save = sv - srv.prev_dmg_save
+    let d_hp = srv.prev_health - hp
+    srv.prev_health = hp
+    srv.prev_dmg_take = tk
+    srv.prev_dmg_save = sv
+    // Negative deltas mean the fields were reset/replaced: ignore.
+    let blood = if d_take > 0.0 { d_take } else if d_hp > 0.0 { d_hp } else { 0.0 }
+    let armor = if d_save > 0.0 { d_save } else { 0.0 }
+    if blood > 0.0 || armor > 0.0 {
+        let count = blood * 0.5 + armor * 0.5
+        let clamped = if count < 10.0 { 10.0 } else { count }
+        let np = srv.damage_percent + 3.0 * clamped
+        srv.damage_percent = if np > 150.0 { 150.0 } else if np < 0.0 { 0.0 } else { np }
+    }
+    // Decay after this frame's events (V_UpdatePalette runs once per frame).
+    let nd = srv.damage_percent - dt * 150.0
+    srv.damage_percent = if nd <= 0.0 { 0.0 } else { nd }
+    let nb = srv.bonus_percent - dt * 100.0
+    srv.bonus_percent = if nb <= 0.0 { 0.0 } else { nb }
+}
+
 /// 64 empty light style slots (svc_lightstyle indices 0..63).
 pub fn bq_empty_lightstyles() -> Vec<str> {
     let v = Vec.with_capacity<str>(64)
@@ -929,6 +1019,11 @@ impl q1qc.HostOps for Server {
         h.stats.stuffcmd_requests += 1
         let line = "stuffcmd: client=${client} cmd=${cmd}"
         h.fx.push(line)
+        // V_BonusFlash_f: QC pickups send "bf" via stuffcmd; the C client
+        // console runs `bf` -> cshifts[CSHIFT_BONUS].percent = 50.
+        if bq_stuffcmd_is_bf(cmd) {
+            h.bonus_percent = 50.0
+        }
     }
 
     fn localcmd(mut h: Server, cmd: str) {

@@ -37,5 +37,7 @@ pub fn Game.step(mut g: Game, dt: f32, cmd: Cmd) {
     bq_client_think(mut g.vm, mut g.srv, cmd, step_dt)
     // SV_Physics
     bq_sv_physics(mut g.vm, mut g.srv, step_dt)
+    // Damage / bonus screen-flash mirror (C client view.c cshifts) + decay.
+    bq_update_flashes(mut g.srv, g.vm, step_dt)
     resolve_sound_origins(g.vm, mut g.srv)
 }
