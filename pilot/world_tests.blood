@@ -225,6 +225,10 @@ test "quad face triangulates with expected UVs, lightmap ref, lu/lv and mips" {
     assert lm.num_styles == 1
     assert lm.samples.len() == 4
     assert lm.samples[0] == 0x10 && lm.samples[1] == 0x20 && lm.samples[2] == 0x30 && lm.samples[3] == 0x40
+    // Texel (0,0) is at s=texturemins[0]=0,t=texturemins[1]=0 on plane z=0.
+    assert lm.origin[0] == 0.0 && lm.origin[1] == 0.0 && lm.origin[2] == 0.0
+    assert lm.s_step[0] == 16.0 && lm.s_step[1] == 0.0 && lm.s_step[2] == 0.0
+    assert lm.t_step[0] == 0.0 && lm.t_step[1] == 16.0 && lm.t_step[2] == 0.0
 
     // Face 0 is a quad: fan (0,1,2) + (0,2,3) = 2 triangles = 6 vertices.
     let v = world.batches[0].vertices
@@ -463,4 +467,71 @@ test "sky and turb faces emit special batches with their own kind" {
     assert world2.lightmaps.len() == 0
     assert world2.batches[0].vertices[0].lm == 0xFFFFFFFF
     assert world2.batches[0].vertices[0].lu == 0.0 && world2.batches[0].vertices[0].lv == 0.0
+}
+
+priv fn wt_abs_f32(v: f32) -> f32 {
+    if v < 0.0 {
+        -v
+    } else {
+        v
+    }
+}
+
+priv fn wt_rotated_bsp() -> Vec<u8> {
+    let raw = wt_quad_bsp()
+    let pl_ofs = wt_lump_ofs(raw, LUMP_PLANES)
+    // plane normal (0, 0.6, 0.8), dist 10
+    let p1 = wt_patch_u32(raw, pl_ofs, std.f32.to_bits(0.0))
+    let p2 = wt_patch_u32(p1, pl_ofs + 4, std.f32.to_bits(0.6))
+    let p3 = wt_patch_u32(p2, pl_ofs + 8, std.f32.to_bits(0.8))
+    let p4 = wt_patch_u32(p3, pl_ofs + 12, std.f32.to_bits(10.0))
+    let ti_ofs = wt_lump_ofs(p4, LUMP_TEXINFO)
+    // texinfo0 t row = (0, 0.8, -0.6, 0) (in-plane, orthogonal to normal and s)
+    let q1 = wt_patch_u32(p4, ti_ofs + 16, std.f32.to_bits(0.0))
+    let q2 = wt_patch_u32(q1, ti_ofs + 20, std.f32.to_bits(0.8))
+    let q3 = wt_patch_u32(q2, ti_ofs + 24, std.f32.to_bits(-0.6))
+    wt_patch_u32(q3, ti_ofs + 28, std.f32.to_bits(0.0))
+}
+
+test "lightmap frame reconstructs world positions on a rotated face" {
+    let bsp = Bsp.parse(std.bytes.Bytes.from_vec(wt_rotated_bsp()))?
+    let world = build_world(bsp, wt_palette()?)
+    assert world.lightmaps.len() == 1
+    let lm = world.lightmaps[0]
+    let tx = bsp.texinfos[0]
+    let pl = bsp.planes[0]
+    assert lm.width == 2 && lm.height == 2
+
+    // Step projections: +16 along each axis; orthogonal to the other axis/plane.
+    let s_dot_s = lm.s_step[0] * tx.vecs[0][0] + lm.s_step[1] * tx.vecs[0][1] + lm.s_step[2] * tx.vecs[0][2]
+    let s_dot_t = lm.s_step[0] * tx.vecs[1][0] + lm.s_step[1] * tx.vecs[1][1] + lm.s_step[2] * tx.vecs[1][2]
+    let s_dot_n = lm.s_step[0] * pl.normal[0] + lm.s_step[1] * pl.normal[1] + lm.s_step[2] * pl.normal[2]
+    let t_dot_s = lm.t_step[0] * tx.vecs[0][0] + lm.t_step[1] * tx.vecs[0][1] + lm.t_step[2] * tx.vecs[0][2]
+    let t_dot_t = lm.t_step[0] * tx.vecs[1][0] + lm.t_step[1] * tx.vecs[1][1] + lm.t_step[2] * tx.vecs[1][2]
+    let t_dot_n = lm.t_step[0] * pl.normal[0] + lm.t_step[1] * pl.normal[1] + lm.t_step[2] * pl.normal[2]
+    assert wt_abs_f32(s_dot_s - 16.0) < 0.001
+    assert wt_abs_f32(s_dot_t) < 0.001
+    assert wt_abs_f32(s_dot_n) < 0.001
+    assert wt_abs_f32(t_dot_s) < 0.001
+    assert wt_abs_f32(t_dot_t - 16.0) < 0.001
+    assert wt_abs_f32(t_dot_n) < 0.001
+
+    // Every corner reconstructs to s=16*x, t=16*y and lies on the face plane.
+    let x = 0
+    while x < lm.width {
+        let y = 0
+        while y < lm.height {
+            let px = lm.origin[0] + x.to_f32() * lm.s_step[0] + y.to_f32() * lm.t_step[0]
+            let py = lm.origin[1] + x.to_f32() * lm.s_step[1] + y.to_f32() * lm.t_step[1]
+            let pz = lm.origin[2] + x.to_f32() * lm.s_step[2] + y.to_f32() * lm.t_step[2]
+            let s_val = px * tx.vecs[0][0] + py * tx.vecs[0][1] + pz * tx.vecs[0][2] + tx.vecs[0][3]
+            let t_val = px * tx.vecs[1][0] + py * tx.vecs[1][1] + pz * tx.vecs[1][2] + tx.vecs[1][3]
+            let d_val = px * pl.normal[0] + py * pl.normal[1] + pz * pl.normal[2] - pl.dist
+            assert wt_abs_f32(s_val - (lm.origin[0] * 0.0 + x.to_f32() * 16.0)) < 0.01
+            assert wt_abs_f32(t_val - (y.to_f32() * 16.0)) < 0.01
+            assert wt_abs_f32(d_val) < 0.01
+            y += 1
+        }
+        x += 1
+    }
 }

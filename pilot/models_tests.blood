@@ -238,6 +238,9 @@ test "ModelStore load_named loads standalone BSP brush model with palette" {
         assert data.lightmaps[0].width == 2 && data.lightmaps[0].height == 2
         assert data.lightmaps[0].num_styles == 1
         assert data.lightmaps[0].samples[0] == 0x10
+        assert data.lightmaps[0].origin[0] == 0.0 && data.lightmaps[0].origin[2] == 0.0
+        assert data.lightmaps[0].s_step[0] == 16.0 && data.lightmaps[0].s_step[2] == 0.0
+        assert data.lightmaps[0].t_step[1] == 16.0 && data.lightmaps[0].t_step[2] == 0.0
         assert data.batches[0].vertices[0].lm == 0
         // R7: legacy r/g/b are white; lighting comes from the face lightmap.
         assert data.batches[0].vertices[0].r == 255
