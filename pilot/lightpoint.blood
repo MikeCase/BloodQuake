@@ -1,0 +1,194 @@
+// BloodQuake pilot: entity light sampling from BSP lightmaps.
+//
+// Port of WinQuake gl_rlight.c R_LightPoint / RecursiveLightPoint (lines
+// 236-357):
+//   - R_LightPoint drops from p to p - (0,0,2048), then walks hull-0 nodes
+//     from node 0 with RecursiveLightPoint.
+//   - RecursiveLightPoint returns -1 when a leaf (contents < 0) is reached;
+//     otherwise it splits the segment by the node plane (front/back), recurses
+//     the front side first, then checks the node's faces at the crossing point
+//     using the face's texinfo vecs and texturemins/extents box.
+//   - SURF_DRAWTILED (sky and turbulent) faces are skipped.
+//   - A spatially matching face with no samples (lightofs == -1) made C return
+//     0 immediately; a face with styles[0] == 255 has no usable lightmap here.
+//     Both cases stop the trace and report hit=false.
+//   - For a lit face the raw per-style lightdata bytes at the hit texel are
+//     returned (style slot j: lightdata[lightofs + j*width*height +
+//     dt*width + ds], width=(extents[0]>>4)+1, height=(extents[1]>>4)+1).
+//     The engine combines them with its lightstyle values and >>7 like
+//     R_BuildLightMap. GLQuake's R_LightPoint has no r_ambient or dlight
+//     addition inside itself (gl_rmain.c adds dlights and ambient afterwards).
+
+namespace q1fs
+
+@derive(Copy, Eq, Show)
+pub struct LightPoint {
+    pub hit: bool
+    pub samples: [u8; 4]
+    pub styles: [u8; 4]
+    pub num_styles: u64
+}
+
+@derive(Copy)
+priv struct LpResult {
+    pub lp: LightPoint
+    pub face: u64
+}
+
+priv fn lp_miss() -> LightPoint {
+    LightPoint {
+        hit: false,
+        samples: [0, 0, 0, 0],
+        styles: [255, 255, 255, 255],
+        num_styles: 0,
+    }
+}
+
+priv fn lp_child(bsp: Bsp, child: i16, start: [f32; 3], end: [f32; 3]) -> Option<LpResult> {
+    if child < 0 {
+        return .None // leaf (contents < 0): R_RecursiveLightPoint returns -1
+    }
+    lp_trace_node(bsp, child.to_u64(), start, end)
+}
+
+priv fn lp_trace_node(bsp: Bsp, node_idx: u64, start: [f32; 3], end: [f32; 3]) -> Option<LpResult> {
+    if node_idx >= bsp.nodes.len() {
+        return .None
+    }
+    let node = bsp.nodes[node_idx]
+    let pi = node.planenum
+    if pi >= bsp.planes.len() {
+        return .None
+    }
+    let plane = bsp.planes[pi]
+    let front = start[0] * plane.normal[0]
+        + start[1] * plane.normal[1]
+        + start[2] * plane.normal[2]
+        - plane.dist
+    let back = end[0] * plane.normal[0]
+        + end[1] * plane.normal[1]
+        + end[2] * plane.normal[2]
+        - plane.dist
+    let side: u64 = if front < 0.0 { 1 } else { 0 }
+    let same_side = (front < 0.0) == (back < 0.0)
+    if same_side {
+        return lp_child(bsp, node.children[side], start, end)
+    }
+
+    let frac = front / (front - back)
+    let mid = [
+        start[0] + (end[0] - start[0]) * frac,
+        start[1] + (end[1] - start[1]) * frac,
+        start[2] + (end[2] - start[2]) * frac,
+    ]
+
+    // Front side first.
+    match lp_child(bsp, node.children[side], start, mid) {
+        .Some(r) => return .Some(r),
+        .None => {}
+    }
+    if (front < 0.0) == (back < 0.0) {
+        return .None
+    }
+
+    // Check the node's faces against the crossing point `mid`.
+    let first = node.firstface.to_u64()
+    let count = node.numfaces.to_u64()
+    if first <= bsp.faces.len() && count <= bsp.faces.len() - first {
+        for k in 0..count {
+            let fi = first + k
+            let f = bsp.faces[fi]
+            if (f.flags & SURF_DRAWTILED) != 0 {
+                continue // sky/turbulent: no lightmaps
+            }
+            if f.texinfo >= bsp.texinfos.len() {
+                continue
+            }
+            let tx = bsp.texinfos[f.texinfo]
+            let s_val = mid[0] * tx.vecs[0][0]
+                + mid[1] * tx.vecs[0][1]
+                + mid[2] * tx.vecs[0][2]
+                + tx.vecs[0][3]
+            let t_val = mid[0] * tx.vecs[1][0]
+                + mid[1] * tx.vecs[1][1]
+                + mid[2] * tx.vecs[1][2]
+                + tx.vecs[1][3]
+            let s_i = s_val.to_i64()
+            let t_i = t_val.to_i64()
+            let tm_s = f.texturemins[0].to_i64()
+            let tm_t = f.texturemins[1].to_i64()
+            if s_i < tm_s || t_i < tm_t {
+                continue
+            }
+            let ds = s_i - tm_s
+            let dt = t_i - tm_t
+            if ds > f.extents[0].to_i64() || dt > f.extents[1].to_i64() {
+                continue
+            }
+
+            // Face spatially hit. No lightmap -> hit=false and stop the trace.
+            if f.lightofs < 0 || f.styles[0] == 255 {
+                return .Some(LpResult { lp: lp_miss(), face: fi })
+            }
+            let width = ((f.extents[0].to_i64() >> 4) + 1).to_u64()
+            let height = ((f.extents[1].to_i64() >> 4) + 1).to_u64()
+            let sx = (ds >> 4).to_u64()
+            let ty = (dt >> 4).to_u64()
+            let pixel = ty * width + sx
+            let ns: u64 = 0
+            while ns < MAXLIGHTMAPS && f.styles[ns] != 255 {
+                ns += 1
+            }
+            let surfsize = width * height
+            let off = f.lightofs.to_u64()
+            let need = surfsize * ns
+            if ns == 0 || off > bsp.lightdata.len() || need > bsp.lightdata.len() - off {
+                return .Some(LpResult { lp: lp_miss(), face: fi })
+            }
+            let samples = [0u8; 4]
+            for j in 0..ns {
+                samples[j] = bsp.lightdata[off + j * surfsize + pixel]
+            }
+            let lp = LightPoint {
+                hit: true,
+                samples,
+                styles: f.styles,
+                num_styles: ns,
+            }
+            return .Some(LpResult { lp, face: fi })
+        }
+    }
+
+    // Back side.
+    let other: u64 = if side == 0 { 1 } else { 0 }
+    lp_child(bsp, node.children[other], mid, end)
+}
+
+fn lp_trace(bsp: Bsp, point: [f32; 3]) -> Option<LpResult> {
+    if bsp.nodes.len() == 0 || bsp.lightdata.len() == 0 {
+        return .None
+    }
+    let end = [point[0], point[1], point[2] - 2048.0]
+    lp_trace_node(bsp, 0, point, end)
+}
+
+pub fn light_point(bsp: Bsp, point: [f32; 3]) -> LightPoint {
+    match lp_trace(bsp, point) {
+        .Some(r) => r.lp,
+        .None => lp_miss(),
+    }
+}
+
+/// Face index hit by the same trace, when the hit face has a lightmap.
+pub fn light_point_face(bsp: Bsp, point: [f32; 3]) -> Option<u64> {
+    match lp_trace(bsp, point) {
+        .Some(r) => {
+            if r.lp.hit {
+                .Some(r.face)
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}

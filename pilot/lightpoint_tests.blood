@@ -1,0 +1,105 @@
+namespace q1fs
+
+// Synthetic light_point tests, built on bsp_tests' bt_phys_bsp(): a single
+// node split by plane z=0 with one triangle floor face (extents 16x16,
+// lightdata 0x10/0x20/0x30/0x40, styles [0,255,255,255]).
+
+priv fn lp_u32(raw: [u8], at: u64) -> u32 {
+    raw[at].to_u32()
+        | (raw[at + 1].to_u32() << 8)
+        | (raw[at + 2].to_u32() << 16)
+        | (raw[at + 3].to_u32() << 24)
+}
+
+priv fn lp_lump_ofs(raw: Vec<u8>, lump: u64) -> u64 {
+    lp_u32(raw, 4 + lump * 8).to_u64()
+}
+
+priv fn lp_patch_u32(raw: Vec<u8>, at: u64, v: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(raw.len())
+    b.push_bytes(raw.view_of())
+    b.put_u32_le(at, v)
+    b.into_vec()
+}
+
+priv fn lp_multistyle_bsp() -> Vec<u8> {
+    let raw = bt_phys_bsp()
+    let face_ofs = lp_lump_ofs(raw, LUMP_FACES)
+    // styles [0,1,255,255] little-endian u32 = 0xffff0100
+    let p1 = lp_patch_u32(raw, face_ofs + 12, 0xffff0100)
+    let b = std.bytes.Bytes.with_capacity(p1.len() + 8)
+    b.push_bytes(p1.view_of())
+    let bytes: [u8; 8] = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80]
+    for x in bytes {
+        b.push_byte(x)
+    }
+    let new_ofs = p1.len().to_u32()
+    b.put_u32_le(4 + LUMP_LIGHTING * 8, new_ofs)
+    b.put_u32_le(8 + LUMP_LIGHTING * 8, 8)
+    b.into_vec()
+}
+
+test "light_point hits the floor face and indexes raw lightmap pixels" {
+    let bsp = Bsp.parse(std.bytes.Bytes.from_vec(bt_phys_bsp()))?
+    // Above the floor triangle: crosses z=0 at (4,4,0) -> texel (0,0).
+    let lp = light_point(bsp, [4.0, 4.0, 50.0])
+    assert lp.hit
+    assert lp.num_styles == 1
+    assert lp.styles[0] == 0 && lp.styles[1] == 255
+    assert lp.samples[0] == 0x10
+    assert light_point_face(bsp, [4.0, 4.0, 50.0]) is .Some(0)
+
+    // (16,4): ds=16 -> texel x=1, y=0 -> pixel index 1 -> 0x20.
+    let lp2 = light_point(bsp, [16.0, 4.0, 50.0])
+    assert lp2.hit && lp2.samples[0] == 0x20
+    // (4,16): dt=16 -> texel x=0, y=1 -> pixel index 2 -> 0x30.
+    let lp3 = light_point(bsp, [4.0, 16.0, 50.0])
+    assert lp3.hit && lp3.samples[0] == 0x30
+
+    // Outside the face extents box -> miss.
+    let outside = light_point(bsp, [100.0, 100.0, 50.0])
+    assert !outside.hit
+    assert outside.num_styles == 0
+    assert light_point_face(bsp, [100.0, 100.0, 50.0]).is_none()
+}
+
+test "light_point returns hit=false for no-lightmap and sky faces" {
+    let raw = bt_phys_bsp()
+    let face_ofs = lp_lump_ofs(raw, LUMP_FACES)
+    // lightofs == -1
+    let no_lm_raw = lp_patch_u32(raw, face_ofs + 16, 0xffffffff)
+    let bsp = Bsp.parse(std.bytes.Bytes.from_vec(no_lm_raw))?
+    let lp = light_point(bsp, [4.0, 4.0, 50.0])
+    assert !lp.hit
+    assert lp.num_styles == 0
+    assert light_point_face(bsp, [4.0, 4.0, 50.0]).is_none()
+
+    // styles[0] == 255 (all 255)
+    let raw2 = bt_phys_bsp()
+    let no_styles = lp_patch_u32(raw2, face_ofs + 12, 0xffffffff)
+    let bsp2 = Bsp.parse(std.bytes.Bytes.from_vec(no_styles))?
+    assert !light_point(bsp2, [4.0, 4.0, 50.0]).hit
+
+    // sky texture -> SURF_DRAWTILED, skipped by the trace
+    let raw3 = bt_phys_bsp()
+    let tex_ofs = lp_lump_ofs(raw3, LUMP_TEXTURES)
+    // bt_phys_bsp/bt_minimal texture lump: num=1, dataofs[0]=8, miptex at +8
+    let sky_raw = lp_patch_u32(raw3, tex_ofs + 8, 0x00796b73) // "sky\0"
+    let bsp3 = Bsp.parse(std.bytes.Bytes.from_vec(sky_raw))?
+    assert !light_point(bsp3, [4.0, 4.0, 50.0]).hit
+    assert light_point_face(bsp3, [4.0, 4.0, 50.0]).is_none()
+}
+
+test "light_point multi-style face returns raw samples per style" {
+    let bsp = Bsp.parse(std.bytes.Bytes.from_vec(lp_multistyle_bsp()))?
+    let lp = light_point(bsp, [4.0, 4.0, 50.0])
+    assert lp.hit
+    assert lp.num_styles == 2
+    assert lp.styles[0] == 0 && lp.styles[1] == 1 && lp.styles[2] == 255
+    assert lp.samples[0] == 0x10 && lp.samples[1] == 0x50
+
+    let lp2 = light_point(bsp, [16.0, 4.0, 50.0])
+    assert lp2.hit && lp2.samples[0] == 0x20 && lp2.samples[1] == 0x60
+    let lp3 = light_point(bsp, [4.0, 16.0, 50.0])
+    assert lp3.hit && lp3.samples[0] == 0x30 && lp3.samples[1] == 0x70
+}
