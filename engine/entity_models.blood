@@ -325,6 +325,129 @@ pub fn AnimState.entry(a: AnimState, i: u64) -> AnimEntry {
     }
 }
 
+/// Entity origin interpolation step in seconds: QC monsters/items move at
+/// 10 Hz (nextthink +0.1), so `t` advances by dt / 0.1 (same cadence as
+/// ANIM_BLEND_STEP).
+pub const INTERP_STEP: f32 = 0.1
+/// Snapshot origin jump larger than this (world units) is a teleport /
+/// respawn / reused edict id: snap instead of gliding (normal 10 Hz monster
+/// steps are <= ~40 units; C CL_RelinkEntities gl_main.c:498 uses 100).
+pub const INTERP_SNAP_DIST: f32 = 128.0
+
+/// Per-entity origin blend state, keyed by `RenderEntity.id` (snapshot order
+/// shifts as entities spawn/die, so a parallel Vec cannot be indexed blindly):
+/// `from` -> `to` over `t` in 0..1; `last` = origin rendered on the previous
+/// frame (for the per-frame delta stat).
+@derive(Copy) pub struct InterpEntry {
+    pub id: u32 = 0
+    pub from: [f32; 3] = [0.0, 0.0, 0.0]
+    pub to: [f32; 3] = [0.0, 0.0, 0.0]
+    pub t: f32 = 1.0
+    pub last: [f32; 3] = [0.0, 0.0, 0.0]
+}
+
+/// Renderable origin interpolation state for the snapshot entities (dogs and
+/// monsters jump 10-40 units once per 10 Hz think at 120 fps without it).
+/// `entries[i]` is parallel to the current snapshot's entities (entities are
+/// ascending by id; `advance` merge-walks previous entries by id):
+///   - id not seen before -> static at its origin (t = 1, last = origin)
+///   - origin == stored `to` -> keep blending, t += dt / INTERP_STEP
+///   - origin differs: d = |origin - to|; d > INTERP_SNAP_DIST -> snap
+///     (from = to = origin, t = 1); else from = current lerp(from,to,t),
+///     to = origin, t = 0. `blends` counts the blended moves, `snaps` the
+///     teleports; `max_step` = largest blended snapshot step, `max_frame_delta`
+///     = largest per-frame change of a rendered origin.
+/// Linear blend (Quake CL_LerpPoint is linear; smoothstep would pulse the
+/// velocity at every 10 Hz boundary). Angles are not interpolated. Brush
+/// entities (doors/platforms) move every frame already and keep snapshot
+/// origins; the viewmodel is not interpolated.
+pub struct InterpState {
+    pub entries: Vec<InterpEntry>
+    pub blends: u64
+    pub snaps: u64
+    pub max_step: f32
+    /// Largest per-frame rendered-origin change seen (any entity).
+    pub max_frame_delta: f32
+    /// Entity-frames whose rendered origin moved, and the summed movement
+    /// (average = sum / moved_frames).
+    pub moved_frames: u64
+    pub sum_frame_delta: f32
+}
+
+pub fn InterpState.new() -> InterpState {
+    InterpState { entries: [], blends: 0, snaps: 0, max_step: 0.0, max_frame_delta: 0.0, moved_frames: 0, sum_frame_delta: 0.0 }
+}
+
+pub fn InterpState.reset(mut s: InterpState) {
+    s.entries.clear()
+}
+
+pub fn interp_lerp(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+}
+
+/// Advance every entity's origin blend by `dt` for this frame's snapshot.
+pub fn InterpState.advance(mut s: InterpState, entities: [RenderEntity], dt: f32) {
+    let next: Vec<InterpEntry> = Vec.with_capacity(entities.len())
+    let prev_len = s.entries.len()
+    let j: u64 = 0
+    for i in 0..entities.len() {
+        let re = entities[i]
+        while j < prev_len && s.entries[j].id < re.id {
+            j += 1
+        }
+        let e = if j < prev_len && s.entries[j].id == re.id {
+            let p = s.entries[j]
+            let cur = interp_lerp(p.from, p.to, p.t)
+            let dx = re.origin[0] - p.to[0]
+            let dy = re.origin[1] - p.to[1]
+            let dz = re.origin[2] - p.to[2]
+            if dx == 0.0 && dy == 0.0 && dz == 0.0 {
+                InterpEntry { id: re.id, from: p.from, to: p.to, t: p.t, last: p.last }
+            } else {
+                let d = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+                if d > INTERP_SNAP_DIST {
+                    s.snaps += 1
+                    InterpEntry { id: re.id, from: re.origin, to: re.origin, t: 1.0, last: p.last }
+                } else {
+                    s.blends += 1
+                    if d > s.max_step {
+                        s.max_step = d
+                    }
+                    InterpEntry { id: re.id, from: cur, to: re.origin, t: 0.0, last: p.last }
+                }
+            }
+        } else {
+            InterpEntry { id: re.id, from: re.origin, to: re.origin, t: 1.0, last: re.origin }
+        }
+        let nt = e.t + dt / INTERP_STEP
+        let e2 = InterpEntry { id: e.id, from: e.from, to: e.to, t: if nt > 1.0 { 1.0 } else { nt }, last: e.last }
+        let now_pos = interp_lerp(e2.from, e2.to, e2.t)
+        let ddx = now_pos[0] - e2.last[0]
+        let ddy = now_pos[1] - e2.last[1]
+        let ddz = now_pos[2] - e2.last[2]
+        let fdelta = std.f32.sqrt(ddx * ddx + ddy * ddy + ddz * ddz)
+        if fdelta > s.max_frame_delta {
+            s.max_frame_delta = fdelta
+        }
+        if fdelta > 0.0 {
+            s.moved_frames += 1
+            s.sum_frame_delta += fdelta
+        }
+        next.push(InterpEntry { id: e2.id, from: e2.from, to: e2.to, t: e2.t, last: now_pos })
+    }
+    s.entries = next
+}
+
+/// Rendered origin for snapshot index `i` (the interpolated position).
+pub fn InterpState.origin_at(s: InterpState, i: u64) -> [f32; 3] {
+    if i < s.entries.len() {
+        s.entries[i].last
+    } else {
+        [0.0, 0.0, 0.0]
+    }
+}
+
 /// Palette-expand an 8-bit indexed image into RGB8 (3 bytes per pixel).
 pub fn expand_rgb(palette: q1fs.Palette, pixels: [u8]) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity(pixels.len() * 3)
@@ -622,15 +745,15 @@ test "anim_step_state" {
     // transitions count blends and blend frames.
     let st = AnimState.new()
     let ents: Vec<RenderEntity> = [
-        RenderEntity { model: 1, origin: [0.0, 0.0, 0.0], angles: [0.0, 0.0, 0.0], frame: 0, skin: 0, effects: 0 },
-        RenderEntity { model: 2, origin: [10.0, 0.0, 0.0], angles: [0.0, 0.0, 0.0], frame: 5, skin: 0, effects: 0 },
+        RenderEntity { id: 10, model: 1, origin: [0.0, 0.0, 0.0], angles: [0.0, 0.0, 0.0], frame: 0, skin: 0, effects: 0 },
+        RenderEntity { id: 11, model: 2, origin: [10.0, 0.0, 0.0], angles: [0.0, 0.0, 0.0], frame: 5, skin: 0, effects: 0 },
     ]
     st.advance(ents.view_of(), 0.016)
     assert st.entries.len() == 2 && st.blends == 0 && st.entry(0).cur == 0 && st.entry(1).cur == 5
     // Entity 0 advances to frame 1 -> blend starts...
     let ents2: Vec<RenderEntity> = [
-        RenderEntity { model: 1, origin: [0.0, 0.0, 0.0], angles: [0.0, 0.0, 0.0], frame: 1, skin: 0, effects: 0 },
-        RenderEntity { model: 2, origin: [10.0, 0.0, 0.0], angles: [0.0, 0.0, 0.0], frame: 5, skin: 0, effects: 0 },
+        RenderEntity { id: 10, model: 1, origin: [0.0, 0.0, 0.0], angles: [0.0, 0.0, 0.0], frame: 1, skin: 0, effects: 0 },
+        RenderEntity { id: 11, model: 2, origin: [10.0, 0.0, 0.0], angles: [0.0, 0.0, 0.0], frame: 5, skin: 0, effects: 0 },
     ]
     st.advance(ents2.view_of(), 0.016)
     assert st.blends == 1 && st.entry(0).prev == 0 && st.entry(0).cur == 1 && st.entry(0).t < 0.2 && st.blend_frames == 1
@@ -641,10 +764,103 @@ test "anim_step_state" {
     assert st.entry(0).t > 0.9 && st.entry(0).t <= 1.0
     // Entity count change -> table rebuilt static (no blends).
     let ents3: Vec<RenderEntity> = [
-        RenderEntity { model: 1, origin: [0.0, 0.0, 0.0], angles: [0.0, 0.0, 0.0], frame: 3, skin: 0, effects: 0 },
+        RenderEntity { id: 10, model: 1, origin: [0.0, 0.0, 0.0], angles: [0.0, 0.0, 0.0], frame: 3, skin: 0, effects: 0 },
     ]
     let b_before = st.blends
     st.advance(ents3.view_of(), 0.016)
     assert st.entries.len() == 1 && st.blends == b_before && st.entry(0).cur == 3 && st.entry(0).t == 1.0
     assert st.entry(5).model == 0 && st.entry(5).t == 1.0
+}
+
+test "interp_math" {
+    let z: [f32; 3] = [0.0, 0.0, 0.0]
+    let st = InterpState.new()
+    let e1: Vec<RenderEntity> = [RenderEntity { id: 7, model: 1, origin: [10.0, 0.0, 0.0], angles: z, frame: 0, skin: 0, effects: 0 }]
+    // First appearance: static at its origin, no blend, no snap, no delta.
+    st.advance(e1.view_of(), 0.016)
+    assert st.entries.len() == 1 && st.entries[0].id == 7 && st.blends == 0 && st.snaps == 0
+    assert st.origin_at(0)[0] == 10.0 && st.max_frame_delta == 0.0 && st.entries[0].t == 1.0
+
+    // 10 Hz move of 20 units, 120 fps frames (dt = 1/120): blend over 0.1 s.
+    let e2: Vec<RenderEntity> = [RenderEntity { id: 7, model: 1, origin: [30.0, 0.0, 0.0], angles: z, frame: 0, skin: 0, effects: 0 }]
+    st.advance(e2.view_of(), 0.008333333)
+    assert st.blends == 1 && st.snaps == 0
+    assert st.entries[0].from[0] == 10.0 && st.entries[0].to[0] == 30.0
+    assert st.entries[0].t > 0.08 && st.entries[0].t < 0.085
+    // First frame after the step: 10 + 20 * 0.0833 = 11.667.
+    let p0 = st.origin_at(0)[0]
+    assert p0 > 11.66 && p0 < 11.67
+    // Mid-blend: after 6 frames t ~ 0.5 -> 20; 0.1 s total reaches the target.
+    for _ in 0..5 {
+        st.advance(e2.view_of(), 0.008333333)
+    }
+    let pmid = st.origin_at(0)[0]
+    assert pmid > 19.99 && pmid < 20.01
+    for _ in 0..8 {
+        st.advance(e2.view_of(), 0.008333333)
+    }
+    assert st.entries[0].t == 1.0 && st.origin_at(0)[0] == 30.0
+    assert st.max_step == 20.0
+    // Per-frame rendered delta ~ 20/12 = 1.67 (never the full 20-unit step).
+    assert st.max_frame_delta > 1.6 && st.max_frame_delta < 1.8
+
+    // A step larger than INTERP_SNAP_DIST (128) snaps: origin jumps at once,
+    // counts as a snap, no blend; t stays 1.
+    let b0 = st.blends
+    let e3: Vec<RenderEntity> = [RenderEntity { id: 7, model: 1, origin: [30.0 + 129.0, 0.0, 0.0], angles: z, frame: 0, skin: 0, effects: 0 }]
+    st.advance(e3.view_of(), 0.008333333)
+    assert st.snaps == 1 && st.blends == b0 && st.entries[0].t == 1.0 && st.origin_at(0)[0] == 159.0
+    // Exactly 128 is still a blend (threshold is strict >).
+    let e4: Vec<RenderEntity> = [RenderEntity { id: 7, model: 1, origin: [159.0 + 128.0, 0.0, 0.0], angles: z, frame: 0, skin: 0, effects: 0 }]
+    st.advance(e4.view_of(), 0.008333333)
+    assert st.blends == b0 + 1 && st.snaps == 1 && st.entries[0].to[0] == 287.0
+    // from = 159 (snapped), one 1/120 s frame -> 159 + 128 * 0.0833 = 169.67.
+    assert st.origin_at(0)[0] > 169.6 && st.origin_at(0)[0] < 169.7
+    // A change arriving mid-blend re-bases from the current rendered position.
+    let mid = st.origin_at(0)[0]
+    let e5: Vec<RenderEntity> = [RenderEntity { id: 7, model: 1, origin: [300.0, 0.0, 0.0], angles: z, frame: 0, skin: 0, effects: 0 }]
+    st.advance(e5.view_of(), 0.008333333)
+    assert st.entries[0].from[0] == mid && st.entries[0].to[0] == 300.0 && st.blends == b0 + 2
+
+    // Keyed by id: entities come and go. [id 5, id 9] moving, then id 5 dies and
+    // id 9 keeps its blend (no new blend from the shift), then id 5 reappears
+    // somewhere else -> static at the new origin (new id, not a snap).
+    let st2 = InterpState.new()
+    let a1: Vec<RenderEntity> = [
+        RenderEntity { id: 5, model: 1, origin: [0.0, 0.0, 0.0], angles: z, frame: 0, skin: 0, effects: 0 },
+        RenderEntity { id: 9, model: 1, origin: [100.0, 0.0, 0.0], angles: z, frame: 0, skin: 0, effects: 0 },
+    ]
+    st2.advance(a1.view_of(), 0.016)
+    // id 9 steps 20 units, id 5 unchanged.
+    let a2: Vec<RenderEntity> = [
+        RenderEntity { id: 5, model: 1, origin: [0.0, 0.0, 0.0], angles: z, frame: 0, skin: 0, effects: 0 },
+        RenderEntity { id: 9, model: 1, origin: [120.0, 0.0, 0.0], angles: z, frame: 0, skin: 0, effects: 0 },
+    ]
+    st2.advance(a2.view_of(), 0.05)
+    assert st2.blends == 1 && st2.entries.len() == 2 && st2.origin_at(1)[0] > 109.99 && st2.origin_at(1)[0] < 110.01
+    // id 5 dies: only id 9 remains, still blending from 100 to 120.
+    let a3: Vec<RenderEntity> = [
+        RenderEntity { id: 9, model: 1, origin: [120.0, 0.0, 0.0], angles: z, frame: 0, skin: 0, effects: 0 },
+    ]
+    st2.advance(a3.view_of(), 0.05)
+    assert st2.entries.len() == 1 && st2.entries[0].id == 9 && st2.blends == 1 && st2.snaps == 0
+    assert st2.entries[0].from[0] == 100.0 && st2.entries[0].to[0] == 120.0 && st2.origin_at(0)[0] == 120.0
+    // id 5 reappears far away: fresh entity -> static, not counted as a snap.
+    let a4: Vec<RenderEntity> = [
+        RenderEntity { id: 5, model: 1, origin: [900.0, 0.0, 0.0], angles: z, frame: 0, skin: 0, effects: 0 },
+        RenderEntity { id: 9, model: 1, origin: [120.0, 0.0, 0.0], angles: z, frame: 0, skin: 0, effects: 0 },
+    ]
+    st2.advance(a4.view_of(), 0.016)
+    assert st2.entries.len() == 2 && st2.entries[0].id == 5 && st2.origin_at(0)[0] == 900.0 && st2.snaps == 0 && st2.blends == 1
+    assert st2.origin_at(1)[0] == 120.0
+    // An id reused in place with a big jump is a snap.
+    let a5: Vec<RenderEntity> = [
+        RenderEntity { id: 5, model: 1, origin: [300.0, 0.0, 0.0], angles: z, frame: 0, skin: 0, effects: 0 },
+        RenderEntity { id: 9, model: 1, origin: [120.0, 0.0, 0.0], angles: z, frame: 0, skin: 0, effects: 0 },
+    ]
+    st2.advance(a5.view_of(), 0.016)
+    assert st2.snaps == 1 && st2.origin_at(0)[0] == 300.0
+    // reset drops all entries.
+    st2.reset()
+    assert st2.entries.len() == 0
 }

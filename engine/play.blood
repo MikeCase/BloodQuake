@@ -344,11 +344,13 @@ priv fn build_play_cmd(keys: PlayKeys, script: PlayScript, frame: u64, view_angl
     }
 }
 
-/// Cached alias light for one snapshot index (Copy, 32 bytes).
+/// Cached alias base light for one snapshot index: the raw R_LightPoint value
+/// at `o` for lightstyle epoch `epoch`. Dlights are added on top every frame
+/// (dl_add_at) so a muzzle flash / explosion does not re-trace every entity.
 @derive(Copy) priv struct LcEntry {
     o: [f32; 3] = [0.0, 0.0, 0.0]
     epoch: u64 = 0xFFFFFFFFFFFFFFFF
-    shade: f32 = 0.0
+    raw: i32 = 0
 }
 
 /// Render-side state for a play session: palette for skin/sprite expansion,
@@ -547,8 +549,12 @@ pub fn snapshot_counts(store: q1fs.ModelStore, entities: [RenderEntity]) -> (u64
 ///   - Sprite -> camera-facing billboard quad (`store.sprite`), fullbright
 ///     (C R_DrawSpriteModel) RGBA alpha test.
 ///   - None -> placeholder count.
+/// Alias/Sprite/BspModel entities are drawn at `interp.origin_at(i)` (the
+/// 10 Hz origin blend, entity_models.blood InterpState) and lit with
+/// `alias_light_values_dl` (R_LightPoint base + dl_add_at at that origin);
+/// brush entities keep the snapshot origin (doors move every frame already).
 /// Counts are recorded in `pr` for the end-of-run summary.
-priv fn draw_snapshot_entities(mut pr: PlayRender, store: q1fs.ModelStore, brush_meshes: [Vec<LitBatch>], entities: [RenderEntity], camera: Camera, bsp: q1fs.Bsp, styles: LightStyles, style_epoch: u64, anim: AnimState) needs { Gl } {
+priv fn draw_snapshot_entities(mut pr: PlayRender, store: q1fs.ModelStore, brush_meshes: [Vec<LitBatch>], entities: [RenderEntity], camera: Camera, bsp: q1fs.Bsp, styles: LightStyles, style_epoch: u64, anim: AnimState, interp: InterpState, dls: DlightState, now: f32) needs { Gl } {
     pr.sprites.clear()
     pr.entity_brush = 0
     pr.entity_bsp = 0
@@ -591,8 +597,9 @@ priv fn draw_snapshot_entities(mut pr: PlayRender, store: q1fs.ModelStore, brush
                 if cached is .Some(k) {
                     let count = pr.bsp_lit[k].len()
                     if count > 0 {
+                        let o = interp.origin_at(i)
                         Gl.push_matrix()
-                        Gl.translatef(re.origin[0], re.origin[1], re.origin[2])
+                        Gl.translatef(o[0], o[1], o[2])
                         Gl.rotatef(re.angles[1], 0.0, 0.0, 1.0)
                         Gl.rotatef(re.angles[0], 0.0, 1.0, 0.0)
                         Gl.rotatef(re.angles[2], 1.0, 0.0, 0.0)
@@ -615,32 +622,33 @@ priv fn draw_snapshot_entities(mut pr: PlayRender, store: q1fs.ModelStore, brush
                     pr.warnings += 1
                     continue
                 }
-                // Entity light at the origin (R_LightPoint + R_DrawAliasModel
-                // clamps), cached per index: reused while the lightstyle epoch
-                // is unchanged and the origin stays within 12 units of the last
-                // sample (q1fs.light_point is a full BSP trace, ~0.1 ms — a
-                // moving monster does not need a fresh trace every frame);
-                // plus the 10 Hz frame blend.
-                let shade: f32 = 0.0
+                // Entity light at the (interpolated) origin: cached raw
+                // R_LightPoint value per index (reused while the lightstyle
+                // epoch is unchanged and the origin stays within 12 units of
+                // the last sample — q1fs.light_point is a full BSP trace,
+                // ~0.1 ms), plus this frame's dlight add, then the
+                // R_DrawAliasModel clamps; plus the 10 Hz frame blend.
+                let o = interp.origin_at(i)
+                let raw: i32 = 0
                 let cached = i < pr.light_cache.len() && pr.light_cache[i].epoch == style_epoch && {
-                    let dx = pr.light_cache[i].o[0] - re.origin[0]
-                    let dy = pr.light_cache[i].o[1] - re.origin[1]
-                    let dz = pr.light_cache[i].o[2] - re.origin[2]
+                    let dx = pr.light_cache[i].o[0] - o[0]
+                    let dy = pr.light_cache[i].o[1] - o[1]
+                    let dz = pr.light_cache[i].o[2] - o[2]
                     dx * dx + dy * dy + dz * dz <= 144.0
                 }
                 if cached {
-                    shade = pr.light_cache[i].shade
+                    raw = pr.light_cache[i].raw
                 } else {
-                    let lit = alias_light(bsp, re.origin, styles, false)
-                    shade = lit.1
-                    pr.light_cache[i] = LcEntry { o: re.origin, epoch: style_epoch, shade }
+                    raw = light_at(bsp, o, styles)
+                    pr.light_cache[i] = LcEntry { o, epoch: style_epoch, raw }
                 }
+                let shade = alias_light_values_dl(raw, dl_add_at(dls, now, o), false).1
                 let ae = anim.entry(i)
                 if ae.model == re.model && ae.prev != ae.cur && ae.t < 1.0 {
-                    let meshb = mdl_mesh_blend(mdl, ae.prev.to_i64(), ae.cur.to_i64(), ae.t, re.origin, re.angles, shade)
+                    let meshb = mdl_mesh_blend(mdl, ae.prev.to_i64(), ae.cur.to_i64(), ae.t, o, re.angles, shade)
                     draw_textured_mesh(tex, meshb.view_of())
                 } else {
-                    let mesh = mdl_mesh(mdl, re.frame.to_i64(), re.origin, re.angles, shade)
+                    let mesh = mdl_mesh(mdl, re.frame.to_i64(), o, re.angles, shade)
                     draw_textured_mesh(tex, mesh.view_of())
                 }
                 pr.entity_alias += 1
@@ -669,11 +677,12 @@ priv fn draw_snapshot_entities(mut pr: PlayRender, store: q1fs.ModelStore, brush
                 let h = d.1.to_f32()
                 let ox = o[0].to_f32()
                 let oy = o[1].to_f32()
+                let so = interp.origin_at(i)
                 pr.sprites.push(SpriteBillboard {
                     texture: tex
-                    x: re.origin[0]
-                    y: re.origin[1]
-                    z: re.origin[2]
+                    x: so[0]
+                    y: so[1]
+                    z: so[2]
                     left: ox
                     right: w + ox
                     up: oy
@@ -1071,6 +1080,9 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
     if opts.fx_demo {
         out.push_str("debug: --fx-demo fires every temp effect + a particle burst at frame 20\n")
     }
+    if opts.debug_dlight {
+        out.push_str("debug: --debug-dlight spawns a persistent blue dlight ahead of the camera at frame 20\n")
+    }
     if opts.save_at > 0 {
         out.push_str("debug: quicksave at frame ${opts.save_at} -> $SAVE_PATH\n")
     }
@@ -1176,11 +1188,22 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
     let mouse_wx: f32 = -1.0
     let mouse_wy: f32 = -1.0
     let lm_last_change_time: f32 = 0.0
+    let lm_update_us_sum: f64 = 0.0
+    let lm_update_us_max: f64 = 0.0
+    let lm_update_frames: u64 = 0
     // 10 Hz alias/viewmodel frame interpolation state.
     let anim = AnimState.new()
     let vm_anim = AnimEntry {}
     let vm_blends: u64 = 0
     let vm_blend_frames: u64 = 0
+    // R9: dynamic lights + entity origin interpolation, and the previous
+    // view_effects / weaponframe used for the player muzzle-flash edge.
+    let dls = DlightState.new()
+    let interp = InterpState.new()
+    let prev_view_effects: u32 = 0
+    let prev_weaponframe: f32 = 0.0
+    let debug_dlight_done = false
+    let dt_clamped: u64 = 0
 
     while running && !frame_done(presented, opts.frames) {
         let frame_t0 = std.perf.now_ns()
@@ -1563,6 +1586,10 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
             mixer.reset(game.srv.sound_data.len())
             fx.reset()
             fx.consume(game.srv.tempents.view_of(), game.srv.particles.view_of())
+            dls.reset()
+            interp.reset()
+            prev_view_effects = 0
+            prev_weaponframe = 0.0
             messages.clear()
             handle_messages(mut messages, mut console, mut out, game.srv.messages.view_of(), snap.time)
             bob_time = 0.0
@@ -1593,6 +1620,10 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
                     mixer.reset(game.srv.sound_data.len())
                     fx.reset()
                     fx.consume(game.srv.tempents.view_of(), game.srv.particles.view_of())
+                    dls.reset()
+                    interp.reset()
+                    prev_view_effects = 0
+                    prev_weaponframe = 0.0
                     messages.clear()
                     handle_messages(mut messages, mut console, mut out, game.srv.messages.view_of(), snap.time)
                     bob_time = 0.0
@@ -1663,6 +1694,10 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
             mixer.reset(game.srv.sound_data.len())
             fx.reset()
             fx.consume(game.srv.tempents.view_of(), game.srv.particles.view_of())
+            dls.reset()
+            interp.reset()
+            prev_view_effects = 0
+            prev_weaponframe = 0.0
             messages.clear()
             handle_messages(mut messages, mut console, mut out, game.srv.messages.view_of(), snap.time)
             bob_time = 0.0
@@ -1724,6 +1759,9 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
         let now_ms = Sdl.get_ticks64()
         let raw_dt = (now_ms - last_ms).to_f32() * 0.001
         let dt = std.f32.clamp(raw_dt, 0.001, 0.1)
+        if raw_dt > 0.1 {
+            dt_clamped += 1
+        }
         last_ms = now_ms
 
         if screen == SCREEN_GAME && !console.open {
@@ -1747,6 +1785,45 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
             if opts.debug_flashes.len() > 0 {
                 apply_debug_flashes(mut snap, opts.debug_flashes)
             }
+            // FX: debug demo pushes one TempEnt of every effect + a host
+            // particle burst 60-200 units ahead at frame 20, then this step's
+            // events are consumed and all live particles advance by dt. Done
+            // before the dlight pass so both see the same tempent list.
+            if opts.fx_demo && !fx_demo_done && presented >= 20 {
+                fx_demo_done = true
+                push_fx_demo(mut game.srv, snap.view)
+            }
+            fx.consume(game.srv.tempents.view_of(), game.srv.particles.view_of())
+            fx.advance(dt)
+            // R9 dlights: this step's temp ents (Explosion/LavaSplash/Teleport/
+            // Lightning...), entity EF_* lights (refreshed in place by entity
+            // id), the player muzzle flash on the 0->EF_MUZZLEFLASH edge or on
+            // the weaponframe == 1 edge (the view_effects bit latches in the
+            // shipped progs — game/AGENTS.md Wave 11), then decay/expiry for
+            // this frame's snap.time.
+            dl_consume_tempents(mut dls, snap.time, game.srv.tempents.view_of())
+            for i in 0..snap.entities.len() {
+                dl_entity_effects(mut dls, snap.time, snap.entities[i])
+            }
+            let muzzle_now = (snap.view_effects & EF_MUZZLEFLASH) != 0
+            let muzzle_prev = (prev_view_effects & EF_MUZZLEFLASH) != 0
+            let wf_edge = snap.weaponframe == 1.0 && prev_weaponframe != 1.0
+            if (muzzle_now && !muzzle_prev) || wf_edge {
+                dl_player_muzzle(mut dls, snap.time, snap.view)
+            }
+            prev_view_effects = snap.view_effects
+            prev_weaponframe = snap.weaponframe
+            if opts.debug_dlight && !debug_dlight_done && presented >= 20 {
+                // --debug-dlight: one long-lived orange light 150 units ahead
+                // of the view (2 frames at 120 fps is too short to inspect).
+                debug_dlight_done = true
+                let f = angles_forward(snap.view.angles)
+                let dp = [snap.view.origin[0] + f[0] * 150.0, snap.view.origin[1] + f[1] * 150.0, snap.view.origin[2] + f[2] * 150.0 - 24.0]
+                dl_spawn(mut dls, snap.time, 0, dp, [0.25, 0.55, 1.0], 260.0, 100000.0, 0.0, 0.0)
+            }
+            dl_advance(mut dls, snap.time, dt)
+            // Entity origin interpolation (10 Hz QC steps -> smooth at 120 fps).
+            interp.advance(snap.entities.view_of(), dt)
             // Alias frame blend state for this snapshot + the viewmodel.
             anim.advance(snap.entities.view_of(), dt)
             match snap.viewmodel {
@@ -1802,24 +1879,22 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
             // Lightstyles: R_AnimateLight on game.srv.lightstyles at snap.time;
             // rebuild + re-upload the lightmap atlases when any of the 64
             // values changed (~10 Hz for flickering styles).
-            if scene.lightmaps.update(game.srv.lightstyles.view_of(), snap.time) {
+            let t_lm0 = std.perf.now_ns()
+            if scene.lightmaps.update_lit(game.srv.lightstyles.view_of(), snap.time, dls) {
                 lm_last_change_time = snap.time
             }
-            // Standalone BSP pickup models share the lightstyle animation: each
-            // model's small atlas rebuilds only when a style value changed.
+            // Standalone BSP pickup models share the lightstyles + dlights: each
+            // model's small atlas rebuilds only when a style changed or a live
+            // dlight reaches it (dirty-face block uploads).
             for m in mut pr.bsp_lms {
-                m.update(game.srv.lightstyles.view_of(), snap.time)
+                m.update_lit(game.srv.lightstyles.view_of(), snap.time, dls)
             }
-
-            // FX: debug demo pushes one TempEnt of every effect + a host
-            // particle burst 60-200 units ahead at frame 20, then this step's
-            // events are consumed and all live particles advance by dt.
-            if opts.fx_demo && !fx_demo_done && presented >= 20 {
-                fx_demo_done = true
-                push_fx_demo(mut game.srv, snap.view)
+            let lm_us = (std.perf.now_ns() - t_lm0).to_f64() * 0.001
+            lm_update_us_sum += lm_us
+            lm_update_frames += 1
+            if lm_us > lm_update_us_max {
+                lm_update_us_max = lm_us
             }
-            fx.consume(game.srv.tempents.view_of(), game.srv.particles.view_of())
-            fx.advance(dt)
 
             // Sound: this frame's events -> voices -> mixed chunk -> SDL queue.
             if !opts.mute {
@@ -1868,6 +1943,10 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
                     bsp = geom2.3
                     anim.reset()
                     vm_anim = AnimEntry {}
+                    dls.reset()
+                    interp.reset()
+                    prev_view_effects = 0
+                    prev_weaponframe = 0.0
                     level = next_level.clone()
                     game = bqgame.load_game_skill_parms(opts.target, next_level, cur_skill, parms)?
                     snap = Snapshot.empty()
@@ -1901,12 +1980,12 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
         begin_frame_3d(camera, screen_w, screen_h)
         Gl.clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
         draw_world_scene(scene, camera, snap.time)
-        draw_snapshot_entities(mut pr, game.srv.models, scene.brush_meshes.view_of(), snap.entities.view_of(), camera, bsp, scene.lightmaps.styles, scene.lightmaps.style_changes, anim)
+        draw_snapshot_entities(mut pr, game.srv.models, scene.brush_meshes.view_of(), snap.entities.view_of(), camera, bsp, scene.lightmaps.styles, scene.lightmaps.style_changes, anim, interp, dls, snap.time)
         draw_fx(fx, pr.palette, camera)
         // Viewmodel: hidden while invisible or dead (R_DrawViewModel,
         // gl_rmain.c:667-676), lit at the eye origin with the min-24 floor.
         if !snap.invis && snap.health > 0.0 {
-            let vml = alias_light(bsp, snap.view.origin, scene.lightmaps.styles, true)
+            let vml = alias_light_dl(bsp, snap.view.origin, scene.lightmaps.styles, true, dls, snap.time)
             draw_viewmodel(mut pr, game.srv.models, snap.view, snap.viewmodel, bob, vml.1, vm_anim)
         }
         // Powerup / god-mode tint (R_PolyBlend): full-screen alpha quad before
@@ -2050,11 +2129,30 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
     out.push_str("fx: tempents=${fx.tempents} particle_events=${fx.particle_events} spawned=${fx.spawned} dropped=${fx.dropped} max_alive=${fx.max_alive} beams=${fx.beams_spawned} alive_end=${fx.particles.len()}\n")
     out.push_str("play feel: bob_max=${bob_max} pitch_min=${pitch_min} pitch_max=${pitch_max} bob_time=${bob_time} roll_max=${roll_max}\n")
     out.push_str("lightmaps: faces=${scene.lightmaps.faces.len()} atlases=${scene.lightmaps.atlases.len()} texels=${scene.lightmaps.total_texels} rebuilds=${scene.lightmaps.rebuilds} style_changes=${scene.lightmaps.style_changes} style0=${scene.lightmaps.styles.at(0)} style1=${scene.lightmaps.styles.at(1)} last_change_time=${lm_last_change_time}\n")
+    let lm_avg = if lm_update_frames > 0 { lm_update_us_sum / lm_update_frames.to_f64() } else { 0.0 }
+    let lm = scene.lightmaps
+    let lm_full_us = if lm.full_rebuilds > 0 { (lm.fill_ns / 1000 / lm.full_rebuilds).to_f32() } else { 0.0 }
+    let lm_up_us = if lm.full_rebuilds > 0 { (lm.upload_ns / 1000 / lm.full_rebuilds).to_f32() } else { 0.0 }
+    out.push_str("lightmap update: avg_us=${fmt0(lm_avg.to_f32())} max_us=${fmt0(lm_update_us_max.to_f32())} frames=$lm_update_frames full_rebuilds=${lm.full_rebuilds} fill_us=${fmt0(lm_full_us)} upload_us=${fmt0(lm_up_us)}\n")
     out.push_str("perf: fps=${fmt1(perf.fps)} frame_ms=${fmt2(perf.frame_ms)} game_us=${fmt0(perf.step_us)} snap_us=${fmt0(perf.snap_us)} draw_us=${fmt0(perf.draw_us)} swap_us=${fmt0(perf.swap_us)} other_us=${fmt0(perf.other_us)}\n")
     out.push_str("sound: events=${mixer.events} started=${mixer.started} voices_active=${mixer.voices_active} decoded=${mixer.decoded_ok} failed=${mixer.decoded_fail} decoded_bytes=${mixer.decoded_bytes} mixed_frames=${mixer.mixed_frames} queued_bytes=$queued_bytes audio=$audio_label\n")
     out.push_str("console: commands=${console.commands} history=${console.history.len()} lines=${console.lines.len()} open=${bool_text(console.open)}\n")
     out.push_str("messages: received=${messages.received} center=${messages.center_count} sprint=${messages.line_count} center_open=${bool_text(messages.center_active)} lines=${messages.lines.len()}\n")
     out.push_str("anim: blends=${anim.blends} blend_frames=${anim.blend_frames} vm_blends=$vm_blends vm_blend_frames=$vm_blend_frames\n")
+    let dl_lm_rebuilds = scene.lightmaps.dl_rebuilds
+    for m in pr.bsp_lms {
+        dl_lm_rebuilds += m.dl_rebuilds
+    }
+    let fx_entity_lights: u64 = 0
+    for i in 0..snap.entities.len() {
+        let ef = snap.entities[i].effects
+        if (ef & (EF_MUZZLEFLASH | EF_BRIGHTLIGHT | EF_DIMLIGHT)) != 0 {
+            fx_entity_lights += 1
+        }
+    }
+    out.push_str("dlights: spawned=${dls.spawned} active_peak=${dls.active_peak} rebuilds=$dl_lm_rebuilds fx_entities=$fx_entity_lights dl_faces=${scene.lightmaps.dl_faces_total} last=${scene.lightmaps.dl_faces}\n")
+    let interp_avg = if interp.moved_frames > 0 { interp.sum_frame_delta / interp.moved_frames.to_f32() } else { 0.0 }
+    out.push_str("entity interp: blends=${interp.blends} snaps=${interp.snaps} max_step=${fmt1(interp.max_step)} max_frame_delta=${fmt2(interp.max_frame_delta)} moved_frames=${interp.moved_frames} avg_frame_delta=${fmt2(interp_avg)} dt_clamped=$dt_clamped\n")
     // Entity-light sanity: R_LightPoint raw value at the final view origin and
     // the R_DrawAliasModel (ambient, shadelight/200) result.
     let view_raw = light_at(bsp, snap.view.origin, scene.lightmaps.styles)

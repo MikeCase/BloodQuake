@@ -32,8 +32,11 @@
 //       if (ambientlight + shadelight > 192) shadelight = 192 - ambientlight;
 //       shadelight = shadelight / 200.0;      // vertex scale
 //       vertex colour l = shadedots[lightnormal] * shadelight   (329, 517)
-//   (dlights are not implemented; the player-edict min-8 and the flame
-//   fullbright hacks are skipped.)
+//   Dynamic lights (R9): after R_LightPoint, R_DrawAliasModel adds
+//   `radius - dist` of every live dlight to BOTH ambientlight and shadelight
+//   (gl_rmain.c:482-498); R_DrawViewModel adds it to ambientlight only
+//   (gl_rmain.c:679-701). The clamps then apply as above.
+//   (the player-edict min-8 and the flame fullbright hacks are skipped.)
 //   Viewmodel: sampled at the view (eye) origin with the min-24 rule
 //   (gl_rmain.c:679-708: `if (j < 24) j = 24;`) and suppressed while
 //   invisible or dead (R_DrawViewModel 648-676).
@@ -71,13 +74,27 @@ pub fn light_at(bsp: q1fs.Bsp, origin: [f32; 3], styles: LightStyles) -> i32 {
 /// -> (ambientlight 0..128, shadelight/200 vertex multiplier 0..0.96).
 /// `is_viewmodel` applies the `ambientlight < 24 -> 24` floor (479-480).
 pub fn alias_light_values(point_value: i32, is_viewmodel: bool) -> (f32, f32) {
+    alias_light_values_dl(point_value, 0.0, is_viewmodel)
+}
+
+/// R_DrawAliasModel / R_DrawViewModel light with dynamic lights:
+///   j = R_LightPoint(origin); viewent: if j < 24 -> 24;
+///   ambient = shade = j;
+///   for each live dlight: add = radius - dist;
+///       alias:     ambient += add, shade += add   (gl_rmain.c:482-498)
+///       viewmodel: ambient += add only            (gl_rmain.c:679-701)
+///   if ambient > 128: ambient = 128;
+///   if ambient + shade > 192: shade = 192 - ambient;
+///   return (ambientlight, shadelight / 200).
+/// The viewmodel path keeps the entity clamp chain here (our existing
+/// approximation; C uses ambient/128 and diffuse/128 for the gun).
+pub fn alias_light_values_dl(point_value: i32, dl_add: f32, is_viewmodel: bool) -> (f32, f32) {
     let raw = if point_value < 0 { 0.0 } else { point_value.to_f32() }
-    let ambient: f32 = raw
-    let shade: f32 = raw
-    let a1 = if is_viewmodel && ambient < 24.0 { 24.0 } else { ambient }
-    let s1 = if is_viewmodel && ambient < 24.0 { 24.0 } else { shade }
-    let a2 = if a1 > 128.0 { 128.0 } else { a1 }
-    let s2 = if a2 + s1 > 192.0 { 192.0 - a2 } else { s1 }
+    let base = if is_viewmodel && raw < 24.0 { 24.0 } else { raw }
+    let ambient = base + dl_add
+    let shade = if is_viewmodel { base } else { base + dl_add }
+    let a2 = if ambient > 128.0 { 128.0 } else { ambient }
+    let s2 = if a2 + shade > 192.0 { 192.0 - a2 } else { shade }
     let s3 = if s2 < 0.0 { 0.0 } else { s2 }
     (a2, s3 / 200.0)
 }
@@ -86,6 +103,12 @@ pub fn alias_light_values(point_value: i32, is_viewmodel: bool) -> (f32, f32) {
 /// `is_viewmodel` = the first-person gun (min-24 rule at the eye origin).
 pub fn alias_light(bsp: q1fs.Bsp, origin: [f32; 3], styles: LightStyles, is_viewmodel: bool) -> (f32, f32) {
     alias_light_values(light_at(bsp, origin, styles), is_viewmodel)
+}
+
+/// `alias_light` plus the dlight add at `origin` (`dl_add_at`, dlights.blood).
+pub fn alias_light_dl(bsp: q1fs.Bsp, origin: [f32; 3], styles: LightStyles, is_viewmodel: bool, dls: DlightState, now: f32) -> (f32, f32) {
+    let add = dl_add_at(dls, now, origin)
+    alias_light_values_dl(light_at(bsp, origin, styles), add, is_viewmodel)
 }
 
 test "lp_and_alias_light_values" {
@@ -125,4 +148,20 @@ test "lp_and_alias_light_values" {
     assert vm100.0 == 100.0 && vm100.1 > 0.459 && vm100.1 < 0.461
     // Negative raw (bad trace) -> 0.
     assert alias_light_values(-5, false).1 == 0.0
+
+    // Dynamic lights: alias adds the dlight total to ambient AND shade, then
+    // the clamps: base 60 + add 100 -> ambient 128 (clamped from 160), shade
+    // 192-128 = 64 -> 0.32.
+    let dl_alias = alias_light_values_dl(60, 100.0, false)
+    assert dl_alias.0 == 128.0 && dl_alias.1 > 0.319 && dl_alias.1 < 0.321
+    // base 40 + add 20 -> ambient 60, shade 60 -> 0.30 (no clamp).
+    let dl_small = alias_light_values_dl(40, 20.0, false)
+    assert dl_small.0 == 60.0 && dl_small.1 > 0.299 && dl_small.1 < 0.301
+    // Viewmodel: dlight adds to ambient only (shade stays base): base 0 ->
+    // floor 24 -> ambient 24 + 40 = 64, shade 24 -> 0.12.
+    let dl_vm = alias_light_values_dl(0, 40.0, true)
+    assert dl_vm.0 == 64.0 && dl_vm.1 > 0.119 && dl_vm.1 < 0.121
+    // Dlight add of 0 == the plain path.
+    let dl_zero = alias_light_values_dl(100, 0.0, false)
+    assert dl_zero.0 == a100.0 && dl_zero.1 == a100.1
 }

@@ -700,3 +700,144 @@ Run `blood check` and `blood test` after edits (both auto-sync disk).
   the tool shell down with it (engine exited at the same instant, partial output, "Exit code: 1") —
   run :0 checks with `DISPLAY=:0 setsid <bqengine> ... & disown`, then probe xwininfo/xrandr in a
   separate command; never `import` on :0. Engine tests 47/47, workspace 215/215, lint 0.
+
+## Scars (blood 0.0.23, R9: dynamic lights + 10 Hz entity origin interpolation)
+
+- Constructor fixes for the new pilot/game fields: `q1fs.FaceLightmap` literals now carry
+  `origin`, `s_step`, `t_step` (tests in `lightmap.blood`); `RenderEntity` literals carry `id`
+  first (tests in `entity_models.blood`); `LmFace` lost `@derive(Copy)` (holds `Vec<u8>` samples).
+- Files: `dlights.blood` (new: `Dlight { alive, key, origin, color, radius, decay, minlight, die }`,
+  `DlightState { lights, spawned, active, active_peak, version }`, `dl_spawn`, `dl_advance`,
+  `dl_add_at`, `dl_brightness`, `dl_collect_near`, `dl_texel_add`, `angles_forward`,
+  `dl_consume_tempents`, `dl_entity_effects`, `dl_player_muzzle`, tests `dl_spawn_decay_expire`,
+  `dl_alias_add_and_brightness`, `dl_texel_add_and_near`, `dl_sources`); `lightmap.blood` (RGB
+  atlas: `LightAtlas.pixels` = size*size*3, GL_RGB, `LmFace` + `origin/s_step/t_step/lit`,
+  `lm_face_aabb`, `lm_eval_face`, `lm_blit_block`, `fill` (styles only), `fill_lit`, `update_dlights`,
+  `update_lit(strings, time, dls)`, `lm_upload_rgb`, counters `dl_rebuilds/dl_version/dl_faces/
+  dl_faces_total/fill_ns/upload_ns/full_rebuilds`, test `lm_dlight_fill`); `lighting.blood`
+  (`alias_light_values_dl(point_value, dl_add, is_viewmodel)`, `alias_light_dl`, test additions);
+  `entity_models.blood` (`INTERP_STEP=0.1`, `INTERP_SNAP_DIST=128`, `InterpEntry { id, from, to, t,
+  last }`, `InterpState { entries, blends, snaps, max_step, max_frame_delta, moved_frames,
+  sum_frame_delta }`, `interp_lerp`, `InterpState.advance/origin_at/reset`, test `interp_math`);
+  `render.blood` (`Gl.tex_sub_image_2d`); `play.blood` (state `dls`, `interp`, `prev_view_effects`,
+  `prev_weaponframe`, `debug_dlight_done`, `dt_clamped`; drawing at `interp.origin_at(i)`; light
+  cache `LcEntry { o, epoch, raw }` + per-frame `dl_add_at`; `alias_light_dl` for the viewmodel;
+  `update_lit` for world + `pr.bsp_lms`; summary lines `dlights:`, `entity interp:`,
+  `lightmap update:`; resets on new game/load/restart/changelevel; fx consume moved BEFORE the
+  dlight pass); `window.blood` (`--debug-dlight`, USAGE, options test).
+- C references (GLQuake, this WinQuake tree HAS cl_dlights): `MAX_DLIGHTS` 32 (cl_main.c:51);
+  `CL_AllocDlight` (cl_main.c:317-355: exact key match FIRST, even on an expired slot — C memsets
+  keeping the key; else first dead slot `die < time`; else slot 0); `CL_DecayLights`
+  (cl_main.c:360-380: `radius -= dt*decay`, floor 0); entity effects (cl_main.c:540-604):
+  EF_MUZZLEFLASH -> key = entity number, origin = ent.origin + (0,0,16) + 18*forward(angles),
+  radius 200+(rand&31), minlight 32, die time+0.1; EF_BRIGHTLIGHT -> origin + (0,0,16), radius
+  400+(rand&31), die time+0.001; EF_DIMLIGHT -> radius 200+(rand&31), die time+0.001; the +0.001
+  lights are refreshed EVERY frame in CL_RelinkEntities, so they die the moment the entity stops
+  existing. TE_EXPLOSION (cl_tent.c:195-205): key 0, origin = pos, radius 350, die +0.5, decay 300.
+  This tree has NO dlight for TE_TAREXPLOSION / TE_LAVASPLASH / TE_TELEPORT / lightning, and
+  WinQuake's player viewent carries no effects: Tarexplosion (green 0.4,0.9,0.3 r300 decay 280),
+  LavaSplash (orange 1.0,0.45,0.1 r350 decay 300), Teleport (blue 0.3,0.4,1.0 r300 decay 280),
+  Lightning (0.7,0.8,1.0 r300, 0.2 s at the beam midpoint) and the player muzzle flash are OUR
+  additions with the same shape. Player muzzle: trigger on the 0->EF_MUZZLEFLASH edge of
+  `snap.view_effects` OR `snap.weaponframe == 1.0 && prev_weaponframe != 1.0` (weaponframe edge
+  catches the second shot; the view_effects bit latches in the shipped progs), origin = eye +
+  forward*70, colour (1.0, 0.85, 0.5), radius 200, life 0.1, key 0. Entity effect bits in id1:
+  e1m1 snapshot 0 entities (the BSP entity lumps have no `effects` keys; light_fluoro spawns flame
+  entities without bits), e1m2 1 entity (runtime QC set) -> `fx_entities=1`, dlights spawned.
+  Random jitter `rand()&31` is replaced by `(id & 31)` (deterministic).
+- Dlight list semantics (`dl_spawn`): keyed lights (key = entity id) reuse their slot by key;
+  `same` = same key + identical origin/colour/radius/decay/minlight on a still-alive slot -> only
+  `die` is refreshed, NO `version` bump, no `spawned` increment (a static torch costs nothing after
+  its first frame); key 0 (transient) always counts `spawned` and bumps `version`; a keyed light that
+  was expired (`alive == false`, set by `dl_advance`) counts as a new spawn when refreshed.
+  FRAME ORDER MATTERS: spawns first (dl_consume_tempents -> dl_entity_effects -> player muzzle ->
+  --debug-dlight) then `dl_advance(now, dt)` (expiry/decay, updates `active`/`active_peak`/version);
+  `dl_add_at`/`dl_collect_near` early-out on `d.active == 0`, so they are only valid after the
+  frame's advance. `version` bumps on spawn, on any radius change during decay (so a decaying light
+  re-dirties its faces every frame for its lifetime), and on expiry.
+- World/pickup lightmaps are now RGB: `LightAtlas.pixels` = size*size*3, GL_RGB (1024² atlas = 3 MB,
+  model atlases 128² = 48 KB), white texel = (255,255,255) at ((size-1)*size+(size-1))*3. Lighting:
+  base = `lm_texel_at` (unchanged formula, >>7); per texel world position = origin + sx*s_step +
+  sy*t_step (the clamped gutter sample's position); for each dlight in the face's `near` list
+  (dl_collect_near: sphere vs the face lightmap AABB from lm_face_aabb) with
+  `dist = |pos - origin|`: if `dist < radius - minlight`, add `(radius - dist) * 2.0 * color` per
+  channel (R_AddDynamicLights gl_rsurf.c:65-127 adds `(rad - dist)*256` to the 8.8 blocklights and
+  R_BuildLightMap stores `>> 7` -> gain 2; GLQuake computes dist on the texel grid with the plane
+  distance split out, we use Euclidean world distance + the world-mapped texel position; GLQuake
+  dlights are white, ours coloured). `update_lit(strings, time, dls)`: a style change does a FULL
+  `fill_lit` + glTexImage2D (as before, ~10 Hz); else if `dls.version != lms.dl_version` only
+  `update_dlights`: faces skipped unless `near > 0` or `lit` (was lit last fill), block recomputed
+  into one reused scratch `buf` (no per-face alloc), blitted into `pixels`, `lit = near > 0`, and
+  uploaded with `glTexSubImage2D` of the (w+2)x(h+2) block at (x-1,y-1) — a muzzle flash dirties
+  ~94-137 faces instead of 4563; else nothing. `lms.dl_version` starts 0xFFFFFFFFFFFFFFFF. Cost
+  (host load avg 7-10 during this lane — user's Unity game eating 4+ cores — so absolute numbers are
+  inflated): full rebuild fill_us ~4.0 ms + upload_us ~2.2 ms (RGB fill is ~3x the old luminance
+  writes + blit; single-style i32 fast path and reusing the block buffer did not measurably change
+  it, the per-texel loop dominates); style flicker ~10 Hz -> `lightmap update: avg_us` ~1.5-1.7 ms
+  per frame, max 8.0-8.9 ms; dlight-only update ~2.4 ms for the whole explosion set; one persistent
+  dlight = 1 rebuild then 0 (bq_dlight 52.8 fps vs bq_nodlight 53.2 fps at load ~7). A burst of
+  `fill_lit` must stay allocated-free-safe: `LightmapSet` is not Copy; `lms.atlases[ai].pixels[i] =`
+  direct indexing works, but `let pix = lms.atlases[ai].pixels.view_of()` is read-only.
+- Alias/viewmodel dlight light: `alias_light_values_dl(point_value, dl_add, is_viewmodel)` =
+  R_DrawAliasModel with dlights — `ambient = base + dl_add`, `shade = base + dl_add` for entities,
+  viewmodel adds to `ambient` ONLY (gl_rmain.c:482-498, 679-701), then the existing clamps
+  (ambient <= 128; ambient+shade > 192 -> shade = 192 - ambient; shade/200). `dl_add_at` =
+  `sum(radius - dist)` over live lights with dist < radius, weighted by the brightest colour channel
+  (scalar add, no colour tint on aliases — gap). `PlayRender.light_cache` now stores the raw
+  R_LightPoint value (`LcEntry { o, epoch, raw }`, 12-unit + style-epoch invalidation unchanged)
+  and the dlight add is computed every frame on top, so a muzzle flash / explosion does not re-trace
+  every entity. `draw_snapshot_entities(..., anim, interp, dls, now)`.
+- Entity origin interpolation (`InterpState`, `entity_models.blood`): keyed by `RenderEntity.id`
+  (snapshot Vec order shifts as entities spawn/die; entities are ascending by id, `advance`
+  merge-walks the previous entries with a pointer). Per id `from/to/t/last`: new id -> static
+  (from=to=origin, t=1); origin == to -> keep blending; differs: `d = |origin - to|`,
+  `d > INTERP_SNAP_DIST (128)` -> snap (from=to=origin, t=1, `snaps++`), else from = current
+  `lerp(from,to,t)`, to = origin, t = 0, `blends++`; then `t += dt / 0.1` clamped 1 and
+  `last = lerp(from,to,t)` = rendered origin (`origin_at(i)`). Linear blend (Quake CL_LerpPoint is
+  linear; smoothstep would pulse velocity at each 10 Hz boundary). Ids absent from the snapshot are
+  dropped (reappearance = fresh static entity). Applied to Alias, Sprite and BspModel entities for
+  both draw position and the light sample; brush entities (doors/platforms) keep the snapshot
+  origin; angles and the viewmodel are not interpolated. Test `interp_math`: 120 fps frames
+  (dt=1/120) with 20-unit 10 Hz steps -> blends count 1, x 10 -> 11.667 -> 20 at 6 frames -> 30,
+  max_frame_delta 1.67 (never the 20-unit step); 129-unit jump snaps, 128 blends; mid-blend change
+  re-bases from the rendered position; id-keyed survival across death of another entity; reused id
+  far jump = snap; status: `entity interp: blends=N snaps=M max_step=.. max_frame_delta=..
+  moved_frames=.. avg_frame_delta=.. dt_clamped=..`. Smoke (`--frames 300 --play-input
+  "walk=60,jump=8,fire=20"`): blends 464-476, snaps 0, max_step 12.4, avg_frame_delta 0.63-0.64 over
+  ~1850 moved entity-frames, dt_clamped 0. max_frame_delta (~10-12) equals a full 10 Hz step only
+  on a host-hitch frame (dt approaches the 0.1 clamp and t jumps to 1) — not a logic bug; under
+  load avg 8-10 the host hitches regularly. e1m2 changelevel run: blends 545, snaps 2 (the
+  changelevel's own snapshot swap), max_frame_delta 220 (a snap).
+- Verification (Xvfb :99 1024x768, `--mute`, host load avg 7-10 — R8's 76 fps / 13.2 ms baseline was
+  measured at low load, so compare within this lane): smoke `--frames 300 --play-input
+  "walk=60,jump=8,fire=20"` -> fps 38-40, frame 26-27 ms, draw 22-23 ms, game 0.21 ms, `dlights:
+  spawned=1 active_peak=1 rebuilds=0-2 fx_entities=0`, `entity interp: blends=464-476 snaps=0
+  max_step=12.4 avg_frame_delta=0.63`, glGetError 0. `--fx-demo --frames 500`: `dlights:
+  spawned=4 active_peak=4 rebuilds=20` (Explosion, LavaSplash, Teleport, Lightning), fps 54 / 18.8 ms
+  at load ~7. `--frames 240 --play-input "walk=40,fire=120"`: `spawned=7 rebuilds=12 dl_faces=702`
+  (ammo 25->18, 7 shots = 7 flashes). `--frames 200 --play-input "walk=40,fire=60"`: spawned=3
+  rebuilds=6 dl_faces=702. `--debug-dlight --frames 200`: spawned=1 active_peak=1 rebuilds=1
+  dl_faces=137. Changelevel e1m2 (`--frames 200 --changelevel-to e1m2 --changelevel-after 80`):
+  `dlights: spawned=3 active_peak=1 rebuilds=8 fx_entities=1 dl_faces=790`, lightmaps faces=4463
+  rebuilds=35, glGetError 0. Free-fly / demo-3d still render (RGB world atlases), glGetError 0.
+  Screenshots: `/tmp/opencode/bq_dlight.png` (--debug-dlight: blue light (0.25,0.55,1.0) radius 260
+  at eye+150 forward-24z lighting the corridor, vs `/tmp/opencode/bq_nodlight.png` baseline),
+  `/tmp/opencode/bq_muzzle.png` (muzzle flash frame from an ffmpeg x11grab recording of
+  `--play-input "walk=8,jump=40,fire=40"`; frames 27-30 are +13.2 lum and 43-45 +8.7 over the
+  median corridor crop, `spawned=2`), `/tmp/opencode/bq_muzzle_before.png` (same run, frame 20).
+  `import -window` takes ~0.2-0.3 s per grab and misses a 0.1 s flash — record `:99` with
+  `ffmpeg -f x11grab -framerate 30 -video_size 1024x768 -i :99 -t 3.5 frames/%04d.png` instead and
+  pick frames by crop luminance (PIL).
+- Gates: workspace `blood check` ok, `blood lint` 0 findings, `blood test` 224/224 (engine 53/53),
+  `blood build` ok. Only engine files changed (`dlights.blood` new; `entity_models/lighting/lightmap/
+  play/render/window.blood` modified).
+- Friction: Blood fixed-array out params (`mut near: [u8; 32]`) work but the array stays zero for
+  index 0 — a light in slot 0 makes a weak test (assert with a light that is NOT in slot 0 to really
+  prove write-back); `lms.faces[fi]` is a borrow (non-Copy struct with Vec) — don't hold it while
+  calling a helper taking `mut lms`; `Vec<u8>` scratch reused with `buf.clear()` + `push` is fine
+  but did not move fill time; per-frame `InterpState.advance` allocates a fresh Vec (76 entries) —
+  negligible. Ordering trap: `--fx-demo` pushes tempents into `game.srv.tempents` inside the frame,
+  so tempent consumers (fx.consume and dl_consume_tempents) must run AFTER that push.
+  `e1m1.bsp` is inside `PAK0.PAK` (no loose maps/); read the entity lump via a tiny struct-unpack
+  script if you need map facts. Host load from the user's Unity/wine session (load avg 7-10) skews
+  all llvmpipe timings — check `uptime` before trusting a frame-time comparison.

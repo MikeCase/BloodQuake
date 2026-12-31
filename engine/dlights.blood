@@ -1,0 +1,577 @@
+// Copyright (C) 1996-1997 Id Software, Inc.
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License
+// as published by the Free Software Foundation; either version 2
+// of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+//
+// See the GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program; if not, write to the Free Software
+// Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+//
+// R9 dynamic lights (GLQuake cl_dlights, cl_main.c:51 MAX_DLIGHTS 32,
+// dlight_t { origin, radius, die, decay, minlight, key }):
+//   - CL_AllocDlight (cl_main.c:317-355): a keyed light (key = entity id)
+//     reuses its own slot; otherwise the first dead slot (die < time); the
+//     fallback steals slot 0.
+//   - CL_DecayLights (cl_main.c:360-380): radius -= dt * decay, floored at 0.
+//   - sources: CL_ParseTEnt (cl_tent.c:195-300) temp entities (TE_EXPLOSION:
+//     key 0, origin = pos, radius 350, die +0.5, decay 300; TAREXPLOSION,
+//     LAVASPLASH, TELEPORT, LIGHTNING are our additions, same shape) and
+//     CL_RelinkEntities (cl_main.c:536-604) entity effects: EF_MUZZLEFLASH
+//     (origin + 16z + 18*forward, radius 200 + (ent&31), minlight 32,
+//     die +0.1), EF_BRIGHTLIGHT (origin + 16z, radius 400 + (ent&31), die
+//     +0.001), EF_DIMLIGHT (radius 200 + (ent&31), die +0.001) — the short die
+//     is refreshed every frame while the flag is set. The player's own muzzle
+//     flash is not in WinQuake's GL client (the viewent has no effects): it is
+//     driven by the snapshot's view_effects / weaponframe instead.
+//   - consumers: R_AddDynamicLights (gl_rsurf.c:65-127) adds
+//     `(rad - dist) * 256` to the 8.8 blocklights for texels with
+//     `dist < rad - minlight` (R_BuildLightMap stores `blocklights >> 7`, so
+//     the texel-intensity gain is 2 per unit); R_DrawAliasModel / viewmodel
+//     (gl_rmain.c:482-498, 679-701) adds `radius - dist` to ambientlight (and
+//     shadelight for entities; ambientlight only for the viewmodel).
+//   GLQuake dlights are white; ours carry an [r,g,b] 0..1 colour (Q2-style)
+//   which the RGB lightmap atlas keeps and the alias light samples as the
+//   brightest channel (scalar).
+//
+// `DlightState.version` counts real changes of the live light set (new light,
+// changed parameters, decay, expiry) so the lightmap fill can skip work while
+// nothing moves (persistent EF_BRIGHTLIGHT / EF_DIMLIGHT lights cost nothing
+// after their first frame).
+
+namespace bqengine
+
+/// MAX_DLIGHTS (cl_main.c:32).
+pub const DL_MAX: u64 = 32
+/// Texel-intensity gain matching R_BuildLightMap: C adds (rad - dist) * 256 to
+/// the 8.8 blocklights and stores `t = blocklights >> 7` -> 2 * (rad - dist).
+pub const DL_TEXEL_GAIN: f32 = 2.0
+/// EF_* entity effect bits (server.h:170-175).
+pub const EF_MUZZLEFLASH: u32 = 2
+pub const EF_BRIGHTLIGHT: u32 = 4
+pub const EF_DIMLIGHT: u32 = 8
+
+/// One dynamic light (dlight_t + colour).
+@derive(Copy) pub struct Dlight {
+    pub alive: bool = false
+    /// 0 = transient shared slot; > 0 = keyed by entity id (CL_AllocDlight key).
+    pub key: i32 = 0
+    pub origin: [f32; 3] = [0.0, 0.0, 0.0]
+    pub color: [f32; 3] = [1.0, 1.0, 1.0]
+    pub radius: f32 = 0.0
+    /// radius units per second (CL_DecayLights); 0 = constant until die.
+    pub decay: f32 = 0.0
+    /// R_AddDynamicLights `minlight` (texels with dist >= radius - minlight stay
+    /// unlit).
+    pub minlight: f32 = 0.0
+    /// Time at which the light stops being visible (`die < cl.time` in C).
+    pub die: f32 = 0.0
+}
+
+/// The dlight list plus counters for the run summary.
+pub struct DlightState {
+    pub lights: Vec<Dlight>
+    /// Lights allocated: key-0 spawns + keyed lights that were not already live.
+    pub spawned: u64
+    /// Live light count at the last `advance`.
+    pub active: u64
+    pub active_peak: u64
+    /// Bumped whenever the live set actually changed (see module comment).
+    pub version: u64
+}
+
+pub fn DlightState.new() -> DlightState {
+    DlightState {
+        lights: Vec.filled(DL_MAX, Dlight {})
+        spawned: 0
+        active: 0
+        active_peak: 0
+        version: 0
+    }
+}
+
+/// Drop every light (new game / restart / load / changelevel).
+pub fn DlightState.reset(mut d: DlightState) {
+    d.lights = Vec.filled(DL_MAX, Dlight {})
+    d.active = 0
+    d.version += 1
+}
+
+/// CL_AllocDlight (cl_main.c:317-355): keyed reuse, else first slot with
+/// die < now, else the slot that dies first.
+priv fn dl_alloc(d: DlightState, now: f32, key: i32) -> u64 {
+    if key != 0 {
+        // C matches the key even on an expired slot (die=time+0.001 lights
+        // are refreshed every frame before they are ever observed dead).
+        for i in 0..DL_MAX {
+            if d.lights[i].key == key {
+                return i
+            }
+        }
+    }
+    for i in 0..DL_MAX {
+        if !d.lights[i].alive || d.lights[i].die < now {
+            return i
+        }
+    }
+    let best: u64 = 0
+    let best_die = d.lights[0].die
+    for i in 1..DL_MAX {
+        if d.lights[i].die < best_die {
+            best_die = d.lights[i].die
+            best = i
+        }
+    }
+    best
+}
+
+/// Spawn or refresh a light: `die = now + life`, `decay` = radius units/s.
+/// A keyed light (key > 0, the entity id) with identical parameters only gets
+/// its `die` refreshed (C's per-frame `die = cl.time + 0.001`), so a static
+/// torch does not mark the lightmaps dirty every frame; anything that changes
+/// origin/radius/colour bumps `version`.
+pub fn dl_spawn(mut d: DlightState, now: f32, key: i32, origin: [f32; 3], color: [f32; 3], radius: f32, life: f32, decay: f32, minlight: f32) {
+    let idx = dl_alloc(d, now, key)
+    let old = d.lights[idx]
+    // Same keyed light with identical parameters: only its die is refreshed
+    // (C's per-frame `die = cl.time + 0.001`), so a static torch is not a
+    // change. dl_advance (after the spawns) is what expires unrefreshed ones.
+    let same = key != 0 && old.alive && old.key == key && old.origin[0] == origin[0] && old.origin[1] == origin[1] && old.origin[2] == origin[2] && old.color[0] == color[0] && old.color[1] == color[1] && old.color[2] == color[2] && old.radius == radius && old.decay == decay && old.minlight == minlight
+    d.lights[idx] = Dlight { alive: true, key, origin, color, radius, decay, minlight, die: now + life }
+    if !same {
+        d.version += 1
+        if key == 0 || !old.alive {
+            d.spawned += 1
+        }
+    }
+}
+
+/// CL_DecayLights + expiry: `radius -= dt*decay` (floor 0 -> dead); lights with
+/// `die < now` (or radius 0) go inactive. Updates `active` / `active_peak` and
+/// bumps `version` when a radius changed or a light expired.
+pub fn dl_advance(mut d: DlightState, now: f32, dt: f32) {
+    let count: u64 = 0
+    let changed = false
+    for i in 0..DL_MAX {
+        let l = d.lights[i]
+        if !l.alive {
+            continue
+        }
+        if l.die < now || l.radius <= 0.0 {
+            d.lights[i].alive = false
+            changed = true
+            continue
+        }
+        let r0 = l.radius
+        let nr = if l.decay != 0.0 { r0 - dt * l.decay } else { r0 }
+        if nr <= 0.0 {
+            d.lights[i].radius = 0.0
+            d.lights[i].alive = false
+            changed = true
+        } else {
+            if nr != r0 {
+                d.lights[i].radius = nr
+                changed = true
+            }
+            count += 1
+        }
+    }
+    d.active = count
+    if count > d.active_peak {
+        d.active_peak = count
+    }
+    if changed {
+        d.version += 1
+    }
+}
+
+/// Brightest channel of a dlight colour (scalar alias-light approximation).
+pub fn dl_brightness(color: [f32; 3]) -> f32 {
+    let m = if color[0] > color[1] { color[0] } else { color[1] }
+    if m > color[2] { m } else { color[2] }
+}
+
+/// Alias / viewmodel dlight add at `pos` (gl_rmain.c:482-498):
+/// `sum(radius - dist)` over live lights with dist < radius, weighted by the
+/// light's brightest colour channel.
+pub fn dl_add_at(d: DlightState, now: f32, pos: [f32; 3]) -> f32 {
+    if d.active == 0 {
+        return 0.0
+    }
+    let sum: f32 = 0.0
+    for i in 0..DL_MAX {
+        let l = d.lights[i]
+        if !l.alive || l.die < now || l.radius <= 0.0 {
+            continue
+        }
+        let dx = pos[0] - l.origin[0]
+        let dy = pos[1] - l.origin[1]
+        let dz = pos[2] - l.origin[2]
+        let dist = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+        let add = l.radius - dist
+        if add > 0.0 {
+            sum += add * dl_brightness(l.color)
+        }
+    }
+    sum
+}
+
+/// Collect indices of live lights whose sphere touches the world AABB
+/// [bmin, bmax] into `near` (returns the count, <= DL_MAX). Used to skip faces
+/// (and per-texel work) no dlight reaches.
+pub fn dl_collect_near(d: DlightState, now: f32, bmin: [f32; 3], bmax: [f32; 3], mut near: [u8; 32]) -> u64 {
+    if d.active == 0 {
+        return 0
+    }
+    let n: u64 = 0
+    for i in 0..DL_MAX {
+        let l = d.lights[i]
+        if !l.alive || l.die < now || l.radius <= 0.0 {
+            continue
+        }
+        // squared distance from the light origin to the box (clamp per axis)
+        let cx = clamp_axis(l.origin[0], bmin[0], bmax[0])
+        let cy = clamp_axis(l.origin[1], bmin[1], bmax[1])
+        let cz = clamp_axis(l.origin[2], bmin[2], bmax[2])
+        let dx = cx - l.origin[0]
+        let dy = cy - l.origin[1]
+        let dz = cz - l.origin[2]
+        if dx * dx + dy * dy + dz * dz <= l.radius * l.radius {
+            near[n] = i.to_u8()
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn clamp_axis(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+/// R_AddDynamicLights texel contribution (gl_rsurf.c:118-125) for the lights in
+/// `near`/`count`: for each light, `dist = |pos - origin|`, and when
+/// `dist < radius - minlight` adds `(radius - dist) * DL_TEXEL_GAIN * colour`
+/// per channel. Returns the summed RGB add (0..~hundreds) for one lightmap
+/// texel at world position `pos`.
+pub fn dl_texel_add(d: DlightState, now: f32, pos: [f32; 3], near: [u8; 32], count: u64) -> [f32; 3] {
+    let acc = [0.0f32, 0.0, 0.0]
+    for k in 0..count {
+        let l = d.lights[near[k].to_u64()]
+        if !l.alive || l.die < now || l.radius <= 0.0 {
+            continue
+        }
+        let cut = l.radius - l.minlight
+        if cut <= 0.0 {
+            continue
+        }
+        let dx = pos[0] - l.origin[0]
+        let dy = pos[1] - l.origin[1]
+        let dz = pos[2] - l.origin[2]
+        let d2 = dx * dx + dy * dy + dz * dz
+        if d2 >= cut * cut {
+            continue
+        }
+        let dist = std.f32.sqrt(d2)
+        let add = (l.radius - dist) * DL_TEXEL_GAIN
+        acc[0] += add * l.color[0]
+        acc[1] += add * l.color[1]
+        acc[2] += add * l.color[2]
+    }
+    acc
+}
+
+/// Quake AngleVectors forward from entity angles (pitch, yaw, roll) in degrees:
+/// forward = (cos p cos y, cos p sin y, -sin p) (pitch positive = down).
+pub fn angles_forward(angles: [f32; 3]) -> [f32; 3] {
+    let (sp, cp) = std.f32.sin_cos(angles[0] * DEG_TO_RAD)
+    let (sy, cy) = std.f32.sin_cos(angles[1] * DEG_TO_RAD)
+    [cp * cy, cp * sy, -sp]
+}
+
+/// Dlights for one frame's temp-entity events (CL_ParseTEnt cl_tent.c:195-300).
+/// TE_EXPLOSION is the C dlight (key 0, origin = pos, radius 350, die +0.5,
+/// decay 300); Tarexplosion (green), LavaSplash (orange), Teleport (blue) and
+/// Lightning (white-blue at the beam midpoint, 0.2 s like the CL_ParseBeam
+/// endtime) are our additions with the same shape. Other effects: no light.
+pub fn dl_consume_tempents(mut d: DlightState, now: f32, tempents: [TempEnt]) {
+    for i in 0..tempents.len() {
+        let te = tempents[i]
+        match te.effect {
+            .Explosion => {
+                dl_spawn(mut d, now, 0, te.origin, [1.0, 0.8, 0.5], 350.0, 0.5, 300.0, 0.0)
+            }
+            .Tarexplosion => {
+                dl_spawn(mut d, now, 0, te.origin, [0.4, 0.9, 0.3], 300.0, 0.45, 280.0, 0.0)
+            }
+            .LavaSplash => {
+                dl_spawn(mut d, now, 0, te.origin, [1.0, 0.45, 0.1], 350.0, 0.45, 300.0, 0.0)
+            }
+            .Teleport => {
+                dl_spawn(mut d, now, 0, te.origin, [0.3, 0.4, 1.0], 300.0, 0.35, 280.0, 0.0)
+            }
+            .Lightning => {
+                let mid = [
+                    (te.origin[0] + te.origin2[0]) * 0.5,
+                    (te.origin[1] + te.origin2[1]) * 0.5,
+                    (te.origin[2] + te.origin2[2]) * 0.5,
+                ]
+                dl_spawn(mut d, now, 0, mid, [0.7, 0.8, 1.0], 300.0, 0.2, 0.0, 0.0)
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Per-entity EF_* dlights, called every frame for each snapshot entity
+/// (CL_RelinkEntities cl_main.c:540-605): EF_MUZZLEFLASH at origin + 16z +
+/// 18*forward, radius 200 + (id&31), minlight 32, die +0.1, warm; EF_BRIGHTLIGHT
+/// at origin + 16z, radius 400 + (id&31), die +0.001, warm white; EF_DIMLIGHT
+/// radius 200 + (id&31), die +0.001, dimmer warm. Later bits overwrite the
+/// same keyed slot like C's per-entity key. Deterministic jitter (id & 31)
+/// replaces C's rand()&31.
+pub fn dl_entity_effects(mut d: DlightState, now: f32, re: RenderEntity) {
+    let fx = re.effects
+    let jit = (re.id & 31).to_f32()
+    let key = re.id.to_i32()
+    if (fx & EF_MUZZLEFLASH) != 0 {
+        let f = angles_forward(re.angles)
+        let o = [
+            re.origin[0] + f[0] * 18.0,
+            re.origin[1] + f[1] * 18.0,
+            re.origin[2] + 16.0 + f[2] * 18.0,
+        ]
+        dl_spawn(mut d, now, key, o, [1.0, 0.85, 0.5], 200.0 + jit, 0.1, 0.0, 32.0)
+    }
+    if (fx & EF_BRIGHTLIGHT) != 0 {
+        let o = [re.origin[0], re.origin[1], re.origin[2] + 16.0]
+        dl_spawn(mut d, now, key, o, [1.0, 0.95, 0.85], 400.0 + jit, 0.001, 0.0, 0.0)
+    }
+    if (fx & EF_DIMLIGHT) != 0 {
+        let o = [re.origin[0], re.origin[1], re.origin[2] + 16.0]
+        dl_spawn(mut d, now, key, o, [1.0, 0.9, 0.75], 200.0 + jit, 0.001, 0.0, 0.0)
+    }
+}
+
+/// Player muzzle-flash dlight: eye + forward * 70, warm white (1.0, 0.85, 0.5),
+/// radius 200, die +0.1, key 0 (a single shared flash slot, like C's
+/// CL_AllocDlight(0) for explosions).
+pub fn dl_player_muzzle(mut d: DlightState, now: f32, view: ViewState) {
+    let f = angles_forward(view.angles)
+    let o = [
+        view.origin[0] + f[0] * 70.0,
+        view.origin[1] + f[1] * 70.0,
+        view.origin[2] + f[2] * 70.0,
+    ]
+    dl_spawn(mut d, now, 0, o, [1.0, 0.85, 0.5], 200.0, 0.1, 0.0, 0.0)
+}
+
+//=============================================================================
+// Tests (pure: no GL)
+//=============================================================================
+
+priv fn dl_test_te(effect: TempEffect, origin: [f32; 3], origin2: [f32; 3]) -> TempEnt {
+    TempEnt { effect, origin, origin2, count: 0, frame: 0 }
+}
+
+priv fn dl_test_ent(id: u32, origin: [f32; 3], effects: u32) -> RenderEntity {
+    RenderEntity { id, model: 1, origin, angles: [0.0, 0.0, 0.0], frame: 0, skin: 0, effects }
+}
+
+test "dl_spawn_decay_expire" {
+    let d = DlightState.new()
+    assert d.lights.len() == DL_MAX && d.spawned == 0 && d.active == 0 && d.active_peak == 0 && d.version == 0
+    // Transient spawn: live, counted, version bumped.
+    dl_spawn(mut d, 1.0, 0, [10.0, 20.0, 30.0], [1.0, 0.5, 0.25], 100.0, 0.5, 0.0, 0.0)
+    assert d.spawned == 1 && d.version == 1
+    assert d.lights[0].alive && d.lights[0].key == 0 && d.lights[0].radius == 100.0 && d.lights[0].die == 1.5
+    dl_advance(mut d, 1.0, 0.016)
+    assert d.active == 1 && d.active_peak == 1 && d.version == 1
+    // Expiry once now passes die: version bump, no longer counted.
+    dl_advance(mut d, 1.51, 0.016)
+    assert !d.lights[0].alive && d.active == 0 && d.version == 2
+    // Decay: radius -= dt * decay each advance, dies at 0.
+    dl_spawn(mut d, 2.0, 0, [0.0, 0.0, 0.0], [1.0, 1.0, 1.0], 350.0, 0.5, 300.0, 0.0)
+    dl_advance(mut d, 2.1, 0.1)
+    assert d.active == 1 && d.lights[0].radius > 319.9 && d.lights[0].radius < 320.1
+    dl_advance(mut d, 2.2, 0.5)
+    assert d.lights[0].radius > 169.9 && d.lights[0].radius < 170.1
+    dl_advance(mut d, 2.3, 0.7)
+    assert !d.lights[0].alive && d.active == 0
+    // active_peak / overflow: 33 transient lights with the same life replace
+    // the slot that dies first (slot 0), never more than DL_MAX live.
+    let d2 = DlightState.new()
+    for i in 0..40 {
+        dl_spawn(mut d2, 5.0 + i.to_f32() * 0.001, 0, [i.to_f32(), 0.0, 0.0], [1.0, 1.0, 1.0], 50.0, 1.0, 0.0, 0.0)
+        dl_advance(mut d2, 5.0 + i.to_f32() * 0.001, 0.001)
+    }
+    assert d2.spawned == 40 && d2.active == DL_MAX && d2.active_peak == DL_MAX
+    // Keyed light: refreshed in place with identical params -> no new spawn,
+    // no version bump (static torch); a change bumps version.
+    let d3 = DlightState.new()
+    dl_spawn(mut d3, 1.0, 42, [100.0, 0.0, 0.0], [1.0, 0.9, 0.8], 400.0, 0.001, 0.0, 0.0)
+    assert d3.spawned == 1 && d3.version == 1 && d3.lights[0].key == 42
+    dl_spawn(mut d3, 1.1, 42, [100.0, 0.0, 0.0], [1.0, 0.9, 0.8], 400.0, 0.001, 0.0, 0.0)
+    assert d3.spawned == 1 && d3.version == 1 && d3.lights[0].die > 1.1 && d3.lights[0].die < 1.102 && d3.lights[1].alive == false
+    dl_spawn(mut d3, 1.2, 42, [110.0, 0.0, 0.0], [1.0, 0.9, 0.8], 400.0, 0.001, 0.0, 0.0)
+    assert d3.spawned == 1 && d3.version == 2 && d3.lights[0].origin[0] == 110.0
+    dl_advance(mut d3, 1.1005, 0.016)
+    assert d3.lights[0].alive
+    dl_advance(mut d3, 1.3, 0.016)
+    assert !d3.lights[0].alive
+    // Keyed light that expired and comes back counts as a new spawn.
+    dl_spawn(mut d3, 2.0, 42, [110.0, 0.0, 0.0], [1.0, 0.9, 0.8], 400.0, 0.001, 0.0, 0.0)
+    assert d3.spawned == 2 && d3.version == 4
+    // reset clears everything.
+    d3.reset()
+    assert d3.active == 0 && !d3.lights[0].alive
+}
+
+test "dl_alias_add_and_brightness" {
+    let d = DlightState.new()
+    // radius 100 colour (0.4, 0.5, 1.0): brightness = max channel = 1.0.
+    dl_spawn(mut d, 0.0, 0, [0.0, 0.0, 0.0], [0.4, 0.5, 1.0], 100.0, 10.0, 0.0, 0.0)
+    dl_advance(mut d, 0.0, 0.016)
+    assert dl_brightness([0.4, 0.5, 1.0]) == 1.0 && dl_brightness([0.25, 0.5, 0.3]) == 0.5
+    // At the origin: add = 100; halfway: 50; outside: 0.
+    assert dl_add_at(d, 0.0, [0.0, 0.0, 0.0]) == 100.0
+    let a50 = dl_add_at(d, 0.0, [50.0, 0.0, 0.0])
+    assert a50 > 49.99 && a50 < 50.01
+    assert dl_add_at(d, 0.0, [150.0, 0.0, 0.0]) == 0.0
+    // A warm white light (1.0, 0.85, 0.5) at its origin adds its full radius.
+    let d2 = DlightState.new()
+    dl_spawn(mut d2, 0.0, 0, [10.0, 10.0, 10.0], [1.0, 0.85, 0.5], 200.0, 0.5, 0.0, 0.0)
+    dl_advance(mut d2, 0.0, 0.016)
+    assert dl_add_at(d2, 0.0, [10.0, 10.0, 10.0]) == 200.0
+    // Expired lights add nothing.
+    assert dl_add_at(d2, 1.0, [10.0, 10.0, 10.0]) == 0.0
+    // Empty list: 0.
+    assert dl_add_at(DlightState.new(), 0.0, [0.0, 0.0, 0.0]) == 0.0
+}
+
+test "dl_texel_add_and_near" {
+    let d = DlightState.new()
+    // radius 100, colour (1.0, 0.5, 0.25) at the world origin.
+    dl_spawn(mut d, 0.0, 0, [0.0, 0.0, 0.0], [1.0, 0.5, 0.25], 100.0, 5.0, 0.0, 0.0)
+    dl_advance(mut d, 0.0, 0.016)
+    let near: [u8; 32] = [0; 32]
+    // Face AABB [-8, 40] x [-8, 8] x [-8, 8]: touched -> 1 light.
+    let n = dl_collect_near(d, 0.0, [-8.0, -8.0, -8.0], [40.0, 8.0, 8.0], mut near)
+    assert n == 1 && near[0] == 0
+    // Texel at the origin: add = 100 * 2 = 200 -> (200, 100, 50).
+    let a0 = dl_texel_add(d, 0.0, [0.0, 0.0, 0.0], near, n)
+    assert a0[0] > 199.99 && a0[0] < 200.01 && a0[1] > 99.99 && a0[1] < 100.01 && a0[2] > 49.99 && a0[2] < 50.01
+    // Texel 16 units away: (100-16)*2 = 168 -> (168, 84, 42).
+    let a16 = dl_texel_add(d, 0.0, [16.0, 0.0, 0.0], near, n)
+    assert a16[0] > 167.99 && a16[0] < 168.01 && a16[1] > 83.99 && a16[1] < 84.01 && a16[2] > 41.99 && a16[2] < 42.01
+    // Texel at 100 units: nothing; far AABB: no lights collected.
+    let a100 = dl_texel_add(d, 0.0, [100.0, 0.0, 0.0], near, n)
+    assert a100[0] == 0.0 && a100[1] == 0.0 && a100[2] == 0.0
+    let nfar = dl_collect_near(d, 0.0, [200.0, 200.0, 200.0], [300.0, 300.0, 300.0], mut near)
+    assert nfar == 0
+    // minlight 32: texel dist 90 (radius 100) -> cut 68 -> skipped; dist 60 -> add (100-60)*2 = 80.
+    let d2 = DlightState.new()
+    dl_spawn(mut d2, 0.0, 0, [0.0, 0.0, 0.0], [1.0, 1.0, 1.0], 100.0, 1.0, 0.0, 32.0)
+    dl_advance(mut d2, 0.0, 0.016)
+    let n2 = dl_collect_near(d2, 0.0, [-8.0, -8.0, -8.0], [8.0, 8.0, 8.0], mut near)
+    assert n2 == 1
+    assert dl_texel_add(d2, 0.0, [90.0, 0.0, 0.0], near, n2)[0] == 0.0
+    let a60 = dl_texel_add(d2, 0.0, [60.0, 0.0, 0.0], near, n2)[0]
+    assert a60 > 79.99 && a60 < 80.01
+    // Expired light: no contribution even if in `near`.
+    assert dl_texel_add(d2, 2.0, [0.0, 0.0, 0.0], near, n2)[0] == 0.0
+}
+
+test "dl_sources" {
+    let d = DlightState.new()
+    let o: [f32; 3] = [100.0, 200.0, 300.0]
+    let z: [f32; 3] = [0.0, 0.0, 0.0]
+    // Temp ents: Explosion (radius 350, decay 300, 0.5 s), Tarexplosion,
+    // LavaSplash, Teleport, Lightning (midpoint); Spike spawns nothing.
+    let evs: Vec<TempEnt> = [
+        dl_test_te(.Spike, o, z),
+        dl_test_te(.Explosion, o, z),
+    ]
+    dl_consume_tempents(mut d, 10.0, evs.view_of())
+    assert d.spawned == 1 && d.lights[0].alive && d.lights[0].radius == 350.0 && d.lights[0].decay == 300.0
+    assert d.lights[0].die == 10.5 && d.lights[0].color[0] == 1.0 && d.lights[0].origin[0] == 100.0
+    let evs2: Vec<TempEnt> = [
+        dl_test_te(.Tarexplosion, o, z),
+        dl_test_te(.LavaSplash, o, z),
+        dl_test_te(.Teleport, o, z),
+        dl_test_te(.Lightning, [0.0, 0.0, 0.0], [100.0, 0.0, 0.0]),
+    ]
+    dl_consume_tempents(mut d, 10.0, evs2.view_of())
+    dl_advance(mut d, 10.0, 0.016)
+    assert d.spawned == 5 && d.active == 5
+    assert d.lights[0].key == 0 && d.lights[1].alive && d.lights[2].alive && d.lights[3].alive && d.lights[4].alive
+    // Lightning midpoint got a light at (50, 0, 0) radius 300, life 0.2.
+    assert d.lights[4].origin[0] == 50.0 && d.lights[4].radius == 300.0 && d.lights[4].die > 10.19 && d.lights[4].die < 10.21
+    // Four of the five overlap the explosion origin (tarexplosion brightness
+    // 0.9, lightning midpoint is 364 units away): sum ~1252 after one 16 ms
+    // decay tick (350*345.2 + 0.9*295.2 + 345.2 + 295.2).
+    let add = dl_add_at(d, 10.0, o)
+    assert add > 1251.0 && add < 1252.5
+    // More than DL_MAX transient spawns steal the earliest-dying slot.
+    let d7 = DlightState.new()
+    for i in 0..40 {
+        let p: [f32; 3] = [i.to_f32(), 0.0, 0.0]
+        dl_consume_tempents(mut d7, 1.0, [dl_test_te(.Explosion, p, z)])
+        dl_advance(mut d7, 1.0, 0.001)
+    }
+    assert d7.spawned == 40 && d7.lights.len() == DL_MAX && d7.active == DL_MAX && d7.active_peak == DL_MAX
+    // Entity effects: EF_BRIGHTLIGHT at origin+16z, radius 400 + (id & 31);
+    // two frames of the same entity refresh die without a new spawn/version.
+    let d2 = DlightState.new()
+    let e1 = dl_test_ent(9, [50.0, 60.0, 70.0], EF_BRIGHTLIGHT)
+    dl_entity_effects(mut d2, 5.0, e1)
+    assert d2.spawned == 1 && d2.lights[0].key == 9 && d2.lights[0].radius == 409.0
+    assert d2.lights[0].origin[2] == 86.0 && d2.lights[0].die > 5.0 && d2.lights[0].die < 5.002
+    let v1 = d2.version
+    dl_entity_effects(mut d2, 5.1, e1)
+    assert d2.spawned == 1 && d2.version == v1 && d2.lights[0].die > 5.1 && d2.lights[0].die < 5.102
+    // EF_DIMLIGHT: radius 200 + jit at the same origin+16z.
+    let d3 = DlightState.new()
+    dl_entity_effects(mut d3, 5.0, dl_test_ent(9, [50.0, 60.0, 70.0], EF_DIMLIGHT))
+    assert d3.lights[0].radius == 209.0 && d3.lights[0].origin[2] == 86.0
+    // EF_MUZZLEFLASH: origin + 16z + 18*forward(angles), minlight 32, die +0.1.
+    let d4 = DlightState.new()
+    let e2 = RenderEntity { id: 12, model: 1, origin: [0.0, 0.0, 0.0], angles: [0.0, 90.0, 0.0], frame: 0, skin: 0, effects: EF_MUZZLEFLASH }
+    dl_entity_effects(mut d4, 3.0, e2)
+    // yaw 90 -> forward (0, 1, 0): origin (0, 18, 16), radius 200 + 12.
+    assert d4.lights[0].origin[0] > -0.001 && d4.lights[0].origin[0] < 0.001
+    assert d4.lights[0].origin[1] > 17.99 && d4.lights[0].origin[1] < 18.01
+    assert d4.lights[0].origin[2] > 15.99 && d4.lights[0].origin[2] < 16.01
+    assert d4.lights[0].radius == 212.0 && d4.lights[0].minlight == 32.0 && d4.lights[0].die == 3.1
+    // No effect bits: nothing.
+    let d5 = DlightState.new()
+    dl_entity_effects(mut d5, 1.0, dl_test_ent(3, [1.0, 2.0, 3.0], 0))
+    assert d5.spawned == 0 && d5.version == 0 && !d5.lights[0].alive
+    // Player muzzle flash: eye + 70 * forward, radius 200, die +0.1.
+    let d6 = DlightState.new()
+    let v = ViewState { origin: [10.0, 20.0, 30.0], angles: [0.0, 0.0, 0.0] }
+    dl_player_muzzle(mut d6, 2.0, v)
+    assert d6.spawned == 1 && d6.lights[0].radius == 200.0 && d6.lights[0].die == 2.1
+    assert d6.lights[0].origin[0] > 79.99 && d6.lights[0].origin[0] < 80.01 && d6.lights[0].origin[2] == 30.0
+    // Pitch -90 (looking straight up): forward = (0, 0, 1); the second flash
+    // takes the next free slot (same time, slot 0 still alive).
+    let d6b = DlightState.new()
+    let vu = ViewState { origin: [0.0, 0.0, 0.0], angles: [-90.0, 0.0, 0.0] }
+    dl_player_muzzle(mut d6b, 2.0, vu)
+    assert d6b.lights[0].origin[2] > 69.99 && d6b.lights[0].origin[2] < 70.01
+    assert d6b.lights[0].origin[0] > -0.001 && d6b.lights[0].origin[0] < 0.001
+    dl_player_muzzle(mut d6b, 2.0, vu)
+    assert d6b.spawned == 2 && d6b.lights[1].alive
+}
