@@ -1142,3 +1142,90 @@ test "bq ui water: snapshot waterlevel and watertype from player contents" {
         assert snap.waterlevel == 3
     }
 }
+
+//=============================================================================
+// Wave 11: player effects bits (dlights / muzzle flash)
+//=============================================================================
+
+test "bq ui view_effects: player effects bits for dlights" {
+    provide { std.sys.Host } {
+        let maybe = t_bq_p_id1()?
+        let .Some(dir) = maybe else {
+            return
+        }
+        let game = load_game(dir, "e1m1")?
+        let pe = PLAYER_EDICT
+        let snap = Snapshot.empty()
+        assert snap.view_effects == 0
+        game.fill_snapshot(mut snap)
+        std.sys.Stdio.eprintln("view_effects boot: snap=${snap.view_effects} field=${bq_ef(game.vm, pe, game.srv.fields.effects)}")
+        assert snap.view_effects == 0
+        let idle = t_bq_play_cmd(0.0, 0.0, 0.0, 0, 0, 90.0)
+        let f = 0u64
+        while f < 5 {
+            game.step(1.0 / 30.0, idle)
+            f += 1
+            game.fill_snapshot(mut snap)
+            assert snap.view_effects == 0
+        }
+
+        // Fire 30 frames with the shotgun: QC sets EF_MUZZLEFLASH (2) in the
+        // weapon fire; snapshot copies the player edict effects field.
+        let attack = t_bq_play_cmd(0.0, 0.0, 0.0, 1, 0, 90.0)
+        let seq = ""
+        let first_muzzle = 0u64
+        let muzzle_frames = 0u64
+        let edges = 0u64
+        let prev = 0u32
+        let fr = 0u64
+        while fr < 30 {
+            game.step(1.0 / 30.0, attack)
+            fr += 1
+            game.fill_snapshot(mut snap)
+            let ve = snap.view_effects
+            let field = bq_ef(game.vm, pe, game.srv.fields.effects).to_i32_sat().to_u32()
+            assert ve == field
+            if fr <= 18 {
+                if seq.len() > 0 {
+                    seq.push(" ")
+                }
+                seq.push("${ve}")
+            }
+            if (ve & 2) != 0 {
+                muzzle_frames += 1
+                if first_muzzle == 0 {
+                    first_muzzle = fr
+                }
+                if (prev & 2) == 0 {
+                    edges += 1
+                }
+            }
+            prev = ve
+        }
+        std.sys.Stdio.eprintln("view_effects fire: seq=${seq} first_muzzle_frame=${first_muzzle} muzzle_frames=${muzzle_frames}/30 edges=${edges}")
+        // The retail progs sets EF_MUZZLEFLASH on the first firing frame and
+        // never clears it (C's SV_CleanupEnts clears it after the send; our
+        // server has no network layer) -> one 0->2 edge on frame 1, then 2.
+        assert first_muzzle == 1
+        assert muzzle_frames == 30
+        assert edges == 1
+
+        // Idle after firing: the bit stays latched in the edict (report).
+        let post = ""
+        let i2 = 0u64
+        while i2 < 10 {
+            game.step(1.0 / 30.0, idle)
+            i2 += 1
+            game.fill_snapshot(mut snap)
+            if i2 <= 5 {
+                if post.len() > 0 {
+                    post.push(" ")
+                }
+                post.push("${snap.view_effects}")
+            }
+            assert snap.view_effects == bq_ef(game.vm, pe, game.srv.fields.effects).to_i32_sat().to_u32()
+        }
+        std.sys.Stdio.eprintln("view_effects post-idle: ${post} (latched; engine uses the 0->2 edge or weaponframe)")
+        assert snap.view_effects == 2
+    }
+}

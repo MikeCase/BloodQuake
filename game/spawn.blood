@@ -710,6 +710,8 @@ pub fn fill_snapshot(vm: q1qc.Vm, srv: Server, mut out: Snapshot) {
     out.waterlevel = wl.to_u8()
     let wtv = (vm.get_edict_float(pe, f.watertype) ?? 0.0).to_i32_sat()
     out.watertype = if wl > 0 { wtv } else { 0 }
+    // Player effects bits (EF_MUZZLEFLASH etc.) for the engine's dlights.
+    out.view_effects = bq_u32_of(vm.get_edict_float(pe, f.effects) ?? 0.0)
 
     let wm_ofs = vm.get_edict_string_ofs(pe, f.weaponmodel) ?? 0
     if wm_ofs != 0 {

@@ -136,6 +136,10 @@ pub struct Snapshot {
     /// LAVA -5, 0 = none/dry (engine builds the contents tint, V_SetContentsColor).
     pub waterlevel: u8
     pub watertype: i32
+    /// Player edict `effects` bits (0 when no player), for dlights. EF_* per
+    /// WinQuake server.h: EF_BRIGHTFIELD 1, EF_MUZZLEFLASH 2, EF_BRIGHTLIGHT 4,
+    /// EF_DIMLIGHT 8 (mods/QC add EF_BLUE / EF_RED at higher bits).
+    pub view_effects: u32
 }
 
 pub fn ViewState.zero() -> ViewState {
@@ -177,5 +181,6 @@ pub fn Snapshot.empty() -> Snapshot {
         bonus_flash: 0.0
         waterlevel: 0
         watertype: 0
+        view_effects: 0
     }
 }

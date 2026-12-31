@@ -27,6 +27,8 @@ carries across maps).
 Wave 10: screen-flash signals on Snapshot (`damage_flash`, `bonus_flash`, C client
 cshifts damage/bonus percent / 255, mirrored server-side from dmg_take/dmg_save and
 stuffcmd("bf")) plus `waterlevel`/`watertype` for the engine's contents tint.
+Wave 11: `Snapshot.view_effects` (player edict `effects` bits: EF_MUZZLEFLASH etc.) for
+the engine's dlights.
 
 | File | What |
 |---|---|
@@ -38,7 +40,7 @@ stuffcmd("bf")) plus `waterlevel`/`watertype` for the engine's contents tint.
 | `spawn.blood` | `Game`, `EntLexer`, ED_LoadFromFile/ParseEdict `load_entities`, `spawn_player`/`spawn_player_parms`/`spawn_player_finish`, `load_game`, `load_game_skill`, `load_game_skill_parms`, `Game.changelevel_parms`, `fill_snapshot`/`Game.fill_snapshot` |
 | `save.blood` | `SaveError`, `SaveData`, `parse_save`, `Game.save_bytes`, `load_game_saved` |
 | `console.blood` | **`Game.console_command(mut g: Game, cmd: str) -> str`** — god/notarget/noclip/kill/give/impulse |
-| `snapshot.blood` | `RenderEntity`, `ViewState`, `Cmd`, `Snapshot` (+ Wave 4 `armor`/`items`/`weaponframe`, Wave 5 `speed`/`onground`, Wave 7 `velocity`, Wave 8 `godmode`/`biosuit`/`quad`/`invuln`/`invis`, Wave 10 `damage_flash`/`bonus_flash`/`waterlevel`/`watertype`), `SoundEvent`, `TempEffect`, `TempEnt`, `Particle`, `ScreenMessage` |
+| `snapshot.blood` | `RenderEntity`, `ViewState`, `Cmd`, `Snapshot` (+ Wave 4 `armor`/`items`/`weaponframe`, Wave 5 `speed`/`onground`, Wave 7 `velocity`, Wave 8 `godmode`/`biosuit`/`quad`/`invuln`/`invis`, Wave 10 `damage_flash`/`bonus_flash`/`waterlevel`/`watertype`, Wave 11 `view_effects`), `SoundEvent`, `TempEffect`, `TempEnt`, `Particle`, `ScreenMessage` |
 | `boot_tests.blood` | cvars + lexer/parser; real e1m1 boot (dir + single-PAK + snapshot/trace) |
 | `ui_tests.blood` | sounds/sound_data/fire events, HUD fields, BspModel pickups + logs, skill, changelevel, pickup touch, monster/weapon frames, lightstyles, status flags, screen messages, changelevel parms, damage/bonus flashes, water contents |
 | `fx_tests.blood` | particles (QC SpawnBlood + hitscan blood), tempent decoder (all TE_* shapes, other SVC_*, per-step clear), real TE_GUNSHOT + spawn_tfog TE_TELEPORT, snapshot speed/onground, save/load roundtrip + resume determinism + error cases |
@@ -79,6 +81,7 @@ let p = game.changelevel_parms()                   // [f32;16] SV_SaveSpawnparms
 let g2 = load_game_skill_parms(target, "e1m2", 1, p)?  // boot e1m2 with that inventory
 snap.damage_flash / snap.bonus_flash               // cshift percent/255 (0..0.588 / 0.196)
 snap.waterlevel / snap.watertype                   // 0..3 + -3 water / -4 slime / -5 lava / 0
+snap.view_effects                                  // player effects bits (EF_MUZZLEFLASH 2 ...)
 ```
 
 `Game { pub vm, pub srv }`; `Server` owns `fs`, `models`, `phys`, `entity_boxes` (Vec<q1fs.
@@ -366,6 +369,25 @@ percent }`, percent in 0..255 units; view.c):
   255,80,0 @150; empty @0). C picks the colour from r_viewleaf->contents (eye point); we
   expose the player's CheckWater value (feet/waist/eye contents of the body).
 
+## View effects (Wave 11)
+
+`Snapshot.view_effects: u32` = player edict `effects` field (`bq_u32_of(edict.effects)`,
+0 when missing/no player; `Snapshot.empty()` 0). EF_* bits (WinQuake server.h):
+EF_BRIGHTFIELD 1, EF_MUZZLEFLASH 2, EF_BRIGHTLIGHT 4, EF_DIMLIGHT 8 (+ mod/QC EF_BLUE /
+EF_RED at higher bits). Non-player entities already expose `RenderEntity.effects`; the
+player is excluded from `entities`, hence this field. The field is a raw copy of the
+live QC edict — no clearing in the game server.
+
+**IMPORTANT for the engine: EF_MUZZLEFLASH latches in the shipped progs.** Retail QC's
+weapon fire does `self.effects = self.effects | EF_MUZZLEFLASH` and never clears it; in
+WinQuake the *network layer* clears it for every edict once per frame after the client
+message is built (`SV_CleanupEnts`, sv_main.c:557-566, called at the end of
+`SV_SendClientMessages`). This game has no send/cleanup step, so the bit stays set after
+the first shot (observed: 0 until the first firing frame, then 2 forever, including
+idle frames). The engine should detect the 0 -> bit edge (snapshot-to-snapshot) and/or
+fall back to `weaponframe` changes for the muzzle-flash dlight (flash on the first frame
+of a fire / while weaponframe advances), not "effects & EF_MUZZLEFLASH" alone.
+
 ## HostOps (all implemented; `mut v: Vm` where q1qc passes it)
 
 | Callback | Behaviour |
@@ -538,6 +560,10 @@ percent }`, percent in 0..255 units; view.c):
   pool (-64,1152,-280) -> waterlevel 1, watertype -3; slime pit (0,2688,-152) ->
   waterlevel 2, watertype -4; lava -5 verified via direct field write (e1m1 has no lava
   in the scanned grid; waterlevel 7 clamps to 3).
+- **View effects (Wave 11)**: boot `view_effects=0` (field 0), 5 idle frames 0; 30 attack
+  frames with the shotgun: `seq = 2 2 2 ...` (all 30), first muzzle frame 1 (ammo 25->24,
+  weaponframe 1 on that frame), 1 edge 0->2, every frame `snap.view_effects ==
+  edict.effects`; 10 post-idle frames => still 2 (latched, see above).
 - Pilot box tests: 8 tests cover all six faces, min/max edge asymmetry, diagonal corner,
   misses, startsolid both/inside-out, zero length, Minkowski expansion (`PLAYER_MINS/MAXS`
   floor hit z 24+eps), two-box nearest, passent, NOMONSTERS (boxes skipped, brushes still
@@ -656,6 +682,11 @@ percent }`, percent in 0..255 units; view.c):
   (what QC sends — not on item touch directly); flash state not serialized in save_bytes;
   contents tint needs engine V_SetContentsColor (player watertype is body-based, C uses
   view-leaf contents).
+- **Wave 11 notes**: `view_effects` is a raw copy (no SV_CleanupEnts equivalent in game/);
+  making it "one frame" would require clearing the QC edict field at a point the engine
+  can still see it (snapshot is filled after `Game.step` returns), so the edge/weaponframe
+  fallback lives in the engine. Only the player's bits are new; `RenderEntity.effects`
+  already existed for other edicts (also latched for monsters if QC sets them).
 - `for ... else { false }` for searched loops (lint); `Vec.truncate(n)` trims; `??` needs a
   fallback; `"${f32}"` formats; `t_bq_*` test helpers, keep names unique in package.
 - Console scar: `i64` has no `.to_i32_sat()` (clamp by hand then `.to_i32()`); `u8` byte
