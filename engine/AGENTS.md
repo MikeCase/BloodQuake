@@ -446,3 +446,118 @@ Run `blood check` and `blood test` after edits (both auto-sync disk).
   set_input_focus on the xwininfo window then fake_input KeyPress/KeyRelease; keys "Return", "Down",
   "Escape"): default interactive run -> main menu -> Return -> skill -> Return -> `play: new game
   skill=1` -> Esc -> pause -> Down Down Return -> main menu -> Down Down -> Quit, exit 0.
+
+## Scars (blood 0.0.23, R7: temp effects/particles, bob/kick, save/load, test monitor)
+
+- Files: `fx.blood` (new: `FxState`/`FxParticle`/`FxBeam`, r_part.c spawners + movement,
+  `draw_fx`, `calc_bob`/`view_bob`/`viewmodel_bob_origin`, tests); `play.blood` (fx consume/advance
+  per frame, debug `--fx-demo`, quicksave/quickload `do_save`/`do_load`, F5/F9, 7-item pause menu,
+  bob on camera + viewmodel, summary lines `fx:` and `play feel:`); `menu.blood` (pause 7 items);
+  `window.blood` (`--window-pos x,y`, `Sdl.set_window_position`, `--fx-demo`, `--save-at`,
+  `--load-at`); game contract used unqualified: `TempEffect`/`TempEnt`/`Particle`, `Server.tempents`/
+  `particles`, `Snapshot.speed`/`onground`, `bqgame.Game.save_bytes`, `bqgame.load_game_saved`.
+- Event intake: `Game.step` clears `tempents`/`particles` at the START of the step; engine consumes
+  once right after boot (worldspawn events) and once after every step, then `fx.advance(dt)`.
+  (A mirror whose `Game.step` lacks those clears re-consumes the same events every frame: fx-demo
+  showed `tempents=1680` on a 300-frame run until the mirror stub cleared them — with real
+  clearing: `tempents=6 particle_events=1 spawned=3024 beams=1`.)
+- `TempEffect` -> cl_tent.c effect (C constants mirrored exactly, rand via xorshift64 `FxState.rng`):
+  Explosion = R_ParticleExplosion (1024; half pt_explode ramp1 `6f 6d 6b 69 67 65 63 61` / half
+  pt_explode2 ramp2 `6f 6e 6d 6c 6b 6a 68 66`, ramp=rand&3, org ±16, vel ±256, die +5, killed by
+  ramp >= 8 with ramp += dt*10 / dt*15); Tarexplosion = R_BlobExplosion (1024; blob 66..71 /
+  blob2 150..155, die 1+(rand&8)*0.05); LavaSplash = 32x32 ring (colour 224..231, die 2+(rand&31)*.02,
+  dir (j*8, i*8, 256)+jitter normalised, vel 50+rand&63); Teleport = i,j -16..16 step 4, k -24..32
+  step 4 = 896 (colour 7..14, die 0.2+(rand&7)*.02; zero-length dir guarded); WizSpike
+  R_RunParticleEffect(20, 30), KnightSpike (226, 20), Spike (0, 10), SuperSpike (0, 20), Gunshot
+  (0, 20): pt_slowgrav, colour `(c & ~7) + rand&7`, die 0.1*(rand%5), org ±8, vel dir*15;
+  Lightning = beam origin..origin2 alive `FX_BEAM_LIFE = 0.2` s (CL_ParseBeam endtime), drawn as two
+  camera-facing ribbons (3.0 half-width halo alpha .35, 1.0 core alpha .95, additive);
+  Blood = two blob bursts 512 each: origin pt_blob 66..71 + origin2 pt_blob2 150..155 (origin if
+  origin2 == origin). Host `Particle` = R_ParseParticleEffect: count 255 -> 1024 explosion else
+  `count` pt_slowgrav via dir*15. `TempEnt.count`/`frame` ignored (id1 progs writes 0; game comment:
+  count = TE_GUNSHOT/TE_BLOOD byte, frame = 2nd byte of two-byte variants); no tempent sprites in
+  WinQuake cl_tent (lightning is `progs/bolt*.mdl` there -> our quad ribbon instead).
+- Particle sim mirrors R_DrawParticles: org += vel*dt first; grav = dt*800*0.05; dvel = 4*dt;
+  explode vel *= 1+dvel, explode2 vel *= 1-dt, blob vel *= 1+dvel, blob2 xy vel *= 1-dvel, all
+  `vel.z -= grav`; slowgrav only grav. Cap `FX_MAX_PARTICLES = 4096` (dropped counter); dead
+  (`die < time`) pruned by in-place compaction (`fx.particles[w] = p; len shrink via pop() ?? dummy`).
+  Rendering: `draw_fx(fx, pr.palette, camera)` runs after entities and before the viewmodel: immediate
+  mode `Gl.begin(GL_TRIANGLES)` + `Gl.disable(GL_TEXTURE_2D)` + blend SRC_ALPHA/ONE under LEQUAL depth;
+  particles are camera-facing squares centred at org, half-size `max(0.08, dist*0.0035)` (≈3.5 px
+  at any depth), palette colour alpha 0.85. Beams: side = normalize(cross(seg, a->camera)).
+- Bob (view.c V_CalcBob): `BOB_SPEED=0.02`, `BOB_CYCLE=0.6` (WinQuake view.c default — the task text
+  said 0.8, source says 0.6), `BOB_UP=0.5`; cycle = t - trunc(t/0.6)*0.6, phase warped at bobup,
+  `bob = speed*0.02`, `bob*0.3 + bob*0.7*sin(phase)`, clamp -7..4. `view_bob(t, speed, onground)` is
+  0 unless onground && speed > 0 (snapshot.speed = horizontal speed; snapshot.onground = FL_ONGROUND).
+  `bob_time` advances only in SCREEN_GAME (frozen in menus), reset on new game/restart/load/
+  changelevel. Camera z += bob; viewmodel origin = eye + forward*bob*0.4, z += bob
+  (`viewmodel_bob_origin`, V_CalcRefdef); drawn with `viewmodel_angles` as before. Roll (V_CalcRoll)
+  skipped: snapshot has no lateral velocity; glow/idle sway (v_idlescale) skipped. Entity
+  interpolation: none (vanilla WinQuake has none). Dlights: none. Gun-angle lag (CalcGunAngle) not
+  implemented (WinQuake's own formula collapses to 0). Weapon kick = server punchangle already in
+  `snap.view.angles`: `play feel: bob_max=.. pitch_min=.. pitch_max=..` shows pitch dipping to -2
+  on fire.
+- Save/load: `SAVE_PATH = "quicksave.bqs"` relative to the engine's working directory
+  (`std.sys.Fs.write/read/exists`). `do_save` = `bqgame.Game.save_bytes(game)` + write (failure
+  prints `save: failed ...`, no abort); `do_load` = exists/read + `bqgame.load_game_saved(target,
+  level, cur_skill, data.view_of())` inside `try { .. } catch { _ => eprintln + .None }` (catches
+  game `SaveError` and every load error: prints `load: failed (quicksave.bqs unreadable or
+  corrupt, N bytes)`, never traps). Prints `save: wrote quicksave.bqs (N bytes)`, `save: at frame F
+  view ...`, `load: restored quicksave.bqs (N bytes)`, `load: view x.. y.. z.. health.. ammo.. time..`.
+  After a successful load: `clear_play_textures`, replace `game`, fresh Snapshot, `mixer.reset`,
+  `fx.reset` + consume boot events, `log_seen = 0` + drain, `view_angles = [snap.view.angles[0],
+  snap.view.angles[1], 0]` (saved v_angle; NOT start_view), keys/impulse cleared, `bob_time = 0`,
+  screen = SCREEN_GAME + `grab_mouse()`. Loaded game keeps its saved velocity, so the player slides
+  to a stop after load (we saw −130 → −101 while falling). Hotkeys F5 (SDL scancode 62) save, F9
+  (66) load in play; pause menu 7 items: 0 Resume, 1 Save Game, 2 Load Game, 3 Restart Map,
+  4 Fullscreen, 5 Main Menu, 6 Quit (ACT_SAVE=9, ACT_LOAD=10; Save stays in the menu, Load resumes
+  play on success, stays in menu on failure). `menu_enter` is now `pub` (testable). Debug hooks:
+  `--save-at N` / `--load-at N` set pending ACT_SAVE/ACT_LOAD in the event phase (same code path
+  as the keys).
+- `--fx-demo` (play): at `presented >= 20` pushes into `game.srv.tempents`/`particles` (so it uses
+  the real consume path): Explosion, LavaSplash, Teleport, Gunshot, WizSpike, Lightning + one host
+  Particle(30) 70-230 units ahead => 3024 particles + 1 beam (under the 4096 cap). Screenshot
+  `/tmp/opencode/bq_fx.png` (beam + white teleport ring + orange explosion sparks + HUD);
+  `/tmp/opencode/bq_pause7.png` (7-item pause menu); `/tmp/opencode/bq_hud.png` / `bq_mainmenu.png`
+  still from R5.
+- Verification (real repo, game contract landed: game/save.blood etc.): workspace `blood check` ok,
+  tests 169/169, engine tests 24/24, `blood lint` clean for engine (one game/save.blood
+  `unsafe_text_push_byte` warning from the game lane), `blood build` ok. Scripted
+  `--frames 400 --play-input "walk=120,jump=8,fire=20"` (Xvfb :99): view end (480, 31.16, 46.02),
+  ammo 24, `fx: tempents=6 particle_events=0 spawned=120 dropped=0 max_alive=120 beams=0`,
+  `play feel: bob_max=3.9998 pitch_min=-2.0 pitch_max=0.0 bob_time=3.813`, sound events 8/7,
+  glGetError 0. Save/load hooks `--play-input "walk=150,jump=8,fire=20" --save-at 120 --load-at 180`:
+  save 609,791 bytes at view (480, 32.445, 46.031, ammo 25) and `load: view` identical after load
+  (ammo back to 25, time 2.988), then slides 38 units on saved momentum; glGetError 0.
+  XTest on the Omen monitor (`/tmp/opencode/bqkey2.py`, keys F5/F9/Esc/Down/Return, window at
+  x=3844,y=36): F5 save → hold W → F9 load returns to exact saved view; pause Save Game/Load Game
+  items work; Esc → 5×Down → Main Menu → Quit exits 0 (menu=main, glGetError 0).
+
+## Test monitor rule (R7 amendment): use DP-3 (+3840+0), never disturb DP-5
+
+- The user's game runs on the PRIMARY monitor **DP-5 at +0+0** (1920x1080). Three monitors on
+  `DISPLAY=:0`: DP-5 +0+0, HDMI-0 +1920+0, **DP-3 +3840+0** (HP Omen, 1920x1080) — `xrandr
+  --listmonitors`. NEVER open windows, fullscreen, screenshots or clicks on DP-5/HDMI-0.
+- `--window-pos x,y` (e.g. `--window-pos 3840,0`) parses `x,y` and calls
+  `Sdl.set_window_position` (`SDL_SetWindowPosition`) right after `SDL_CreateWindow`; prints
+  `window pos: x=3840 y=0 (rc=0)`. SDL desktop fullscreen then lands on that monitor: verified
+  `xwininfo -id $WID`: windowed client `Absolute upper-left X: 3844 Y: 36` (WM frame at 3840,0,
+  1024x768); `--fullscreen` → `X: 3840 Y: 0 1920x1080` (not 0..1919). `parse_window_pos` test in
+  `options_args`. Only use `--window-pos` for tests; the default position is unchanged for users.
+- Geometry race: the window can exist for a moment at its default position before
+  SetWindowPosition/WM reparent takes effect — poll `xwininfo -id $WID` until `Absolute upper-left
+  X >= 3840` before capturing or judging; don't trust a single early read.
+- Screenshots on `DISPLAY=:0` are UNRELIABLE: `import -window <id>` (XGetImage) on an NVIDIA
+  direct-rendered GL window sometimes returns another window's pixels (we captured the user's 3D
+  game at 3844,36 once) or truncated/garbage PNGs. Do visual screenshots on **Xvfb :99** (llvmpipe,
+  deterministic, touches no physical monitor: `Xvfb :99 -screen 0 1280x1024x24 +extension GLX`,
+  `DISPLAY=:99`), and use `:0` + `--window-pos 3840,0` for geometry/fullscreen/key/log checks only.
+- Capture loops: wrap every `import` in `timeout 2` — if the window id changes (run ended), a bare
+  `import -window <id>` waits for an interactive click while holding the X server grab and blocks
+  every other X client on that display (including later engine runs); check `ps` and kill stuck
+  `import` processes if a run seems hung. Capture timing on Xvfb: ~55-65 fps, `--fx-demo` at frame
+  20 -> grab shots back-to-back (~0.1 s apart) right after the window appears; the 0.2 s lightning
+  beam needs an early shot.
+- XTest driving: `/tmp/opencode/bqkey2.py` (extends bqkey.py with `--match-x 3840` geometry filter,
+  `tap NAME`, `hold NAME SECS`, `sleep S`, `geom`): `set_input_focus` on the geometry-verified
+  window, `Xlib.ext.xtest.fake_input` key press/release; works for F5/F9/Esc/Down/Return etc.

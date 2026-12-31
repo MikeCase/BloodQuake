@@ -1,0 +1,742 @@
+// Copyright (C) 1996-1997 Id Software, Inc.
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License
+// as published by the Free Software Foundation; either version 2
+// of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+//
+// See the GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program; if not, write to the Free Software
+// Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+//
+// R7 visual effects: temp-entity effects (cl_tent.c TE_*), the engine-side
+// particle system (r_part.c: R_ParticleExplosion, R_BlobExplosion,
+// R_RunParticleEffect, R_LavaSplash, R_TeleportSplash, R_DrawParticles
+// movement/ramps) and lightning beams (CL_ParseBeam lifetime), rendered as
+// camera-facing coloured quads with additive blending. Also the camera /
+// viewmodel bob math from view.c (V_CalcBob).
+
+namespace bqengine
+
+/// Hard cap on live particles (r_part.c MAX_PARTICLES is 2048; doubled here so
+/// two simultaneous r_part explosions fit).
+pub const FX_MAX_PARTICLES: u64 = 4096
+/// Lightning beam lifetime in seconds (cl_tent.c CL_ParseBeam: cl.time + 0.2).
+pub const FX_BEAM_LIFE: f32 = 0.2
+/// sv_gravity used by R_DrawParticles (`grav = frametime * sv_gravity * 0.05`).
+pub const FX_GRAVITY: f32 = 800.0
+
+// Particle motion types (r_part.c / r_local.h pt_*).
+priv const FX_PT_SLOWGRAV: u8 = 0
+priv const FX_PT_EXPLODE: u8 = 1
+priv const FX_PT_EXPLODE2: u8 = 2
+priv const FX_PT_BLOB: u8 = 3
+priv const FX_PT_BLOB2: u8 = 4
+
+// Colour ramps for the exploding particle types (r_part.c).
+priv const FX_RAMP1: [u8; 8] = [0x6f, 0x6d, 0x6b, 0x69, 0x67, 0x65, 0x63, 0x61]
+priv const FX_RAMP2: [u8; 8] = [0x6f, 0x6e, 0x6d, 0x6c, 0x6b, 0x6a, 0x68, 0x66]
+
+// GL state used by the additive FX pass (render.blood keeps its own private).
+priv const FX_GL_BLEND: u32 = 0x0BE2
+priv const FX_GL_TEXTURE_2D: u32 = 0x0DE1
+priv const FX_GL_SRC_ALPHA: u32 = 0x0302
+priv const FX_GL_ONE: u32 = 0x0001
+priv const FX_GL_TRIANGLES: u32 = 0x0004
+
+/// One live particle: position/velocity in Quake units (velocity per second),
+/// `die` = fx clock deadline (set to -1 when an explode ramp runs out),
+/// `color` = palette index, `kind` = FX_PT_*, `ramp` = spark colour ramp step.
+@derive(Copy) pub struct FxParticle {
+    pub org: [f32; 3]
+    pub vel: [f32; 3]
+    pub die: f32
+    pub color: u8
+    pub kind: u8
+    pub ramp: f32
+}
+
+/// One lightning beam: segment a..b alive until fx clock `die`.
+@derive(Copy) pub struct FxBeam {
+    pub a: [f32; 3]
+    pub b: [f32; 3]
+    pub color: [f32; 3]
+    pub die: f32
+}
+
+/// Engine FX state: particle pool, beams, deterministic xorshift rng and
+/// counters for the run summary.
+pub struct FxState {
+    pub particles: Vec<FxParticle>
+    pub beams: Vec<FxBeam>
+    pub time: f32
+    pub rng: u64
+    pub tempents: u64
+    pub particle_events: u64
+    pub beams_spawned: u64
+    pub spawned: u64
+    pub dropped: u64
+    pub max_alive: u64
+}
+
+pub fn FxState.new() -> FxState {
+    FxState {
+        particles: Vec.with_capacity(FX_MAX_PARTICLES)
+        beams: Vec.with_capacity(4)
+        time: 0.0
+        rng: 0x9e3779b97f4a7c15
+        tempents: 0
+        particle_events: 0
+        beams_spawned: 0
+        spawned: 0
+        dropped: 0
+        max_alive: 0
+    }
+}
+
+/// Drop every particle, beam and pending event (new game / restart / load /
+/// changelevel); counters reset too.
+pub fn FxState.reset(mut fx: FxState) {
+    fx.particles.clear()
+    fx.beams.clear()
+    fx.time = 0.0
+    fx.tempents = 0
+    fx.particle_events = 0
+    fx.beams_spawned = 0
+    fx.spawned = 0
+    fx.dropped = 0
+    fx.max_alive = 0
+}
+
+/// xorshift64 random word.
+priv fn FxState.rand(mut fx: FxState) -> u32 {
+    let x = fx.rng
+    x ^= x << 13
+    x ^= x >> 7
+    x ^= x << 17
+    fx.rng = x
+    (x >> 16).to_u32()
+}
+
+/// `rand() % n - half` as f32 (C `(rand()%n)-half`).
+priv fn FxState.rand_span(mut fx: FxState, n: u32, half: i32) -> f32 {
+    let r = fx.rand() % n
+    let v = r.to_i32() - half
+    v.to_f32()
+}
+
+/// Push one particle unless the pool is full (then count it as dropped).
+priv fn FxState.add(mut fx: FxState, org: [f32; 3], vel: [f32; 3], die: f32, color: u8, kind: u8, ramp: f32) {
+    if fx.particles.len() >= FX_MAX_PARTICLES {
+        fx.dropped += 1
+        return
+    }
+    fx.particles.push(FxParticle { org, vel, die, color, kind, ramp })
+    fx.spawned += 1
+    if fx.particles.len() > fx.max_alive {
+        fx.max_alive = fx.particles.len()
+    }
+}
+
+//=============================================================================
+// r_part.c effect spawners
+//=============================================================================
+
+/// R_ParticleExplosion: `n` (1024) sparks, half pt_explode / half pt_explode2,
+/// colour ramp1[0], vel ±256, org ±16, die +5 (the 8-step colour ramp kills
+/// them in ~0.5-0.8 s). `n` is 1024 for Explosion and for RunParticleEffect
+/// with count 1024 (the rocket-explosion path).
+priv fn FxState.spawn_particle_explosion(mut fx: FxState, org: [f32; 3], n: u64) {
+    for i in 0..n {
+        let life = fx.time + 5.0
+        let ramp = (fx.rand() & 3).to_f32()
+        let kind: u8 = if (i & 1) != 0 { FX_PT_EXPLODE } else { FX_PT_EXPLODE2 }
+        let ox = org[0] + fx.rand_span(32, 16)
+        let oy = org[1] + fx.rand_span(32, 16)
+        let oz = org[2] + fx.rand_span(32, 16)
+        let vx = fx.rand_span(512, 256)
+        let vy = fx.rand_span(512, 256)
+        let vz = fx.rand_span(512, 256)
+        fx.add([ox, oy, oz], [vx, vy, vz], life, FX_RAMP1[0], kind, ramp)
+    }
+}
+
+/// One half of R_BlobExplosion: `n` particles of `kind` with colour
+/// `base + rand()%6`, die `1 + (rand()&8)*0.05`, org ±16, vel ±256.
+priv fn FxState.spawn_blob_burst(mut fx: FxState, org: [f32; 3], n: u64, kind: u8, base: u8) {
+    for _ in 0..n {
+        let life = fx.time + 1.0 + (fx.rand() & 8).to_f32() * 0.05
+        let color: u8 = base + (fx.rand() % 6).to_u8()
+        let ox = org[0] + fx.rand_span(32, 16)
+        let oy = org[1] + fx.rand_span(32, 16)
+        let oz = org[2] + fx.rand_span(32, 16)
+        let vx = fx.rand_span(512, 256)
+        let vy = fx.rand_span(512, 256)
+        let vz = fx.rand_span(512, 256)
+        fx.add([ox, oy, oz], [vx, vy, vz], life, color, kind, 0.0)
+    }
+}
+
+/// R_BlobExplosion: 1024 particles alternating pt_blob (colour 66..71) and
+/// pt_blob2 (colour 150..155).
+priv fn FxState.spawn_blob_explosion(mut fx: FxState, org: [f32; 3]) {
+    for i in 0..1024u64 {
+        let life = fx.time + 1.0 + (fx.rand() & 8).to_f32() * 0.05
+        let kind: u8 = if (i & 1) != 0 { FX_PT_BLOB } else { FX_PT_BLOB2 }
+        let base: u8 = if (i & 1) != 0 { 66 } else { 150 }
+        let color: u8 = base + (fx.rand() % 6).to_u8()
+        let ox = org[0] + fx.rand_span(32, 16)
+        let oy = org[1] + fx.rand_span(32, 16)
+        let oz = org[2] + fx.rand_span(32, 16)
+        let vx = fx.rand_span(512, 256)
+        let vy = fx.rand_span(512, 256)
+        let vz = fx.rand_span(512, 256)
+        fx.add([ox, oy, oz], [vx, vy, vz], life, color, kind, 0.0)
+    }
+}
+
+/// R_RunParticleEffect: count == 1024 is the rocket explosion (R_ParticleExplosion
+/// 1024); otherwise `count` pt_slowgrav particles, colour `(color & ~7) + rand()&7`,
+/// die `0.1*(rand()%5)`, org ±8, vel = dir*15.
+priv fn FxState.spawn_run_particles(mut fx: FxState, org: [f32; 3], dir: [f32; 3], color: u8, count: u64) {
+    if count == 1024 {
+        fx.spawn_particle_explosion(org, 1024)
+        return
+    }
+    for _ in 0..count {
+        let life = fx.time + 0.1 * (fx.rand() % 5).to_f32()
+        let c: u8 = (color & 0xF8) | (fx.rand() & 7).to_u8()
+        let ox = org[0] + fx.rand_span(16, 8)
+        let oy = org[1] + fx.rand_span(16, 8)
+        let oz = org[2] + fx.rand_span(16, 8)
+        fx.add([ox, oy, oz], [dir[0] * 15.0, dir[1] * 15.0, dir[2] * 15.0], life, c, FX_PT_SLOWGRAV, 0.0)
+    }
+}
+
+/// R_LavaSplash: 32x32 = 1024 pt_slowgrav particles, colour 224..231,
+/// die `2 + (rand()&31)*0.02`, ring of dirs `(j*8, i*8, 256)` + jitter,
+/// org `org + dir + (0,0,rand&63)`, vel `(50 + rand&63) * normalize(dir)`.
+priv fn FxState.spawn_lava_splash(mut fx: FxState, org: [f32; 3]) {
+    let i: i64 = -16
+    while i < 16 {
+        let j: i64 = -16
+        while j < 16 {
+            let life = fx.time + 2.0 + (fx.rand() & 31).to_f32() * 0.02
+            let color: u8 = 224 + (fx.rand() & 7).to_u8()
+            let dx = (j * 8 + (fx.rand() & 7).to_i64()).to_f32()
+            let dy = (i * 8 + (fx.rand() & 7).to_i64()).to_f32()
+            let dz: f32 = 256.0
+            let px = org[0] + dx
+            let py = org[1] + dy
+            let pz = org[2] + (fx.rand() & 63).to_f32()
+            let len = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+            let vel = 50.0 + (fx.rand() & 63).to_f32()
+            fx.add([px, py, pz], [dx / len * vel, dy / len * vel, dz / len * vel], life, color, FX_PT_SLOWGRAV, 0.0)
+            j += 1
+        }
+        i += 1
+    }
+}
+
+/// R_TeleportSplash: i,j in -16..16 step 4, k in -24..32 step 4 = 896 particles,
+/// colour 7..14, die `0.2 + (rand()&7)*0.02`, dir `(j*8, i*8, k*8)` normalised,
+/// org `org + (i,j,k) + rand&3`, vel `(50 + rand&63) * dir`.
+priv fn FxState.spawn_teleport_splash(mut fx: FxState, org: [f32; 3]) {
+    let i: i64 = -16
+    while i < 16 {
+        let j: i64 = -16
+        while j < 16 {
+            let k: i64 = -24
+            while k < 32 {
+                let life = fx.time + 0.2 + (fx.rand() & 7).to_f32() * 0.02
+                let color: u8 = 7 + (fx.rand() & 7).to_u8()
+                let dx = (j * 8).to_f32()
+                let dy = (i * 8).to_f32()
+                let dz = (k * 8).to_f32()
+                let px = org[0] + i.to_f32() + (fx.rand() & 3).to_f32()
+                let py = org[1] + j.to_f32() + (fx.rand() & 3).to_f32()
+                let pz = org[2] + k.to_f32() + (fx.rand() & 3).to_f32()
+                let len = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+                let vel = 50.0 + (fx.rand() & 63).to_f32()
+                let (vx, vy, vz): (f32, f32, f32) = if len > 0.001 {
+                    (dx / len * vel, dy / len * vel, dz / len * vel)
+                } else {
+                    (0.0, 0.0, 0.0)
+                }
+                fx.add([px, py, pz], [vx, vy, vz], life, color, FX_PT_SLOWGRAV, 0.0)
+                k += 4
+            }
+            j += 4
+        }
+        i += 4
+    }
+}
+
+//=============================================================================
+// TempEnt / Particle event intake
+//=============================================================================
+
+/// Apply one TempEnt event (cl_tent.c CL_ParseTEnt):
+///   Explosion     -> R_ParticleExplosion (1024 ramp sparks)
+///   Tarexplosion  -> R_BlobExplosion (1024 blob/blob2 particles, 66..71 / 150..155)
+///   LavaSplash    -> R_LavaSplash (1024 lava particles, 224..231)
+///   Teleport      -> R_TeleportSplash (896 ring particles, 7..14)
+///   Blood         -> two blob bursts: origin (pt_blob, 66..71), origin2
+///                    (pt_blob2, 150..155), 512 each
+///   Gunshot       -> R_RunParticleEffect(origin, 0, 0, 20)
+///   Spike         -> R_RunParticleEffect(origin, 0, 0, 10)
+///   SuperSpike    -> R_RunParticleEffect(origin, 0, 0, 20)
+///   WizSpike      -> R_RunParticleEffect(origin, 0, 20, 30)
+///   KnightSpike   -> R_RunParticleEffect(origin, 0, 226, 20)
+///   Lightning     -> additive beam origin..origin2 for FX_BEAM_LIFE (0.2 s)
+/// `count`/`frame` are not used by any of these Q1 effects (they exist for
+/// TE_EXPLOSION2 colour range / sprite tempents).
+priv fn FxState.apply_tempent(mut fx: FxState, te: TempEnt) {
+    match te.effect {
+        .Explosion => fx.spawn_particle_explosion(te.origin, 1024)
+        .Tarexplosion => fx.spawn_blob_explosion(te.origin)
+        .LavaSplash => fx.spawn_lava_splash(te.origin)
+        .Teleport => fx.spawn_teleport_splash(te.origin)
+        .Spike => fx.spawn_run_particles(te.origin, [0.0, 0.0, 0.0], 0, 10)
+        .SuperSpike => fx.spawn_run_particles(te.origin, [0.0, 0.0, 0.0], 0, 20)
+        .Gunshot => fx.spawn_run_particles(te.origin, [0.0, 0.0, 0.0], 0, 20)
+        .WizSpike => fx.spawn_run_particles(te.origin, [0.0, 0.0, 0.0], 20, 30)
+        .KnightSpike => fx.spawn_run_particles(te.origin, [0.0, 0.0, 0.0], 226, 20)
+        .Blood => {
+            let same = te.origin2[0] == te.origin[0] && te.origin2[1] == te.origin[1] && te.origin2[2] == te.origin[2]
+            fx.spawn_blob_burst(te.origin, 512, FX_PT_BLOB, 66)
+            if same {
+                fx.spawn_blob_burst(te.origin, 512, FX_PT_BLOB2, 150)
+            } else {
+                fx.spawn_blob_burst(te.origin2, 512, FX_PT_BLOB2, 150)
+            }
+        }
+        .Lightning => {
+            fx.beams.push(FxBeam { a: te.origin, b: te.origin2, color: [0.55, 0.75, 1.0], die: fx.time + FX_BEAM_LIFE })
+            fx.beams_spawned += 1
+        }
+    }
+}
+
+/// Consume one frame of `game.srv.tempents` / `game.srv.particles` events.
+/// Host Particle events run R_ParseParticleEffect/R_RunParticleEffect: count
+/// 255 (or 1024) is the 1024-spark rocket explosion; otherwise `count`
+/// pt_slowgrav particles scattered ±8 around origin with vel = dir*15 and
+/// colour `(color & ~7) + rand()&7`.
+pub fn FxState.consume(mut fx: FxState, tempents: [TempEnt], particle_events: [Particle]) {
+    for i in 0..tempents.len() {
+        fx.tempents += 1
+        fx.apply_tempent(tempents[i])
+    }
+    for i in 0..particle_events.len() {
+        fx.particle_events += 1
+        let p = particle_events[i]
+        let count: u64 = if p.count == 255 { 1024 } else { p.count.to_u64() }
+        fx.spawn_run_particles(p.origin, p.dir, p.color, count)
+    }
+}
+
+//=============================================================================
+// Simulation (r_part.c R_DrawParticles movement, applied after the events)
+//=============================================================================
+
+/// Advance the fx clock by `dt` and move/age every particle and beam using the
+/// r_part.c per-frame rules: `grav = dt * sv_gravity * 0.05`, `dvel = 4*dt`,
+/// explode ramp += dt*10 / explode2 ramp += dt*15 (dying at ramp >= 8 with the
+/// ramp1/ramp2 colours), pt_blob vel *= 1+dvel, pt_blob2 xy vel *= 1-dvel,
+/// explode vel *= 1+dvel, explode2 vel *= 1-dt, all with vel.z -= grav.
+/// Expired particles (die < fx.time) and beams are dropped.
+pub fn FxState.advance(mut fx: FxState, dt: f32) {
+    fx.time += dt
+    // Beams: keep those whose deadline has not passed.
+    let bn = fx.beams.len()
+    let bw: u64 = 0
+    for i in 0..bn {
+        let b = fx.beams[i]
+        if !(b.die < fx.time) {
+            fx.beams[bw] = b
+            bw += 1
+        }
+    }
+    let b_dummy = FxBeam { a: [0.0, 0.0, 0.0], b: [0.0, 0.0, 0.0], color: [0.0, 0.0, 0.0], die: 0.0 }
+    while fx.beams.len() > bw {
+        let _ = fx.beams.pop() ?? b_dummy
+    }
+
+    let time2 = dt * 10.0
+    let time3 = dt * 15.0
+    let grav = dt * FX_GRAVITY * 0.05
+    let dvel = 4.0 * dt
+    let n = fx.particles.len()
+    let w: u64 = 0
+    for i in 0..n {
+        let p = fx.particles[i]
+        if p.die < fx.time {
+            continue
+        }
+        p.org[0] += p.vel[0] * dt
+        p.org[1] += p.vel[1] * dt
+        p.org[2] += p.vel[2] * dt
+        if p.kind == FX_PT_EXPLODE {
+            p.ramp += time2
+            if p.ramp >= 8.0 {
+                p.die = -1.0
+            } else {
+                p.color = FX_RAMP1[p.ramp.to_i64().to_u64()]
+            }
+            p.vel[0] += p.vel[0] * dvel
+            p.vel[1] += p.vel[1] * dvel
+            p.vel[2] += p.vel[2] * dvel
+            p.vel[2] -= grav
+        } else if p.kind == FX_PT_EXPLODE2 {
+            p.ramp += time3
+            if p.ramp >= 8.0 {
+                p.die = -1.0
+            } else {
+                p.color = FX_RAMP2[p.ramp.to_i64().to_u64()]
+            }
+            p.vel[0] -= p.vel[0] * dt
+            p.vel[1] -= p.vel[1] * dt
+            p.vel[2] -= p.vel[2] * dt
+            p.vel[2] -= grav
+        } else if p.kind == FX_PT_BLOB {
+            p.vel[0] += p.vel[0] * dvel
+            p.vel[1] += p.vel[1] * dvel
+            p.vel[2] += p.vel[2] * dvel
+            p.vel[2] -= grav
+        } else if p.kind == FX_PT_BLOB2 {
+            p.vel[0] -= p.vel[0] * dvel
+            p.vel[1] -= p.vel[1] * dvel
+            p.vel[2] -= grav
+        } else {
+            p.vel[2] -= grav
+        }
+        fx.particles[w] = p
+        w += 1
+    }
+    let p_dummy = FxParticle { org: [0.0, 0.0, 0.0], vel: [0.0, 0.0, 0.0], die: 0.0, color: 0, kind: 0, ramp: 0.0 }
+    while fx.particles.len() > w {
+        let _ = fx.particles.pop() ?? p_dummy
+    }
+}
+
+//=============================================================================
+// Rendering (camera-facing quads, additive blend, immediate mode)
+//=============================================================================
+
+priv fn fx_max(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+/// Draw the live particles and beams over the 3D frame (call after the world
+/// and entity passes, before the viewmodel/HUD). Particles are constant-size
+/// camera-facing squares (~3.5 px, r_part.c GLQuake scale for depth), colour
+/// from the Quake palette, blended additively so explosions glow. Beams are
+/// camera-facing ribbons: a wide soft outer strip and a thin bright core.
+pub fn draw_fx(fx: FxState, palette: q1fs.Palette, camera: Camera) needs { Gl } {
+    if fx.particles.len() == 0 && fx.beams.len() == 0 {
+        return
+    }
+    let (fwx, fwy, fwz) = camera_forward(camera)
+    let (rx, ry, rz) = camera_right(camera)
+    let (ux, uy, uz) = camera_up(camera)
+    Gl.disable(FX_GL_TEXTURE_2D)
+    Gl.enable(FX_GL_BLEND)
+    Gl.blend_func(FX_GL_SRC_ALPHA, FX_GL_ONE)
+
+    if fx.particles.len() > 0 {
+        Gl.begin(FX_GL_TRIANGLES)
+        for i in 0..fx.particles.len() {
+            let p = fx.particles[i]
+            let dx = p.org[0] - camera.x
+            let dy = p.org[1] - camera.y
+            let dz = p.org[2] - camera.z
+            let dist = dx * fwx + dy * fwy + dz * fwz
+            let half = fx_max(0.08, dist * 0.0035)
+            let (cr, cg, cb) = q1fs.Palette.rgb(palette, p.color)
+            Gl.color4f(cr.to_f32() / 255.0, cg.to_f32() / 255.0, cb.to_f32() / 255.0, 0.85)
+            let ox = p.org[0]
+            let oy = p.org[1]
+            let oz = p.org[2]
+            let ax = ox - rx * half - ux * half
+            let ay = oy - ry * half - uy * half
+            let az = oz - rz * half - uz * half
+            let bx = ox + rx * half - ux * half
+            let by = oy + ry * half - uy * half
+            let bz = oz + rz * half - uz * half
+            let cx2 = ox + rx * half + ux * half
+            let cy2 = oy + ry * half + uy * half
+            let cz2 = oz + rz * half + uz * half
+            let ex = ox - rx * half + ux * half
+            let ey = oy - ry * half + uy * half
+            let ez = oz - rz * half + uz * half
+            Gl.vertex3f(ax, ay, az)
+            Gl.vertex3f(bx, by, bz)
+            Gl.vertex3f(cx2, cy2, cz2)
+            Gl.vertex3f(ax, ay, az)
+            Gl.vertex3f(cx2, cy2, cz2)
+            Gl.vertex3f(ex, ey, ez)
+        }
+        Gl.end()
+    }
+
+    if fx.beams.len() > 0 {
+        for i in 0..fx.beams.len() {
+            let b = fx.beams[i]
+            let sx = b.b[0] - b.a[0]
+            let sy = b.b[1] - b.a[1]
+            let sz = b.b[2] - b.a[2]
+            // Ribbon side = normalize(cross(seg, a -> camera)).
+            let tx = camera.x - b.a[0]
+            let ty = camera.y - b.a[1]
+            let tz = camera.z - b.a[2]
+            let px = sy * tz - sz * ty
+            let py = sz * tx - sx * tz
+            let pz = sx * ty - sy * tx
+            let plen = std.f32.sqrt(px * px + py * py + pz * pz)
+            if plen < 0.0001 {
+                continue
+            }
+            let nx = px / plen
+            let ny = py / plen
+            let nz = pz / plen
+            // Two passes: wide soft halo, then thin bright core.
+            let pass: u64 = 0
+            while pass < 2 {
+                let w: f32 = if pass == 0 { 3.0 } else { 1.0 }
+                let alpha: f32 = if pass == 0 { 0.35 } else { 0.95 }
+                if pass == 1 {
+                    Gl.color4f(0.95, 0.98, 1.0, alpha)
+                } else {
+                    Gl.color4f(b.color[0], b.color[1], b.color[2], alpha)
+                }
+                let a0x = b.a[0] - nx * w
+                let a0y = b.a[1] - ny * w
+                let a0z = b.a[2] - nz * w
+                let a1x = b.a[0] + nx * w
+                let a1y = b.a[1] + ny * w
+                let a1z = b.a[2] + nz * w
+                let b0x = b.b[0] - nx * w
+                let b0y = b.b[1] - ny * w
+                let b0z = b.b[2] - nz * w
+                let b1x = b.b[0] + nx * w
+                let b1y = b.b[1] + ny * w
+                let b1z = b.b[2] + nz * w
+                Gl.begin(FX_GL_TRIANGLES)
+                Gl.vertex3f(a0x, a0y, a0z)
+                Gl.vertex3f(a1x, a1y, a1z)
+                Gl.vertex3f(b1x, b1y, b1z)
+                Gl.vertex3f(a0x, a0y, a0z)
+                Gl.vertex3f(b1x, b1y, b1z)
+                Gl.vertex3f(b0x, b0y, b0z)
+                Gl.end()
+                pass += 1
+            }
+        }
+    }
+
+    Gl.color4f(1.0, 1.0, 1.0, 1.0)
+    Gl.disable(FX_GL_BLEND)
+    Gl.enable(FX_GL_TEXTURE_2D)
+}
+
+//=============================================================================
+// Camera / viewmodel bob (view.c V_CalcBob, V_CalcRefdef gun offsets)
+//=============================================================================
+
+/// cl_bob (view.c): horizontal-speed bob amplitude factor.
+pub const BOB_SPEED: f32 = 0.02
+/// cl_bobcycle (view.c default 0.6 s).
+pub const BOB_CYCLE: f32 = 0.6
+/// cl_bobup (view.c default 0.5).
+pub const BOB_UP: f32 = 0.5
+
+/// V_CalcBob: `cycle = frac(t / bobcycle)`, phase warped at `bobup`,
+/// `bob = speed * cl_bob`, `bob*0.3 + bob*0.7*sin(phase)`, clamped -7..4.
+/// `t` is the accumulated play time (`bob_time`, frozen while paused).
+pub fn calc_bob(t: f32, speed: f32) -> f32 {
+    let whole = (t / BOB_CYCLE).to_i64().to_f32()
+    let cyc = t - whole * BOB_CYCLE
+    let c = cyc / BOB_CYCLE
+    let phase: f32 = if c < BOB_UP {
+        std.f32.sin_cos(3.14159265 * c / BOB_UP).0
+    } else {
+        std.f32.sin_cos(3.14159265 + 3.14159265 * (c - BOB_UP) / (1.0 - BOB_UP)).0
+    }
+    let bob = speed * BOB_SPEED
+    let b = bob * 0.3 + bob * 0.7 * phase
+    std.f32.clamp(b, -7.0, 4.0)
+}
+
+/// View bob for the camera: V_CalcBob gated on onground (the task's rule:
+/// only bob on the ground); zero when standing still (speed 0).
+pub fn view_bob(bob_time: f32, speed: f32, onground: bool) -> f32 {
+    if onground && speed > 0.0 {
+        calc_bob(bob_time, speed)
+    } else {
+        0.0
+    }
+}
+
+/// Viewmodel origin for bob `bob`: V_CalcRefdef sets `view->origin = eye`,
+/// then `+= forward*bob*0.4` and `+= up*bob` (z += bob). The eye is
+/// `view.origin` (snapshot view origin already includes viewheight).
+pub fn viewmodel_bob_origin(view: ViewState, bob: f32) -> [f32; 3] {
+    let cam = Camera.at(view.origin[0], view.origin[1], view.origin[2], view.angles[1] * DEG_TO_RAD, -view.angles[0] * DEG_TO_RAD)
+    let (fx, fy, fz) = camera_forward(cam)
+    [
+        view.origin[0] + fx * bob * 0.4,
+        view.origin[1] + fy * bob * 0.4,
+        view.origin[2] + fz * bob * 0.4 + bob,
+    ]
+}
+
+//=============================================================================
+// Tests
+//=============================================================================
+
+priv fn mk_te(effect: TempEffect, origin: [f32; 3], origin2: [f32; 3]) -> TempEnt {
+    TempEnt { effect, origin, origin2, count: 0, frame: 0 }
+}
+
+priv fn fx_near(a: f32, b: f32) -> bool {
+    let d = a - b
+    d < 0.001 && d > -0.001
+}
+
+test "fx_effect_counts" {
+    let fx = FxState.new()
+    let o: [f32; 3] = [10.0, 20.0, 30.0]
+    let o2: [f32; 3] = [40.0, 50.0, 60.0]
+    // Explosion = R_ParticleExplosion 1024.
+    fx.consume([mk_te(.Explosion, o, o)], [])
+    assert fx.spawned == 1024 && fx.tempents == 1 && fx.particles.len() == 1024 && fx.dropped == 0
+    // Tarexplosion = R_BlobExplosion 1024.
+    fx.reset()
+    fx.consume([mk_te(.Tarexplosion, o, o)], [])
+    assert fx.spawned == 1024
+    // LavaSplash 32x32 = 1024.
+    fx.reset()
+    fx.consume([mk_te(.LavaSplash, o, o)], [])
+    assert fx.spawned == 1024
+    // Teleport 8*8*14 = 896.
+    fx.reset()
+    fx.consume([mk_te(.Teleport, o, o)], [])
+    assert fx.spawned == 896
+    // RunParticleEffect puffs.
+    fx.reset()
+    fx.consume([mk_te(.WizSpike, o, o)], [])
+    assert fx.spawned == 30
+    fx.reset()
+    fx.consume([mk_te(.KnightSpike, o, o)], [])
+    assert fx.spawned == 20
+    fx.reset()
+    fx.consume([mk_te(.Spike, o, o)], [])
+    assert fx.spawned == 10
+    fx.reset()
+    fx.consume([mk_te(.SuperSpike, o, o)], [])
+    assert fx.spawned == 20
+    fx.reset()
+    fx.consume([mk_te(.Gunshot, o, o)], [])
+    assert fx.spawned == 20
+    // Blood: two bursts of 512 (same origin or origin2).
+    fx.reset()
+    fx.consume([mk_te(.Blood, o, o)], [])
+    assert fx.spawned == 1024
+    fx.reset()
+    fx.consume([mk_te(.Blood, o, o2)], [])
+    assert fx.spawned == 1024
+    // Lightning: no particles, one beam.
+    fx.reset()
+    fx.consume([mk_te(.Lightning, o, o2)], [])
+    assert fx.spawned == 0 && fx.beams.len() == 1 && fx.beams_spawned == 1
+    // Host Particle event: count particles, 255 -> 1024 explosion.
+    fx.reset()
+    let pe = Particle { origin: o, dir: [0.0, 0.0, 1.0], color: 20, count: 30 }
+    fx.consume([], [pe])
+    assert fx.spawned == 30 && fx.particle_events == 1
+    // RunParticleEffect colours are (color & ~7) + rand&7 -> 16..23 for 20.
+    for i in 0..fx.particles.len() {
+        let c = fx.particles[i].color
+        assert c >= 16 && c <= 23
+    }
+    fx.reset()
+    let pe255 = Particle { origin: o, dir: [0.0, 0.0, 1.0], color: 0, count: 255 }
+    fx.consume([], [pe255])
+    assert fx.spawned == 1024
+    // Pool cap: five explosions = 5120 attempts -> 1024 dropped, 4096 live.
+    fx.reset()
+    let evs: Vec<TempEnt> = []
+    for _ in 0..5 {
+        evs.push(mk_te(.Explosion, o, o))
+    }
+    fx.consume(evs.view_of(), [])
+    assert fx.spawned == 4096 && fx.dropped == 1024 && fx.particles.len() == 4096 && fx.max_alive == 4096
+}
+
+test "fx_advance_life" {
+    let fx = FxState.new()
+    let o: [f32; 3] = [0.0, 0.0, 0.0]
+    // Explosion particles live and move, then the ramps kill them.
+    fx.consume([mk_te(.Explosion, o, o)], [])
+    let x0 = fx.particles[0].org[0]
+    fx.advance(0.05)
+    assert fx.particles.len() == 1024 && fx.particles[0].org[0] != x0
+    fx.advance(1.0)
+    // Ramps hit 8 -> die = -1; they are pruned on the following advance.
+    fx.advance(0.01)
+    assert fx.particles.len() == 0
+    // Spike particles die within 0.4 s.
+    fx.reset()
+    fx.consume([mk_te(.Spike, o, o)], [])
+    assert fx.particles.len() == 10
+    fx.advance(0.5)
+    assert fx.particles.len() == 0
+    // Beam lasts FX_BEAM_LIFE (0.2 s).
+    fx.reset()
+    fx.consume([mk_te(.Lightning, o, [100.0, 0.0, 0.0])], [])
+    fx.advance(0.1)
+    assert fx.beams.len() == 1
+    fx.advance(0.15)
+    assert fx.beams.len() == 0
+    // Blob particles: 1..1.4 s lifetime.
+    fx.reset()
+    fx.consume([mk_te(.Tarexplosion, o, o)], [])
+    fx.advance(0.5)
+    assert fx.particles.len() == 1024
+    fx.advance(3.0)
+    assert fx.particles.len() == 0
+}
+
+test "fx_bob_math" {
+    // Standing still: no bob.
+    assert calc_bob(0.0, 0.0) == 0.0
+    // Start of the cycle: sin(0) = 0 -> bob = speed*cl_bob*0.3 = 300*0.02*0.3.
+    assert fx_near(calc_bob(0.0, 300.0), 1.8)
+    // cycle 0.25 (t = 0.15 s): phase pi/2, sin 1 -> 6.0 clamped to 4.
+    assert fx_near(calc_bob(0.15, 300.0), 4.0)
+    // Fast speed at the trough (cycle 0.75, t = 0.45 s): 20*0.3 - 20*0.7 = -8 -> -7.
+    assert fx_near(calc_bob(0.45, 1000.0), -7.0)
+    // Periodicity: one bob cycle later the value repeats.
+    assert fx_near(calc_bob(0.15, 300.0), calc_bob(0.75, 300.0))
+    // Bob applies only on the ground and only while moving.
+    assert view_bob(0.15, 300.0, true) > 3.9
+    assert view_bob(0.15, 300.0, false) == 0.0
+    assert view_bob(0.15, 0.0, true) == 0.0
+
+    // Viewmodel bob offsets: eye + forward*bob*0.4, z + bob.
+    let v0 = ViewState { origin: [10.0, 20.0, 30.0], angles: [0.0, 0.0, 0.0] }
+    let o0 = viewmodel_bob_origin(v0, 2.0)
+    assert fx_near(o0[0], 10.8) && fx_near(o0[1], 20.0) && fx_near(o0[2], 32.0)
+    // Looking up 55 deg (Quake pitch -55, yaw 90 = +Y): forward has a +z part.
+    let v1 = ViewState { origin: [0.0, 0.0, 0.0], angles: [-55.0, 90.0, 0.0] }
+    let o1 = viewmodel_bob_origin(v1, 1.0)
+    // forward = (cos(-55r)cos(90r), cos(-55r)sin(90r), sin(55r)) -> (0, 0.5736, 0.8192)
+    assert fx_near(o1[0], 0.0) && fx_near(o1[1], 0.4 * 0.5736) && fx_near(o1[2], 0.4 * 0.8192 + 1.0)
+}

@@ -83,6 +83,7 @@ pub extern service Sdl {
     fn gl_get_drawable_size(window: SdlWindow, @ptr mut w: [i32], @ptr mut h: [i32]) = "SDL_GL_GetDrawableSize"
     fn get_window_size(window: SdlWindow, @ptr mut w: [i32], @ptr mut h: [i32]) = "SDL_GetWindowSize"
     fn set_window_size(window: SdlWindow, w: i32, h: i32) = "SDL_SetWindowSize"
+    fn set_window_position(window: SdlWindow, x: i32, y: i32) -> i32 = "SDL_SetWindowPosition"
     // audio (SDL_audio.h): queued audio, NULL callback; no SDL_AudioSpec callback
     fn open_audio_device(device: Option<std.ffi.Ptr<()>>, iscapture: i32, desired: SdlAudioSpec, mut obtained: SdlAudioSpec, allowed_changes: i32) -> u32 = "SDL_OpenAudioDevice"
     fn pause_audio_device(dev: u32, pause_on: i32) = "SDL_PauseAudioDevice"
@@ -100,7 +101,7 @@ pub const HEIGHT: i32 = 768
 pub const DEFAULT_FRAMES: u64 = 0
 
 /// Usage text printed for `--help` or a missing id1 target.
-pub const USAGE: str = "usage: bqengine <id1-dir|pak> [--map e1m1] [--frames N] [--novsync] [--fullscreen] [--play-input \"walk=N,jump=N,fire=N\"]\n       bqengine <id1-dir|pak> --freefly [--map e1m1] [--spawn x,y,z,yaw] [--frames N] [--novsync] [--fullscreen]\n       bqengine [--demo-3d | --demo-triangle] [--frames N] [--novsync] [--fullscreen] [--demo-grid N]\n  <id1-dir|pak> plays Quake (QuakeC game + player) by default\n  --freefly    noclip world viewer instead of playing (no weapons, no game logic)\n  --play       explicit form of the default playable mode\n  --fullscreen start in fullscreen desktop (F11 or Alt+Enter toggles, resizable window)\n  --play-look \"pitch,yaw\"  start play looking at these Quake view angles (degrees, pitch negative = up)\n  --main-menu  start at the main menu even with --frames/--play-input (New Game -> skill)\n  --mute       disable audio (events are not processed)\n  --changelevel-to MAP --changelevel-after N  debug: changelevel to MAP at frame N\n  --play-input scripted input for automated checks, fixed order: walk frames (forwardmove=200),\n               jump frames (jump button), fire frames (attack button); e.g. \"walk=120,jump=8,fire=20\"\n  --menu-at N  debug: open the pause menu at frame N (play mode)\n  --toggle-fullscreen-after N  debug: toggle fullscreen once at frame N and print sizes (play mode)\n  --frames N   quit after N frames (default: run until window close / menu Quit)\n  play controls: WASD move, mouse look, Space jump, LMB fire/use, 1..8 impulse, Shift run\n               Esc pause menu, F11 / Alt+Enter fullscreen\n  free-fly controls: WASD move, mouse look, Space/Ctrl up/down, Shift fast, Esc quit, F11 / Alt+Enter fullscreen\n"
+pub const USAGE: str = "usage: bqengine <id1-dir|pak> [--map e1m1] [--frames N] [--novsync] [--fullscreen] [--play-input \"walk=N,jump=N,fire=N\"]\n       bqengine <id1-dir|pak> --freefly [--map e1m1] [--spawn x,y,z,yaw] [--frames N] [--novsync] [--fullscreen]\n       bqengine [--demo-3d | --demo-triangle] [--frames N] [--novsync] [--fullscreen] [--demo-grid N]\n  <id1-dir|pak> plays Quake (QuakeC game + player) by default\n  --freefly    noclip world viewer instead of playing (no weapons, no game logic)\n  --play       explicit form of the default playable mode\n  --fullscreen start in fullscreen desktop (F11 or Alt+Enter toggles, resizable window)\n  --play-look \"pitch,yaw\"  start play looking at these Quake view angles (degrees, pitch negative = up)\n  --main-menu  start at the main menu even with --frames/--play-input (New Game -> skill)\n  --mute       disable audio (events are not processed)\n  --changelevel-to MAP --changelevel-after N  debug: changelevel to MAP at frame N\n  --window-pos x,y  place the window at desktop pixel x,y right after creation (e.g. 3840,0 for a\n               second monitor; fullscreen then lands on that monitor too)\n  --fx-demo    debug: fire one of every TempEnt + a particle burst ahead at frame 20 (play mode)\n  --save-at N  debug: write quicksave.bqs at frame N (play mode)\n  --load-at N  debug: load quicksave.bqs at frame N (play mode)\n  --play-input scripted input for automated checks, fixed order: walk frames (forwardmove=200),\n               jump frames (jump button), fire frames (attack button); e.g. \"walk=120,jump=8,fire=20\"\n  --menu-at N  debug: open the pause menu at frame N (play mode)\n  --toggle-fullscreen-after N  debug: toggle fullscreen once at frame N and print sizes (play mode)\n  --frames N   quit after N frames (default: run until window close / menu Quit)\n  play controls: WASD move, mouse look, Space jump, LMB fire/use, 1..8 impulse, Shift run\n               Esc pause menu, F5 quicksave, F9 quickload, F11 / Alt+Enter fullscreen\n  free-fly controls: WASD move, mouse look, Space/Ctrl up/down, Shift fast, Esc quit, F11 / Alt+Enter fullscreen\n"
 
 // SDL2 constants (SDL_init.h / SDL_video.h / SDL_events.h / SDL_keycode.h / SDL_scancode.h).
 priv const SDL_INIT_VIDEO: u32 = 0x20
@@ -162,7 +163,35 @@ pub struct Options {
     pub main_menu: bool = false
     pub changelevel_to: str = ""
     pub changelevel_after: u64 = 0
+    pub fx_demo: bool = false
+    pub save_at: u64 = 0
+    pub load_at: u64 = 0
+    pub window_pos: str = ""
     pub help: bool = false
+}
+
+/// Parse `--window-pos "x,y"`: window position in desktop pixels (e.g.
+/// `"3840,0"` for a second monitor). Returns .None if malformed.
+pub fn parse_window_pos(s: str) -> Option<(i32, i32)> {
+    let parts = s.split(",")
+    if parts.len() < 2 {
+        return .None
+    }
+    let x_opt: Option<i64> = try { .Some(std.num.parse_i64(parts[0].trim())?) } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+    let y_opt: Option<i64> = try { .Some(std.num.parse_i64(parts[1].trim())?) } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+    let .Some(x) = x_opt else {
+        return .None
+    }
+    let .Some(y) = y_opt else {
+        return .None
+    }
+    .Some((x.to_i32(), y.to_i32()))
 }
 
 /// Parse `[<id1-dir|pak>] [--map NAME] [--spawn x,y,z,yaw] [--frames N]
@@ -225,6 +254,18 @@ pub fn parse_options(args: [str]) -> Options {
             i += 2
         } else if a == "--changelevel-after" && i + 1 < args.len() {
             opts.changelevel_after = std.num.parse_u64(args[i + 1]) ?? 0
+            i += 2
+        } else if a == "--window-pos" && i + 1 < args.len() {
+            opts.window_pos = args[i + 1].clone()
+            i += 2
+        } else if a == "--fx-demo" {
+            opts.fx_demo = true
+            i += 1
+        } else if a == "--save-at" && i + 1 < args.len() {
+            opts.save_at = std.num.parse_u64(args[i + 1]) ?? 0
+            i += 2
+        } else if a == "--load-at" && i + 1 < args.len() {
+            opts.load_at = std.num.parse_u64(args[i + 1]) ?? 0
             i += 2
         } else if a == "--menu-at" && i + 1 < args.len() {
             opts.menu_at = std.num.parse_u64(args[i + 1]) ?? 0
@@ -662,6 +703,17 @@ priv fn run() -> u8 needs { Sdl, Gl, std.sys.Fs, std.sys.Stdio, std.sys.Env } fa
     }
     defer Sdl.destroy_window(window)
     out_line(mut out, "window: ", "created (${WIDTH}x${HEIGHT}, OpenGL)")
+    if opts.window_pos.len() > 0 {
+        match parse_window_pos(opts.window_pos) {
+            .Some(pos) => {
+                let pos_rc = Sdl.set_window_position(window, pos.0, pos.1)
+                out.push_str("window pos: x=${pos.0} y=${pos.1} (rc=$pos_rc)\n")
+            }
+            .None => {
+                out.push_str("warning: malformed --window-pos (want \"x,y\"), keeping default position\n")
+            }
+        }
+    }
 
     let maybe_context = Sdl.gl_create_context(window)
     let .Some(context) = maybe_context else {
@@ -799,4 +851,12 @@ test "options_args" {
     let f4: Vec<str> = ["id1", "--mute", "--main-menu", "--changelevel-to", "e1m2", "--changelevel-after", "90"]
     let of4 = parse_options(f4.view_of())
     assert of4.mute && of4.main_menu && of4.changelevel_to == "e1m2" && of4.changelevel_after == 90
+    let f5: Vec<str> = ["id1", "--fx-demo", "--save-at", "40", "--load-at", "90"]
+    let of5 = parse_options(f5.view_of())
+    assert of5.fx_demo && of5.save_at == 40 && of5.load_at == 90 && of5.mode is .Play
+    let f6: Vec<str> = ["id1", "--window-pos", "3840,0"]
+    assert parse_options(f6.view_of()).window_pos == "3840,0"
+    let wp = parse_window_pos("3840,0")
+    assert wp is .Some(p) && p.0 == 3840 && p.1 == 0
+    assert parse_window_pos("nope").is_none()
 }
