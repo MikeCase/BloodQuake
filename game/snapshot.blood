@@ -107,6 +107,9 @@ pub struct Snapshot {
     pub speed: f32
     /// `flags & FL_ONGROUND != 0`.
     pub onground: bool
+    /// Player velocity vector (edict `velocity`), zero when no player.
+    /// V_CalcRoll uses velocity . view_right for the view roll.
+    pub velocity: [f32; 3]
 }
 
 pub fn ViewState.zero() -> ViewState {
@@ -138,5 +141,6 @@ pub fn Snapshot.empty() -> Snapshot {
         weaponframe: 0.0
         speed: 0.0
         onground: false
+        velocity: [0.0, 0.0, 0.0]
     }
 }

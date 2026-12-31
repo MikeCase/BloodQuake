@@ -489,3 +489,171 @@ test "bq ui pickup touch: item trigger picked up via SV_TouchLinks" {
         assert sh1 > sh0
     }
 }
+
+//=============================================================================
+// Wave 7: light style strings on Server
+//=============================================================================
+
+test "bq ui lightstyles: boot lightstyle calls stored in Server.lightstyles" {
+    provide { std.sys.Host } {
+        let maybe = t_bq_p_id1()?
+        let .Some(dir) = maybe else {
+            return
+        }
+        let game = load_game(dir, "e1m1")?
+        let srv = game.srv
+        assert srv.lightstyles.len() == 64
+        let nonempty = 0u64
+        let ids = ""
+        let dump = ""
+        let i = 0u64
+        while i < 64 {
+            let v = srv.lightstyles[i]
+            if v.len() > 0 {
+                nonempty += 1
+                ids.push("${i} ")
+                if dump.len() < 600 {
+                    dump.push(" [${i}]=\"${v}\"")
+                }
+            }
+            i += 1
+        }
+        std.sys.Stdio.eprintln("lightstyles: nonempty=${nonempty} calls=${srv.stats.lightstyle_requests} ids=${ids}")
+        std.sys.Stdio.eprintln("lightstyles dump:${dump}")
+        assert nonempty > 0
+        assert srv.stats.lightstyle_requests >= nonempty
+
+        // Find one set style for the value accessor (and one unset style).
+        let set_id = 64u64
+        let unset_id = 64u64
+        let k = 0u64
+        while k < 64 {
+            if srv.lightstyles[k].len() > 0 && set_id == 64 {
+                set_id = k
+            }
+            if srv.lightstyles[k].len() == 0 && unset_id == 64 {
+                unset_id = k
+            }
+            k += 1
+        }
+        assert set_id < 64
+        assert srv.lightstyle_value(set_id) == srv.lightstyles[set_id]
+        assert srv.lightstyle_value(set_id).len() > 0
+        assert srv.lightstyle_value(64) == ""
+        if unset_id < 64 {
+            assert srv.lightstyle_value(unset_id) == ""
+        }
+
+        // HostOps.lightstyle stores + fx-logs; out-of-range style is ignored
+        // for the table but still counted/logged; table persists across steps.
+        game.srv.lightstyle(1, "aab")
+        assert game.srv.lightstyles[1] == "aab"
+        assert game.srv.lightstyle_value(1) == "aab"
+        let before70 = game.srv.stats.lightstyle_requests
+        game.srv.lightstyle(70, "zzz")
+        assert game.srv.lightstyles.len() == 64
+        assert game.srv.stats.lightstyle_requests == before70 + 1
+        let idle = t_bq_play_cmd(0.0, 0.0, 0.0, 0, 0, 90.0)
+        let f = 0u64
+        while f < 5 {
+            game.step(1.0 / 30.0, idle)
+            f += 1
+        }
+        assert game.srv.lightstyles[1] == "aab"
+        assert game.srv.lightstyles[set_id].len() > 0
+        std.sys.Stdio.eprintln("lightstyles accessor: value(${set_id}) len=${game.srv.lightstyle_value(set_id).len()} unset(${unset_id})='${game.srv.lightstyle_value(unset_id)}' set1='${game.srv.lightstyles[1]}' after 5 steps")
+    }
+}
+
+//=============================================================================
+// Wave 7: snapshot velocity vector
+//=============================================================================
+
+test "bq ui snapshot: velocity vector idle, walking and stopping" {
+    provide { std.sys.Host } {
+        let maybe = t_bq_p_id1()?
+        let .Some(dir) = maybe else {
+            return
+        }
+        let game = load_game(dir, "e1m1")?
+        let snap = Snapshot.empty()
+        assert snap.velocity[0] == 0.0 && snap.velocity[1] == 0.0 && snap.velocity[2] == 0.0
+        let idle = t_bq_play_cmd(0.0, 0.0, 0.0, 0, 0, 90.0)
+        let f = 0u64
+        while f < 5 {
+            game.step(1.0 / 30.0, idle)
+            f += 1
+        }
+        game.fill_snapshot(mut snap)
+        let v_idle = snap.velocity
+        std.sys.Stdio.eprintln("snapshot idle velocity: (${v_idle[0]},${v_idle[1]},${v_idle[2]}) speed=${snap.speed}")
+        assert v_idle[0] == 0.0 && v_idle[1] == 0.0 && v_idle[2] == 0.0
+        assert snap.speed == 0.0
+
+        // Walk forward facing yaw 90: velocity is +y (Quake forward for 90 deg),
+        // snapshot.velocity equals the edict velocity exactly.
+        let walk = t_bq_play_cmd(200.0, 0.0, 0.0, 0, 0, 90.0)
+        let f2 = 0u64
+        while f2 < 30 {
+            game.step(1.0 / 30.0, walk)
+            f2 += 1
+        }
+        game.fill_snapshot(mut snap)
+        let edv = bq_ev(game.vm, PLAYER_EDICT, game.srv.fields.velocity)
+        let v_walk = snap.velocity
+        std.sys.Stdio.eprintln("snapshot walk velocity: snap=(${v_walk[0]},${v_walk[1]},${v_walk[2]}) edict=(${edv[0]},${edv[1]},${edv[2]}) speed=${snap.speed}")
+        assert v_walk[0] == edv[0] && v_walk[1] == edv[1] && v_walk[2] == edv[2]
+        assert v_walk[1] > 50.0
+        assert std.f32.abs(v_walk[0]) < 0.001
+        // The spawn corridor steps down, so z is slightly negative while the
+        // player walks off a step (onground drops for a frame).
+        assert v_walk[2] < 1.0
+        assert snap.speed > 50.0
+        assert std.f32.abs(snap.speed - std.f32.sqrt(v_walk[0] * v_walk[0] + v_walk[1] * v_walk[1])) < 0.0001
+
+        // Release forward: friction decays the 213 u/s run to a slow slide on
+        // the sloped corridor (gravity along the ramp); snapshot still twins
+        // the edict velocity.
+        let f3 = 0u64
+        while f3 < 30 {
+            game.step(1.0 / 30.0, idle)
+            f3 += 1
+        }
+        game.fill_snapshot(mut snap)
+        let v_stop = snap.velocity
+        let edv2 = bq_ev(game.vm, PLAYER_EDICT, game.srv.fields.velocity)
+        std.sys.Stdio.eprintln("snapshot release: velocity=(${v_stop[0]},${v_stop[1]},${v_stop[2]}) edict=(${edv2[0]},${edv2[1]},${edv2[2]}) speed=${snap.speed}")
+        assert v_stop[0] == edv2[0] && v_stop[1] == edv2[1] && v_stop[2] == edv2[2]
+        assert snap.speed < 20.0
+        assert snap.speed > 0.0
+
+        // Short walk on the flat spawn floor then release: friction brings
+        // velocity (and the snapshot) to exactly zero.
+        let g2 = load_game(dir, "e1m1")?
+        let q = 0u64
+        while q < 5 {
+            g2.step(1.0 / 30.0, idle)
+            q += 1
+        }
+        let q2 = 0u64
+        while q2 < 3 {
+            g2.step(1.0 / 30.0, walk)
+            q2 += 1
+        }
+        let snap2 = Snapshot.empty()
+        g2.fill_snapshot(mut snap2)
+        let v_short = snap2.velocity
+        std.sys.Stdio.eprintln("snapshot short walk: velocity=(${v_short[0]},${v_short[1]},${v_short[2]}) speed=${snap2.speed}")
+        assert v_short[1] > 150.0 && v_short[0] == 0.0 && v_short[2] == 0.0
+        let q3 = 0u64
+        while q3 < 60 {
+            g2.step(1.0 / 30.0, idle)
+            q3 += 1
+        }
+        g2.fill_snapshot(mut snap2)
+        let v_zero = snap2.velocity
+        std.sys.Stdio.eprintln("snapshot short stop: velocity=(${v_zero[0]},${v_zero[1]},${v_zero[2]}) speed=${snap2.speed}")
+        assert v_zero[0] == 0.0 && v_zero[1] == 0.0 && v_zero[2] == 0.0
+        assert snap2.speed == 0.0
+    }
+}

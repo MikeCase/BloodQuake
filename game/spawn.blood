@@ -513,6 +513,7 @@ pub fn load_game_skill(target: str, map_name: str, skill: i32) -> Game needs { s
         current_skill
         stats: Stats {}
         spawn_parms
+        lightstyles: bq_empty_lightstyles()
     }
 
     vm.set_time(1.0)
@@ -610,6 +611,7 @@ pub fn fill_snapshot(vm: q1qc.Vm, srv: Server, mut out: Snapshot) {
     out.items = vm.get_edict_float(pe, f.items) ?? 0.0
     out.weaponframe = vm.get_edict_float(pe, f.weaponframe) ?? 0.0
     let vel = vm.get_edict_vec(pe, f.velocity) ?? q1qc.vec3_zero()
+    out.velocity = [vel.x, vel.y, vel.z]
     out.speed = std.f32.sqrt(vel.x * vel.x + vel.y * vel.y)
     let pflags = (vm.get_edict_float(pe, f.flags) ?? 0.0).to_i32_sat()
     out.onground = (pflags & q1fs.FL_ONGROUND) != 0

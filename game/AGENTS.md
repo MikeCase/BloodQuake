@@ -16,6 +16,8 @@ snapshot speed/onground, VM state save/restore (q1qc.VmState) + Game.save_bytes 
 load_game_saved.
 Wave 6: engine console gameplay commands (`Game.console_command`): god/notarget/noclip/kill/
 give/impulse (WinQuake host_cmd.c).
+Wave 7: engine view support — `Server.lightstyles` (64 style strings from `HostOps.lightstyle`)
+and `Snapshot.velocity` (player velocity vector for V_CalcRoll).
 
 | File | What |
 |---|---|
@@ -23,11 +25,11 @@ give/impulse (WinQuake host_cmd.c).
 | `entity.blood` | tolerant edict/global accessors, `bq_exec` (catch VmError), `refresh_brush_entities` (rebuilds brushes + entity boxes), `bq_sync_brush`/`bq_sync_box`, `bq_link_edict`/`bq_unlink_edict`, `bq_sv_move` (= `q1fs.sv_move_with_boxes` over world + brushes + `Server.entity_boxes`), `bq_point_contents`, `bq_test_entity_position`, `bq_touch_links`, `bq_impact`, `bq_emit_sound`, `bq_anglemod` |
 | `phys.blood` | `bq_movevars`, PlayerState read/write, velocity/water/stuck checks, `bq_push_entity`, `bq_fly_move`, `bq_walk_move`, CheckBottom/DropToFloor, `bq_movestep`/`bq_step_direction`/`bq_changeyaw`/`bq_new_chase_dir`/`bq_movetogoal`, `bq_aim` (exact PF_aim now that boxes are hit), `bq_checkclient`, `bq_run_think`, `bq_physics_*`, `bq_sv_physics`, `bq_apply_cmd`, `bq_client_think` |
 | `frame.blood` | **`Game.step(mut g: Game, dt: f32, cmd: Cmd)`** — frozen engine entry point; clears sounds/unresolved/tempents/particles + write buffers at step start |
-| `server.blood` | `Cvars`, `Stats`, `Server` (+ `entity_boxes`, `sounds`, `sound_data`, `unresolved_sounds`, `tempents`, `particles`, `msg_bufs`/`msg_pos`), `impl q1qc.HostOps for Server`, `find_sound_slot`/`flush_sounds`/`resolve_sound_origins`, `take_pending_changelevel`, `flush_models`/`flush_pending`, `bq_msg_append`/`Server.decode_msgs`/`bq_clear_msgs`, `Server.trace`/`pointcontents`, `open_fs`/pack probing |
+| `server.blood` | `Cvars`, `Stats`, `Server` (+ `entity_boxes`, `sounds`, `sound_data`, `unresolved_sounds`, `tempents`, `particles`, `msg_bufs`/`msg_pos`, `lightstyles`), `impl q1qc.HostOps for Server`, `find_sound_slot`/`flush_sounds`/`resolve_sound_origins`, `take_pending_changelevel`, `flush_models`/`flush_pending`, `bq_msg_append`/`Server.decode_msgs`/`bq_clear_msgs`, `bq_empty_lightstyles`, `Server.lightstyle_value`, `Server.trace`/`pointcontents`, `open_fs`/pack probing |
 | `spawn.blood` | `Game`, `EntLexer`, ED_LoadFromFile/ParseEdict `load_entities`, `spawn_player`, `load_game`, `fill_snapshot`/`Game.fill_snapshot` |
 | `save.blood` | `SaveError`, `SaveData`, `parse_save`, `Game.save_bytes`, `load_game_saved` |
 | `console.blood` | **`Game.console_command(mut g: Game, cmd: str) -> str`** — god/notarget/noclip/kill/give/impulse |
-| `snapshot.blood` | `RenderEntity`, `ViewState`, `Cmd`, `Snapshot` (+ Wave 4 `armor`/`items`/`weaponframe`, Wave 5 `speed`/`onground`), `SoundEvent`, `TempEffect`, `TempEnt`, `Particle` |
+| `snapshot.blood` | `RenderEntity`, `ViewState`, `Cmd`, `Snapshot` (+ Wave 4 `armor`/`items`/`weaponframe`, Wave 5 `speed`/`onground`, Wave 7 `velocity`), `SoundEvent`, `TempEffect`, `TempEnt`, `Particle` |
 | `boot_tests.blood` | cvars + lexer/parser; real e1m1 boot (dir + single-PAK + snapshot/trace) |
 | `ui_tests.blood` | sounds/sound_data/fire events, HUD fields, BspModel pickups + logs, skill, changelevel, pickup touch, monster/weapon frames |
 | `fx_tests.blood` | particles (QC SpawnBlood + hitscan blood), tempent decoder (all TE_* shapes, other SVC_*, per-step clear), real TE_GUNSHOT + spawn_tfog TE_TELEPORT, snapshot speed/onground, save/load roundtrip + resume determinism + error cases |
@@ -52,6 +54,9 @@ game.srv.sound_data[i]                             // WAV bytes for sound_precac
 game.srv.tempents                                  // per-step TempEnts (SVC_TEMPENTITY decode)
 game.srv.particles                                 // per-step Particles (PF_particle)
 snap.speed / snap.onground                         // player horizontal speed + FL_ONGROUND
+snap.velocity                                      // [f32;3] player velocity (V_CalcRoll)
+game.srv.lightstyles[i]                            // 64 light style strings ("" = unset)
+game.srv.lightstyle_value(i)                       // same, cloned ("" past end)
 game.srv.take_pending_changelevel()                // Option<str> map name, clears
 
 let g0 = load_game_skill(target, "e1m1", 0)?       // explicit skill 0..3 (clamped)
@@ -243,6 +248,22 @@ privileged client here).
   after ~20 idle frames deadflag settles to 3 (DEAD_RESPAWNABLE). C's "already dead" check
   is `health <= 0`.
 
+## Engine support (Wave 7)
+
+- **Light styles**: `Server.lightstyles: Vec<str>` — exactly 64 entries (style 0..63),
+  initialized to `""` in `load_game_skill` (`bq_empty_lightstyles`). `HostOps.lightstyle`
+  stores `value.clone()` at `lightstyles[style]` when `style < 64` (out-of-range still
+  counts/logs in fx), alongside the existing `lightstyle: style=.. value=..` fx line and
+  `stats.lightstyle_requests`. NOT cleared per step (persists across frames; later calls
+  overwrite the same slot). `Server.lightstyle_value(style) -> str` returns a clone or `""`
+  when unset/out of range. The strings are the raw QC values (e.g. `"m"`, `"mmnmmommomm
+  nonmmonqnmmo"`, `"abcdefghijklmnopqrstuvwxyzyxwvutsrqponmlkjihgfedcba"`, `"aaaaaaaazzzzzzzz"`);
+  the engine animates them (`R_AnimateLight` / `R_BuildLightMap`, 10 Hz) itself.
+- **Snapshot velocity**: `Snapshot.velocity: [f32; 3]` = the player edict's `velocity`
+  (zeroed in `Snapshot.empty()`, zeros when the player fields are missing). `fill_snapshot`
+  copies it next to `speed` (`speed` is still `sqrt(vel.x^2 + vel.y^2)`). Engine V_CalcRoll:
+  `velocity . view_right * cl_rollangle` etc.
+
 ## HostOps (all implemented; `mut v: Vm` where q1qc passes it)
 
 | Callback | Behaviour |
@@ -263,7 +284,8 @@ privileged client here).
 | `sound`/`ambientsound` | fx line + counter + `SoundEvent` (Wave 4) |
 | `particle` | fx line + counter + `Particle` (Wave 5) |
 | `write_message` | fx line + counter + append to per-dest byte stream, decodes `SVC_TEMPENTITY` into `TempEnt`s (Wave 5) |
-| `lightstyle`/`stuffcmd`/`localcmd`/`makestatic`/`on_break`/`changelevel` | fx line + counter; `changelevel` sets `pending_changelevel`; `makestatic` logs only |
+| `lightstyle` | fx line + counter + `lightstyles[style] = value` when style < 64 (Wave 7) |
+| `stuffcmd`/`localcmd`/`makestatic`/`on_break`/`changelevel` | fx line + counter; `changelevel` sets `pending_changelevel`; `makestatic` logs only |
 
 ## Collision / entity boxes (Wave 3)
 
@@ -366,6 +388,22 @@ privileged client here).
   deadflag 1 -> impulse ignored. Noclip at spawn facing yaw 180: plain walk blocked at
   x=424.03125; noclip walk 60 frames x=80.00026 (x=280 at frame 30, z held 88.03125);
   10 frames upmove z 88.03 -> 154.70; noclip on+off restores the stop at x=424.03125.
+- **Light styles (Wave 7)**: e1m1 boot makes 22 `lightstyle` calls (host_requests log +
+  `stats.lightstyle_requests == 22`), leaving **18 non-empty** slots: ids 0..11, 32..36, 63.
+  Values: `[0]="m"`, `[1]="mmnmmommommnonmmonqnmmo"`,
+  `[2]="abcdefghijklmnopqrstuvwxyzyxwvutsrqponmlkjihgfedcba"`,
+  `[3]="mmmmmaaaaammmmmaaaaaabcdefgabcdefg"`, `[4]="mamamamamama"`,
+  `[5]="jklmnopqrstuvwxyzyxwvutsrqponmlkj"`, `[6]="nmonqnmomnmomomno"`,
+  `[7]="mmmaaaabcdefgmmmmaaaammmaamm"`, `[8]="mmmaaammmaaammmabcdefaaaammmmabcdefmmmaaaa"`,
+  `[9]="aaaaaaaazzzzzzzz"`, `[10]="mmamammmmammamamaaamammma"`,
+  `[11]="abcdefghijklmnopqrrqponmlkjihgfedcba"`, `[32]="m"`, `[33..36]="a"`, `[63]="a"`
+  (the 4 extra calls rewrite slots 0/32..36/63). Slots 12..31 and 37..62 stay `""`.
+  `lightstyle_value(0)="m"`, `lightstyle_value(12)=""`, `lightstyle_value(64)=""`.
+- **Snapshot velocity (Wave 7)**: idle at spawn -> `(0,0,0)` speed 0; 30 walk frames
+  (fwd 200, yaw 90) -> snapshot `(0,213.33333,-53.333485)` == edict velocity, speed
+  213.33333 (z negative: stepping down the spawn corridor); release 30 frames on the ramp
+  -> `(0,6.2745166,-1.5686531)` slow slide, still == edict; short walk (3 frames) on the
+  flat spawn floor -> `(0,170.66669,0)` then 60 idle frames -> `(0,0,0)`, speed 0.
 - Pilot box tests: 8 tests cover all six faces, min/max edge asymmetry, diagonal corner,
   misses, startsolid both/inside-out, zero length, Minkowski expansion (`PLAYER_MINS/MAXS`
   floor hit z 24+eps), two-box nearest, passent, NOMONSTERS (boxes skipped, brushes still
@@ -454,6 +492,10 @@ privileged client here).
   `armor` give is an extension (not in C); engine commands return unknown; `sensitivity`/
   `invertmouse` are engine-side; messages omit C's trailing newline; C's `noclip`
   anglehack (view pitch behaviour) is client-side and not modelled.
+- **Wave 7 notes**: `lightstyles` is a plain 64-slot `Vec<str>` created once at boot (no
+  padding loop in `lightstyle` -> `while_push_grow` lint); style >= 64 is only counted/fx
+  logged. Nothing else interprets the strings (engine's `R_AnimateLight`). `Snapshot.velocity`
+  is the raw edict velocity (no interpolation, same values as edict `velocity` at frame end).
 - `for ... else { false }` for searched loops (lint); `Vec.truncate(n)` trims; `??` needs a
   fallback; `"${f32}"` formats; `t_bq_*` test helpers, keep names unique in package.
 - Console scar: `i64` has no `.to_i32_sat()` (clamp by hand then `.to_i32()`); `u8` byte

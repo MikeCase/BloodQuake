@@ -237,6 +237,11 @@ pub struct Server {
     /// SVC/TE ids already logged as unknown (log once).
     pub unknown_svc_logged: Vec<u8> = Vec.new<u8>()
     pub unknown_te_logged: Vec<u8> = Vec.new<u8>()
+    /// Light styles (svc_lightstyle strings), 64 entries (style 0..63),
+    /// `""` = unset/default. Filled by HostOps.lightstyle (worldspawn/light
+    /// entities + map lights, 22 calls at e1m1 boot) and NOT cleared per step:
+    /// the engine animates the table itself (R_AnimateLight).
+    pub lightstyles: Vec<str> = Vec.new<str>()
     /// Level name (e.g. "e1m1"), the global `mapname`.
     pub map_name: str
     /// "maps/<name>.bsp", model_precache[0].
@@ -811,6 +816,23 @@ priv fn Server.decode_dest(mut s: Server, d: u64) {
     }
 }
 
+/// 64 empty light style slots (svc_lightstyle indices 0..63).
+pub fn bq_empty_lightstyles() -> Vec<str> {
+    let v = Vec.with_capacity<str>(64)
+    for _ in 0..64 {
+        v.push("")
+    }
+    v
+}
+
+/// Style string for `style` 0..63 ("" = unset or out of range).
+pub fn Server.lightstyle_value(s: Server, style: u64) -> str {
+    if style < s.lightstyles.len() {
+        return s.lightstyles[style].clone()
+    }
+    ""
+}
+
 impl q1qc.HostOps for Server {
     fn print(mut h: Server, kind: u64, client: u64, text: str) {
         let _ = kind
@@ -889,6 +911,10 @@ impl q1qc.HostOps for Server {
         h.stats.lightstyle_requests += 1
         let line = "lightstyle: style=${style} value=${value}"
         h.fx.push(line)
+        // lightstyles has 64 slots from load_game_skill (bq_empty_lightstyles).
+        if style < 64 && style < h.lightstyles.len() {
+            h.lightstyles[style] = value.clone()
+        }
     }
 
     fn stuffcmd(mut h: Server, client: u64, cmd: str) {
