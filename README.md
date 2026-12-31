@@ -98,11 +98,13 @@ blood build
 .\bqengine.exe C:\path\to\Quake\id1
 ```
 
-Status: cross-checked from Linux — the shim passes `clang --target=x86_64-pc-windows-msvc
--fsyntax-only`, and `blood build bqengine.main --target windows-x64 --emit ir` produces
-`x86_64-pc-windows-msvc` IR (65 shards). Linking and running the `.exe` needs a Windows machine
-(MSVC import libs/runtime) and has not been exercised here yet; Blood's Windows target itself is
+Status: **built and running on Windows 10/11 x64** (Blood 0.0.23 Windows release, LLVM Clang 23,
+VS 2022 Build Tools + Windows SDK 10.0.22621, GTX 1660 / GL 4.6): e1m1 plays with the full
+renderer, audio opens and decodes, dlights/interpolation run, F12/`--screenshot-at` writes the PNG,
+`glGetError` 0, ~177–182 fps at 1024×768, clean exit. Blood's Windows target itself remains
 experimental in 0.x.
+
+![BloodQuake on Windows](docs/screenshots/windows.jpg)
 
 ## Parity with WinQuake / GLQuake
 
