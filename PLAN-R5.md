@@ -8,13 +8,13 @@ save/load, no HUD (stdout log instead), no prediction/interpolation/dlights, var
 
 | Package | Role | Owns |
 |---|---|---|
-| `pilot/` (`q1fs`) | Data + pure geometry, no VM, no GL | BSP (incl. nodes/leafs/clipnodes/submodels), WAD/MDL/SPR, PAK/FS, palette, world batches, hull trace / collision primitives, player move primitives, `ModelStore` |
+| `q1fs/` (`q1fs`) | Data + pure geometry, no VM, no GL | BSP (incl. nodes/leafs/clipnodes/submodels), WAD/MDL/SPR, PAK/FS, palette, world batches, hull trace / collision primitives, player move primitives, `ModelStore` |
 | `qc/` (`q1qc`) | QuakeC VM only, no Quake semantics | `progs.dat` tables, edict/global word arenas, interpreter (`enter` / `resume` yield on builtin), temp string |
 | `game/` (`bqgame`) | Server + builtins, no GL | `Server` (vm + server state), entity spawn, builtin dispatch, `SV_Move`/link/touch, physics (`SV_Physics`, client think, walk/fly/push/toss), frame step, snapshot |
 | `engine/` (`bqengine`) | SDL + GL + input | window/loop, world/entity/viewmodel draw, `--play` |
 
 Dependency rule: `game` holds `Vm` + `Server` side by side so builtin→QC callbacks (`spawn`, `touch`,
-`use`, `think`, `blocked`, `PlayerPreThink/PostThink`) can recurse; `pilot` stays VM-free.
+`use`, `think`, `blocked`, `PlayerPreThink/PostThink`) can recurse; `q1fs` stays VM-free.
 
 ## Contracts
 
@@ -69,7 +69,7 @@ client (player edict 1, world 0).
 ## Waves
 
 - **Wave 0 (done here):** this plan + `game/` member; contracts frozen after in-flight lanes report.
-- **Wave 1:** collision + ModelStore (`pilot/`), VM + server boot/spawn (`game/`), render from
+- **Wave 1:** collision + ModelStore (`q1fs/`), VM + server boot/spawn (`game/`), render from
   snapshot (`engine/`).
 - **Wave 2:** `SV_Move`/link/touch + physics/client think (`game/`), full builtins (`game/`),
   frame loop + input + `--play` (`game/` + `engine/`).

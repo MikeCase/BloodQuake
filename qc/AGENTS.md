@@ -316,8 +316,8 @@ Actually executed (tests in `vm_tests.blood`):
   when PAK0.PAK is absent (`t_real_progs()` in `progs_tests.blood`); mini tests need
   no provider. Test helper names are `t_*`, `Mini`, `mini_progs` to avoid the
   shared-namespace leakage scar.
-- While another lane edits `pilot/`, whole-workspace `blood check`/`blood test` can
-  fail on pilot files (a transient `pilot/*_tmp.blood` once broke the load; retry);
+- While another lane edits `q1fs/`, whole-workspace `blood check`/`blood test` can
+  fail on pilot files (a transient `q1fs/*_tmp.blood` once broke the load; retry);
   `blood check progs.blood vm.blood builtins.blood host.blood progs_tests.blood
   vm_tests.blood` from `qc/` scopes the check.
 - VM handle in host callbacks (second follow-up): the 12 edict/world methods take

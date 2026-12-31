@@ -3,7 +3,7 @@ and `blood lint` in `game/` or the workspace root after edits.
 
 # bqgame — server boot, HostOps, entity spawn, physics, snapshot
 
-Library package `bqgame` (no entry point), depends on `q1fs` (pilot) + `q1qc` (VM).
+Library package `bqgame` (no entry point), depends on `q1fs` + `q1qc` (VM).
 Wave 1: boot `progs.dat` + `maps/<map>.bsp` from an id1 dir or single PAK, SV_SpawnServer +
 ED_LoadFromFile + connect/spawn, HostOps, snapshot. Wave 2: link/touch/impact, SV_Physics /
 SV_ClientThink frame loop (`Game.step`), movers, monster step physics, step-aware HostOps.
@@ -50,8 +50,8 @@ at the start of `Game.step`, so muzzle flashes pulse for one frame instead of la
 | `fx_tests.blood` | particles (QC SpawnBlood + hitscan blood), tempent decoder (all TE_* shapes, other SVC_*, per-step clear), real TE_GUNSHOT + spawn_tfog TE_TELEPORT, snapshot speed/onground, save/load roundtrip + resume determinism + error cases |
 | `console_tests.blood` | god/notarget flag toggles, give (set/add/items/armor), kill (ClientKill + already-dead), impulse (range/dead/QC consume), noclip (wall pass-through, upmove, toggle-off collision), unknown/engine commands |
 | `phys_tests.blood` | real e1m1: walk, jump, fire, trigger/door walk, brush trace + drop, hitscan-vs-monster, monster-hurts-player, traceline boxes, solid monster blocking |
-| `pilot/phys.blood` (additive) | `EntityBox`, `trace_box` (SV_HullForBox 6-plane hull + DIST_EPSILON), `clip_move_to_box`, `sv_move_with_boxes(world, boxes, ...)`; `sv_move` is now `sv_move_with_boxes` with an empty box list |
-| `pilot/phys_box_tests.blood` (new) | trace_box faces/edges/corners/startsolid/expansion; sv_move_with_boxes nearest/passent/NOMONSTERS/MISSILE/owner/size filters |
+| `q1fs/phys.blood` (additive) | `EntityBox`, `trace_box` (SV_HullForBox 6-plane hull + DIST_EPSILON), `clip_move_to_box`, `sv_move_with_boxes(world, boxes, ...)`; `sv_move` is now `sv_move_with_boxes` with an empty box list |
+| `q1fs/phys_box_tests.blood` (new) | trace_box faces/edges/corners/startsolid/expansion; sv_move_with_boxes nearest/passent/NOMONSTERS/MISSILE/owner/size filters |
 
 Gates: `blood test` (game + pilot suites pass; engine lane's own `viewmodel_attach` test was
 mid-edit and failed transiently, unrelated), `blood check`, `blood lint` (0 findings).
@@ -751,7 +751,7 @@ EF_BRIGHTFIELD/EF_RED/EF_BLUE are QC-owned and left alone).
 - `blood test -k ... game/ui_tests.blood` from `game/` still loads the workspace when engine
   is mid-edit; a mirror workspace (`pilot`, `qc`, `game`) in /tmp works while engine breaks.
 - Scoped checks while other lanes edit engine/pilot: `blood test -k "bq " game/...`,
-  `blood test pilot/phys_tests.blood pilot/phys_box_tests.blood`, `blood lint`.
+  `blood test q1fs/phys_tests.blood q1fs/phys_box_tests.blood`, `blood lint`.
 - Write* streams: decode eagerly in `write_message` with `msg_pos[d]`; incomplete records
   wait for more bytes; an unknown TE/SVC sets `msg_pos[d]` to the u64 max sentinel (any
   real buffer is shorter) so the rest of that dest is ignored until `bq_clear_msgs` resets

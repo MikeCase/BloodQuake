@@ -31,7 +31,7 @@ included or downloaded; you point it at a copy of the game you own.
 
 | Package | Role |
 |---|---|
-| `pilot/` (`q1fs`) | Data + geometry library: PAK/FS, BSP29 + hulls, WAD/MDL/SPR, palette, world/submodel batches, lightmaps + mips, sky/turb classification, `ModelStore` incl. standalone BSP pickup models, collision + player-move primitives, `R_LightPoint` sampling |
+| `q1fs/` (`q1fs`) | Data + geometry library: PAK/FS, BSP29 + hulls, WAD/MDL/SPR, palette, world/submodel batches, lightmaps + mips, sky/turb classification, `ModelStore` incl. standalone BSP pickup models, collision + player-move primitives, `R_LightPoint` sampling |
 | `qc/` (`q1qc`) | QuakeC VM: `progs.dat` loader, all 66 opcodes, edict/global arenas, builtin table, `HostOps` trait host boundary (callbacks receive `mut Vm`, re-entrant `execute`) |
 | `game/` (`bqgame`) | Server: entity spawn from BSP entities, `SV_ClientThink`/`SV_Physics`, touch/think/pusher/toss/step, entity AABB clipping + hitscan/damage, movers, save/load, changelevel parms, snapshot, console commands |
 | `engine/` (`bqengine`) | SDL2 + OpenGL binary: input, world/brush/alias/sprite/viewmodel renderer, per-pixel lightmaps + 64 lightstyles, dlights + flashblend, sqrt-free fixed-function GL, HUD, messages, menus, console, debug overlay, F12 screenshots, audio mixer |
@@ -153,7 +153,7 @@ The target is behavioural parity with id's GPL engine, not a reimagining.
 
 - [`PILOT-REPORT.md`](PILOT-REPORT.md) — the first transliteration pilot (qcommon/PAK/WAD) and throughput study.
 - [`PLAN-R5.md`](PLAN-R5.md) — architecture of the playable game (VM/server/engine boundaries).
-- `pilot/AGENTS.md`, `qc/AGENTS.md`, `game/AGENTS.md`, `engine/AGENTS.md` — scars, conventions, formulas.
+- `q1fs/AGENTS.md`, `qc/AGENTS.md`, `game/AGENTS.md`, `engine/AGENTS.md` — scars, conventions, formulas.
 
 ## License and legal
 

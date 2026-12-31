@@ -43,12 +43,12 @@ Run `blood check` and `blood test` after edits (both auto-sync disk).
 ## Scars (blood 0.0.23, from R3b world wiring)
 
 - Dependency wiring: root `workspace.blood` (`Workspace { members: ["pilot", "engine"] }`) +
-  `engine/package.blood` `deps: [Dep { name: "q1fs", source: .Path { path: "../pilot" } }]`. With a
+  `engine/package.blood` `deps: [Dep { name: "q1fs", source: .Path { path: "../q1fs" } }]`. With a
   workspace, commands cover every member (engine `blood test` also runs q1fs tests), and lint config is
   read from the workspace root: root `blood-lint.json` `{"allow": ["unwired_export"]}` is required or
-  q1fs's public-but-not-production-called helpers warn again even though `pilot/blood-lint.json` has it.
+  q1fs's public-but-not-production-called helpers warn again even though `q1fs/blood-lint.json` has it.
   `blood run -- ...` from `engine/` still starts `bqengine.main`; `blood run q1fs.main -- ...` in
-  `pilot/` still runs the pilot demo.
+  `q1fs/` still runs the pilot demo.
 - World load (`world_scene.blood`): `q1fs.Fs.new(4*1024*1024)`, then for an id1 dir
   `fs.add_game_dir(target)` (adds the dir search path + lowercase paks only) and if `num_packs() == 0`
   probe `pakN.pak`/`PAKN.PAK` with `q1fs.com_load_pack_file` + `fs.add_pack`; a `.pak` target loads that
@@ -125,7 +125,7 @@ Run `blood check` and `blood test` after edits (both auto-sync disk).
   122 batches, 96,468 verts, 32,156 tris. Perf: ~1.07 ms/frame uncapped (~934 fps), vsync ~114-117 fps
   at 1024x768. Debug views: `--spawn 220,1520,-160,180` (soldier + dog), `--spawn 480,260,80,90`
   (trigger room + lamp sprite). Clean shot: `import -window <id from xwininfo -root -tree>`.
-- Other lanes editing `pilot/phys.blood` / `pilot/bsp.blood` or `qc/` can transiently break the
+- Other lanes editing `q1fs/phys.blood` / `q1fs/bsp.blood` or `qc/` can transiently break the
   workspace load (`unbound_name`, `old_syntax`); scoped `blood check <files...>` still works, and a
   mirrored temp workspace (copied pilot+engine, no qc) builds/runs when the real one is mid-flight.
 
@@ -181,7 +181,7 @@ Run `blood check` and `blood test` after edits (both auto-sync disk).
 
 ## Scars (blood 0.0.23, from R5 play mode: `--play`)
 
-- `engine/package.blood` deps: `q1fs` (../pilot), `bqgame` (../game), `q1qc` (../qc). `game/snapshot.blood`
+- `engine/package.blood` deps: `q1fs` (../q1fs), `bqgame` (../game), `q1qc` (../qc). `game/snapshot.blood`
   has NO `namespace bqgame` line, so from engine its types are referenced UNQUALIFIED (`Cmd`, `Snapshot`,
   `RenderEntity`, `ViewState`) — `bqgame.Cmd` is `unbound_name`; functions from namespaced game files are
   `bqgame.load_game`, `bqgame.level_name_for`, `bqgame.map_file_for`. Snapshot `RenderEntity.model: u32`
@@ -301,7 +301,7 @@ Run `blood check` and `blood test` after edits (both auto-sync disk).
   `/tmp/opencode/bq_menu_live.png` (live Esc), `/tmp/opencode/bq_resumed.png`, `/tmp/opencode/bq_fs.png`
   (1920x1080 fullscreen play), `/tmp/opencode/bq_play.png`. Scripted play still works:
   `--frames 300 --play-input "walk=60,jump=8"` moves the player, no menu, glGetError 0.
-- `pilot/models.blood` gained `ModelHandle.BspModel { index }` + `ModelStore.bsp_model(id) ->
+- `q1fs/models.blood` gained `ModelHandle.BspModel { index }` + `ModelStore.bsp_model(id) ->
   Option<view BspModelData { batches: Vec<WorldBatch>, textures: Vec<WorldTexture> }>` for standalone
   `maps/b_*.bsp` models (needs `ModelStore.set_palette(palette)` before load_named; without it
   load_named prints "no palette set for BSP model" and returns a placeholder). Engine matches updated:
@@ -703,7 +703,7 @@ Run `blood check` and `blood test` after edits (both auto-sync disk).
 
 ## Scars (blood 0.0.23, R9: dynamic lights + 10 Hz entity origin interpolation)
 
-- Constructor fixes for the new pilot/game fields: `q1fs.FaceLightmap` literals now carry
+- Constructor fixes for the new q1fs/game fields: `q1fs.FaceLightmap` literals now carry
   `origin`, `s_step`, `t_step` (tests in `lightmap.blood`); `RenderEntity` literals carry `id`
   first (tests in `entity_models.blood`); `LmFace` lost `@derive(Copy)` (holds `Vec<u8>` samples).
 - Files: `dlights.blood` (new: `Dlight { alive, key, origin, color, radius, decay, minlight, die }`,

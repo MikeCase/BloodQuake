@@ -3,7 +3,7 @@ Package {
     version: "0.1.0"
     entry: "bqengine.main"
     deps: [
-        Dep { name: "q1fs", source: .Path { path: "../pilot" } }
+        Dep { name: "q1fs", source: .Path { path: "../q1fs" } }
         Dep { name: "bqgame", source: .Path { path: "../game" } }
         Dep { name: "q1qc", source: .Path { path: "../qc" } }
     ]
