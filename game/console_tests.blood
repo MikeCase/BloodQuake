@@ -1,0 +1,397 @@
+// console_tests.blood — Wave 6 tests: Game.console_command gameplay commands
+// (god/notarget/noclip/kill/give/impulse), ported from WinQuake host_cmd.c.
+
+namespace bqgame
+
+//=============================================================================
+// god / notarget
+//=============================================================================
+
+test "bq console: god and notarget toggle player flags" {
+    provide { std.sys.Host } {
+        let maybe = t_bq_p_id1()?
+        let .Some(dir) = maybe else {
+            return
+        }
+        let game = load_game(dir, "e1m1")?
+        let idle = t_bq_play_cmd(0.0, 0.0, 0.0, 0, 0, 90.0)
+        let f = 0u64
+        while f < 5 {
+            game.step(1.0 / 30.0, idle)
+            f += 1
+        }
+        let pe = PLAYER_EDICT
+        let flags0 = bq_ei(game.vm, pe, game.srv.fields.flags)
+        assert (flags0 & q1fs.FL_GODMODE) == 0
+        assert (flags0 & q1fs.FL_NOTARGET) == 0
+
+        // god toggles FL_GODMODE only.
+        let m1 = game.console_command("god")
+        let fl1 = bq_ei(game.vm, pe, game.srv.fields.flags)
+        assert m1 == "godmode ON"
+        assert (fl1 & q1fs.FL_GODMODE) != 0
+        assert (fl1 & q1fs.FL_NOTARGET) == 0
+        assert (fl1 & ~q1fs.FL_GODMODE) == (flags0 & ~q1fs.FL_GODMODE)
+        let m2 = game.console_command("god")
+        let fl2 = bq_ei(game.vm, pe, game.srv.fields.flags)
+        assert m2 == "godmode OFF"
+        assert fl2 == flags0
+
+        // notarget toggles FL_NOTARGET only.
+        let m3 = game.console_command("notarget")
+        let fl3 = bq_ei(game.vm, pe, game.srv.fields.flags)
+        assert m3 == "notarget ON"
+        assert (fl3 & q1fs.FL_NOTARGET) != 0
+        assert (fl3 & q1fs.FL_GODMODE) == 0
+        let m4 = game.console_command("notarget")
+        assert m4 == "notarget OFF"
+        assert bq_ei(game.vm, pe, game.srv.fields.flags) == flags0
+
+        // Command names are case-insensitive and whitespace-trimmed.
+        let m5 = game.console_command("  GOD  ")
+        assert m5 == "godmode ON"
+        assert bq_ei(game.vm, pe, game.srv.fields.flags) == (flags0 | q1fs.FL_GODMODE)
+        let m6 = game.console_command("Notarget")
+        assert m6 == "notarget ON"
+        assert bq_ei(game.vm, pe, game.srv.fields.flags) == (flags0 | q1fs.FL_GODMODE | q1fs.FL_NOTARGET)
+
+        std.sys.Stdio.eprintln("console god/notarget: flags0=${flags0} god on/off -> ${fl1}/${fl2}; notarget on/off -> ${fl3}/${flags0}; GOD/Notarget case-insensitive")
+        assert !game.srv.faulted
+    }
+}
+
+//=============================================================================
+// give
+//=============================================================================
+
+test "bq console: give sets and adds ammo, health, armor, items" {
+    provide { std.sys.Host } {
+        let maybe = t_bq_p_id1()?
+        let .Some(dir) = maybe else {
+            return
+        }
+        let game = load_game(dir, "e1m1")?
+        let idle = t_bq_play_cmd(0.0, 0.0, 0.0, 0, 0, 90.0)
+        let f = 0u64
+        while f < 5 {
+            game.step(1.0 / 30.0, idle)
+            f += 1
+        }
+        let pe = PLAYER_EDICT
+        let fl = game.srv.fields
+        let shells0 = bq_ef(game.vm, pe, fl.ammo_shells)
+        let hp0 = bq_ef(game.vm, pe, fl.health)
+        let items0 = bq_ef(game.vm, pe, fl.items).to_i32_sat()
+        std.sys.Stdio.eprintln("console give boot: shells=${shells0} hp=${hp0} items=${items0} nails=${bq_ef(game.vm, pe, fl.ammo_nails)} rockets=${bq_ef(game.vm, pe, fl.ammo_rockets)} cells=${bq_ef(game.vm, pe, fl.ammo_cells)} armor=${bq_ef(game.vm, pe, fl.armorvalue)}")
+
+        // Host_Give_f value semantics: set the field to atoi(arg2).
+        assert game.console_command("give shells 50") == ""
+        assert bq_ef(game.vm, pe, fl.ammo_shells) == 50.0
+        assert game.console_command("give nails 10") == ""
+        assert bq_ef(game.vm, pe, fl.ammo_nails) == 10.0
+        assert game.console_command("give rockets 5") == ""
+        assert bq_ef(game.vm, pe, fl.ammo_rockets) == 5.0
+        assert game.console_command("give cells 3") == ""
+        assert bq_ef(game.vm, pe, fl.ammo_cells) == 3.0
+        assert game.console_command("give h 80") == ""
+        assert bq_ef(game.vm, pe, fl.health) == 80.0
+        // Single-letter first-char switch (C only reads t[0]).
+        assert game.console_command("give s 12") == ""
+        assert bq_ef(game.vm, pe, fl.ammo_shells) == 12.0
+        // atoi stops at the first non-digit; garbage is 0.
+        assert game.console_command("give cells 7abc") == ""
+        assert bq_ef(game.vm, pe, fl.ammo_cells) == 7.0
+
+        // Value omitted: adds a pickup-sized amount instead of C's atoi("")=0.
+        assert game.console_command("give shells") == ""
+        assert bq_ef(game.vm, pe, fl.ammo_shells) == 32.0
+        assert game.console_command("give nails") == ""
+        assert bq_ef(game.vm, pe, fl.ammo_nails) == 35.0
+        assert game.console_command("give rockets") == ""
+        assert bq_ef(game.vm, pe, fl.ammo_rockets) == 10.0
+        assert game.console_command("give cells") == ""
+        assert bq_ef(game.vm, pe, fl.ammo_cells) == 13.0
+        assert game.console_command("give health") == ""
+        assert bq_ef(game.vm, pe, fl.health) == 105.0
+        assert bq_ef(game.vm, pe, fl.health) > hp0
+        // armor is not in Host_Give_f (rogue/hipnotic had none either); 'a'
+        // is an extension: armorvalue.
+        assert game.console_command("give armor") == ""
+        assert bq_ef(game.vm, pe, fl.armorvalue) == 25.0
+        assert game.console_command("give armor 100") == ""
+        assert bq_ef(game.vm, pe, fl.armorvalue) == 100.0
+        assert game.console_command("give a 50") == ""
+        assert bq_ef(game.vm, pe, fl.armorvalue) == 50.0
+
+        // Weapon item bits: digit >= '2' -> items |= IT_SHOTGUN << (digit-'2').
+        // e1m1 start items 4353 = IT_AXE(4096) | IT_SHELLS(256) | IT_SHOTGUN(1).
+        let items_before = bq_ef(game.vm, pe, fl.items).to_i32_sat()
+        assert game.console_command("give 2") == ""
+        assert bq_ef(game.vm, pe, fl.items).to_i32_sat() == items_before
+        assert game.console_command("give 3") == ""
+        assert bq_ef(game.vm, pe, fl.items).to_i32_sat() == (items_before | 2)
+        assert game.console_command("give 8") == ""
+        assert bq_ef(game.vm, pe, fl.items).to_i32_sat() == (items_before | 2 | 64)
+        assert game.console_command("give 8") == ""
+        assert bq_ef(game.vm, pe, fl.items).to_i32_sat() == (items_before | 2 | 64)
+        // '0'/'1' are hipnotic-only: nothing happens.
+        assert game.console_command("give 1") == ""
+        assert game.console_command("give 0") == ""
+        assert bq_ef(game.vm, pe, fl.items).to_i32_sat() == (items_before | 2 | 64)
+        // Unknown item / missing args: no change, silent.
+        let snap_items = bq_ef(game.vm, pe, fl.items)
+        let snap_shells = bq_ef(game.vm, pe, fl.ammo_shells)
+        assert game.console_command("give") == ""
+        assert game.console_command("give zzz 99") == ""
+        assert bq_ef(game.vm, pe, fl.items) == snap_items
+        assert bq_ef(game.vm, pe, fl.ammo_shells) == snap_shells
+
+        std.sys.Stdio.eprintln("console give: shells=${bq_ef(game.vm, pe, fl.ammo_shells)} nails=${bq_ef(game.vm, pe, fl.ammo_nails)} rockets=${bq_ef(game.vm, pe, fl.ammo_rockets)} cells=${bq_ef(game.vm, pe, fl.ammo_cells)} hp=${bq_ef(game.vm, pe, fl.health)} armor=${bq_ef(game.vm, pe, fl.armorvalue)} items ${items0}->${bq_ef(game.vm, pe, fl.items).to_i32_sat()}")
+        assert !game.srv.faulted
+        assert game.srv.stats.qc_errors == 0
+    }
+}
+
+//=============================================================================
+// kill
+//=============================================================================
+
+test "bq console: kill calls QC ClientKill and refuses when already dead" {
+    provide { std.sys.Host } {
+        let maybe = t_bq_p_id1()?
+        let .Some(dir) = maybe else {
+            return
+        }
+        let game = load_game(dir, "e1m1")?
+        let idle = t_bq_play_cmd(0.0, 0.0, 0.0, 0, 0, 90.0)
+        let f = 0u64
+        while f < 5 {
+            game.step(1.0 / 30.0, idle)
+            f += 1
+        }
+        let pe = PLAYER_EDICT
+        assert bq_ef(game.vm, pe, game.srv.fields.health) == 100.0
+        assert bq_ef(game.vm, pe, game.srv.fields.deadflag) == 0.0
+        let log0 = game.srv.log.len()
+        let r = game.console_command("kill")
+        let df0 = bq_ef(game.vm, pe, game.srv.fields.deadflag)
+        let hp0 = bq_ef(game.vm, pe, game.srv.fields.health)
+        // The shipped progs' ClientKill: bprint "<name> suicides", set_suicide_frame
+        // (deadflag = DEAD_DEAD = 2), modelindex, respawn() -> PutClientInServer
+        // (health back to 100, spawn point). deadflag != 0 is the observable.
+        let saw_suicide = false
+        let k = log0
+        while k < game.srv.log.len() {
+            if game.srv.log[k].contains("suicides") {
+                saw_suicide = true
+            }
+            k += 1
+        }
+        std.sys.Stdio.eprintln("console kill: msg='${r}' hp ${hp0} deadflag ${df0} suicide_log=${saw_suicide} logs+${game.srv.log.len() - log0} qcerr=${game.srv.stats.qc_errors} faulted=${game.srv.faulted}")
+        assert r == ""
+        assert df0 != 0.0
+        assert saw_suicide
+        assert hp0 == 100.0
+        assert !game.srv.faulted
+        assert game.srv.stats.qc_errors == 0
+
+        // Respawn settles to DEAD_RESPAWNABLE (3) in this progs.
+        let g = 0u64
+        while g < 20 {
+            game.step(1.0 / 30.0, idle)
+            g += 1
+        }
+        let df1 = bq_ef(game.vm, pe, game.srv.fields.deadflag)
+        std.sys.Stdio.eprintln("console kill: +20 frames deadflag=${df1} hp=${bq_ef(game.vm, pe, game.srv.fields.health)}")
+        assert df1 != 0.0
+
+        // Already dead: health <= 0 -> C's message, no QC call.
+        bq_esf(mut game.vm, pe, game.srv.fields.health, 0.0)
+        let qc_before = game.srv.stats.qc_calls
+        let r2 = game.console_command("kill")
+        std.sys.Stdio.eprintln("console kill dead: msg='${r2}' qc_calls+${game.srv.stats.qc_calls - qc_before}")
+        assert r2 == "Can't suicide -- allready dead!"
+        assert game.srv.stats.qc_calls == qc_before
+    }
+}
+
+//=============================================================================
+// impulse
+//=============================================================================
+
+test "bq console: impulse sets v.impulse in 0..255 while alive" {
+    provide { std.sys.Host } {
+        let maybe = t_bq_p_id1()?
+        let .Some(dir) = maybe else {
+            return
+        }
+        let game = load_game(dir, "e1m1")?
+        let idle = t_bq_play_cmd(0.0, 0.0, 0.0, 0, 0, 90.0)
+        let f = 0u64
+        while f < 5 {
+            game.step(1.0 / 30.0, idle)
+            f += 1
+        }
+        let pe = PLAYER_EDICT
+        let fl = game.srv.fields
+        assert bq_ef(game.vm, pe, fl.deadflag) == 0.0
+        assert game.console_command("impulse 2") == ""
+        assert bq_ef(game.vm, pe, fl.impulse) == 2.0
+        assert game.console_command("impulse 255") == ""
+        assert bq_ef(game.vm, pe, fl.impulse) == 255.0
+        // Out of range / missing: ignored.
+        assert game.console_command("impulse 256") == ""
+        assert bq_ef(game.vm, pe, fl.impulse) == 255.0
+        assert game.console_command("impulse -1") == ""
+        assert bq_ef(game.vm, pe, fl.impulse) == 255.0
+        assert game.console_command("impulse") == ""
+        assert bq_ef(game.vm, pe, fl.impulse) == 255.0
+        // 0 clears (allowed range).
+        assert game.console_command("impulse 2") == ""
+        assert bq_ef(game.vm, pe, fl.impulse) == 2.0
+
+        // The next frame's QC PlayerPreThink consumes the impulse; a command
+        // with impulse 0 does not clobber the console-set value first.
+        game.step(1.0 / 30.0, idle)
+        let after_step = bq_ef(game.vm, pe, fl.impulse)
+        assert after_step == 0.0
+
+        // Dead player (deadflag != 0): impulse is ignored.
+        assert game.console_command("impulse 7") == ""
+        assert bq_ef(game.vm, pe, fl.impulse) == 7.0
+        bq_esf(mut game.vm, pe, fl.impulse, 0.0)
+        bq_esf(mut game.vm, pe, fl.deadflag, 1.0)
+        assert game.console_command("impulse 9") == ""
+        assert bq_ef(game.vm, pe, fl.impulse) == 0.0
+        bq_esf(mut game.vm, pe, fl.deadflag, 0.0)
+        std.sys.Stdio.eprintln("console impulse: 2 -> 255 -> rejected 256/-1/none -> cleared by step -> dead ignored")
+        assert !game.srv.faulted
+    }
+}
+
+//=============================================================================
+// noclip
+//=============================================================================
+
+test "bq console: noclip toggles movetype, passes through walls, restores collision" {
+    provide { std.sys.Host } {
+        let maybe = t_bq_p_id1()?
+        let .Some(dir) = maybe else {
+            return
+        }
+        let pe = PLAYER_EDICT
+        let idle = t_bq_play_cmd(0.0, 0.0, 0.0, 0, 0, 90.0)
+        // Facing yaw 180 from spawn (480,-352,88): a wall stops walking at
+        // x ~ 424.03 (16-unit box + wall).
+        let walk = t_bq_play_cmd(200.0, 0.0, 0.0, 0, 0, 180.0)
+
+        // A: plain walking into the wall -> blocked at x ~ 424.
+        let ga = load_game(dir, "e1m1")?
+        let fa = 0u64
+        while fa < 5 {
+            ga.step(1.0 / 30.0, idle)
+            fa += 1
+        }
+        let wa = 0u64
+        while wa < 60 {
+            ga.step(1.0 / 30.0, walk)
+            wa += 1
+        }
+        let pa = t_bq_porg(ga.vm, ga.srv)
+        std.sys.Stdio.eprintln("noclip A walk-into-wall: end=(${pa[0]},${pa[1]},${pa[2]})")
+        assert pa[0] > 420.0 && pa[0] < 430.0
+        assert bq_ei(ga.vm, pe, ga.srv.fields.movetype) == q1fs.MOVETYPE_WALK
+
+        // B: noclip ON -> same walk flies through the wall (x ~ 80) at
+        // constant z (no gravity), then upmove climbs.
+        let gb = load_game(dir, "e1m1")?
+        let fb = 0u64
+        while fb < 5 {
+            gb.step(1.0 / 30.0, idle)
+            fb += 1
+        }
+        let on_msg = gb.console_command("noclip")
+        let mt_on = bq_ei(gb.vm, pe, gb.srv.fields.movetype)
+        assert on_msg == "noclip ON"
+        assert mt_on == q1fs.MOVETYPE_NOCLIP
+        let wb = 0u64
+        let x_at_30 = 0.0f32
+        while wb < 60 {
+            gb.step(1.0 / 30.0, walk)
+            wb += 1
+            if wb == 30 {
+                x_at_30 = t_bq_porg(gb.vm, gb.srv)[0]
+            }
+        }
+        let pb = t_bq_porg(gb.vm, gb.srv)
+        std.sys.Stdio.eprintln("noclip B on: mt=${mt_on} x@30=${x_at_30} end=(${pb[0]},${pb[1]},${pb[2]})")
+        // Passed through the wall plane (x 424) by frame 30 and kept going.
+        assert x_at_30 < 420.0
+        assert pb[0] < 100.0
+        // No gravity while noclipping: z held at spawn eye/feet level 88.03.
+        assert std.f32.abs(pb[2] - 88.03125) < 0.05
+        // Upmove flies up (SV_AirMove noclip: velocity = wishvel incl. z).
+        let up = t_bq_play_cmd(0.0, 0.0, 200.0, 0, 0, 180.0)
+        let ub = 0u64
+        while ub < 10 {
+            gb.step(1.0 / 30.0, up)
+            ub += 1
+        }
+        let pc = t_bq_porg(gb.vm, gb.srv)
+        std.sys.Stdio.eprintln("noclip B up: z ${pb[2]} -> ${pc[2]} x=${pc[0]}")
+        assert pc[2] > pb[2] + 40.0
+
+        // C: noclip ON then OFF restores walking collision (same wall stop).
+        let gc = load_game(dir, "e1m1")?
+        let fc = 0u64
+        while fc < 5 {
+            gc.step(1.0 / 30.0, idle)
+            fc += 1
+        }
+        assert gc.console_command("noclip") == "noclip ON"
+        assert bq_ei(gc.vm, pe, gc.srv.fields.movetype) == q1fs.MOVETYPE_NOCLIP
+        let off_msg = gc.console_command("noclip")
+        let mt_off = bq_ei(gc.vm, pe, gc.srv.fields.movetype)
+        assert off_msg == "noclip OFF"
+        assert mt_off == q1fs.MOVETYPE_WALK
+        let wc = 0u64
+        while wc < 60 {
+            gc.step(1.0 / 30.0, walk)
+            wc += 1
+        }
+        let pd = t_bq_porg(gc.vm, gc.srv)
+        std.sys.Stdio.eprintln("noclip C on/off: mt=${mt_off} end=(${pd[0]},${pd[1]},${pd[2]})")
+        assert pd[0] > 420.0 && pd[0] < 430.0
+        assert !gb.srv.faulted && !gc.srv.faulted && !ga.srv.faulted
+    }
+}
+
+//=============================================================================
+// unknown / engine commands / empty lines
+//=============================================================================
+
+test "bq console: unknown commands and trimmed input" {
+    provide { std.sys.Host } {
+        let maybe = t_bq_p_id1()?
+        let .Some(dir) = maybe else {
+            return
+        }
+        let game = load_game(dir, "e1m1")?
+        let pe = PLAYER_EDICT
+        // Unknown -> "unknown command: <first token>".
+        assert game.console_command("bogus foo bar") == "unknown command: bogus"
+        assert game.console_command("godx") == "unknown command: godx"
+        // Engine-side commands are left unknown here (engine strips them).
+        assert game.console_command("map e1m2") == "unknown command: map"
+        assert game.console_command("restart") == "unknown command: restart"
+        assert game.console_command("quit") == "unknown command: quit"
+        assert game.console_command("fullscreen") == "unknown command: fullscreen"
+        // Empty / whitespace-only lines are silent and change nothing.
+        let flags0 = bq_ei(game.vm, pe, game.srv.fields.flags)
+        assert game.console_command("") == ""
+        assert game.console_command("   \t ") == ""
+        assert bq_ei(game.vm, pe, game.srv.fields.flags) == flags0
+        std.sys.Stdio.eprintln("console unknown: bogus/godx/map/restart/quit/fullscreen -> unknown command; empty -> silent")
+        assert !game.srv.faulted
+    }
+}

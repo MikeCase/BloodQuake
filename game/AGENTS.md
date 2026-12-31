@@ -14,6 +14,8 @@ Wave 4: engine support — SoundEvent queue + raw WAV sound_data, snapshot HUD f
 Wave 5: temp-entity decode from Write* (TempEnt/TempEffect), PF_particle events (Particle),
 snapshot speed/onground, VM state save/restore (q1qc.VmState) + Game.save_bytes /
 load_game_saved.
+Wave 6: engine console gameplay commands (`Game.console_command`): god/notarget/noclip/kill/
+give/impulse (WinQuake host_cmd.c).
 
 | File | What |
 |---|---|
@@ -24,10 +26,12 @@ load_game_saved.
 | `server.blood` | `Cvars`, `Stats`, `Server` (+ `entity_boxes`, `sounds`, `sound_data`, `unresolved_sounds`, `tempents`, `particles`, `msg_bufs`/`msg_pos`), `impl q1qc.HostOps for Server`, `find_sound_slot`/`flush_sounds`/`resolve_sound_origins`, `take_pending_changelevel`, `flush_models`/`flush_pending`, `bq_msg_append`/`Server.decode_msgs`/`bq_clear_msgs`, `Server.trace`/`pointcontents`, `open_fs`/pack probing |
 | `spawn.blood` | `Game`, `EntLexer`, ED_LoadFromFile/ParseEdict `load_entities`, `spawn_player`, `load_game`, `fill_snapshot`/`Game.fill_snapshot` |
 | `save.blood` | `SaveError`, `SaveData`, `parse_save`, `Game.save_bytes`, `load_game_saved` |
+| `console.blood` | **`Game.console_command(mut g: Game, cmd: str) -> str`** — god/notarget/noclip/kill/give/impulse |
 | `snapshot.blood` | `RenderEntity`, `ViewState`, `Cmd`, `Snapshot` (+ Wave 4 `armor`/`items`/`weaponframe`, Wave 5 `speed`/`onground`), `SoundEvent`, `TempEffect`, `TempEnt`, `Particle` |
 | `boot_tests.blood` | cvars + lexer/parser; real e1m1 boot (dir + single-PAK + snapshot/trace) |
 | `ui_tests.blood` | sounds/sound_data/fire events, HUD fields, BspModel pickups + logs, skill, changelevel, pickup touch, monster/weapon frames |
 | `fx_tests.blood` | particles (QC SpawnBlood + hitscan blood), tempent decoder (all TE_* shapes, other SVC_*, per-step clear), real TE_GUNSHOT + spawn_tfog TE_TELEPORT, snapshot speed/onground, save/load roundtrip + resume determinism + error cases |
+| `console_tests.blood` | god/notarget flag toggles, give (set/add/items/armor), kill (ClientKill + already-dead), impulse (range/dead/QC consume), noclip (wall pass-through, upmove, toggle-off collision), unknown/engine commands |
 | `phys_tests.blood` | real e1m1: walk, jump, fire, trigger/door walk, brush trace + drop, hitscan-vs-monster, monster-hurts-player, traceline boxes, solid monster blocking |
 | `pilot/phys.blood` (additive) | `EntityBox`, `trace_box` (SV_HullForBox 6-plane hull + DIST_EPSILON), `clip_move_to_box`, `sv_move_with_boxes(world, boxes, ...)`; `sv_move` is now `sv_move_with_boxes` with an empty box list |
 | `pilot/phys_box_tests.blood` (new) | trace_box faces/edges/corners/startsolid/expansion; sv_move_with_boxes nearest/passent/NOMONSTERS/MISSILE/owner/size filters |
@@ -53,6 +57,8 @@ game.srv.take_pending_changelevel()                // Option<str> map name, clea
 let g0 = load_game_skill(target, "e1m1", 0)?       // explicit skill 0..3 (clamped)
 let bytes = game.save_bytes()                      // Vec<u8>, no deps
 let g2 = load_game_saved(target, "e1m1", 1, bytes.view_of())?   // re-boots + restores VM/server
+
+let msg = game.console_command("give shells 50")   // no needs; "" = silent, else print
 ```
 
 `Game { pub vm, pub srv }`; `Server` owns `fs`, `models`, `phys`, `entity_boxes` (Vec<q1fs.
@@ -183,6 +189,60 @@ clears). `spawn_player` copies PutClientInServer angles into `v_angle` and clear
     check_lasttime. e1m1 bytes = 609791 (165 edicts at 2.17 s). Not saved: stats, logs/fx,
     pending queues, per-step events, call stack.
 
+## Console commands (Wave 6)
+
+`pub fn Game.console_command(mut g: Game, cmd: str) -> str` in `console.blood`. `cmd` is a
+trimmed line; tokens split on whitespace (byte <= 32). Returns the text to print: `""` =
+handled silently; non-empty = message. No `needs` (pure player-edict edits + `bq_exec` for
+`kill`, so a VmError goes to `srv.log`/`faulted`/`qc_errors` like any other QC call).
+Command names match case-insensitively (C `Cmd_ExecuteString`); `give`'s item letter is
+case-sensitive like C (`t[0]`). Ported from WinQuake `host_cmd.c`; single-player means
+`cvars.deathmatch == 0` so C's `deathmatch && !privileged` gate never trips (when
+`deathmatch != 0`, god/notarget/noclip/give return `""` and change nothing; there is no
+privileged client here).
+
+| Command | Behaviour | Returns |
+|---|---|---|
+| `god` (Host_God_f) | player `flags ^= FL_GODMODE` (64) | `godmode ON` / `godmode OFF` |
+| `notarget` (Host_Notarget_f) | player `flags ^= FL_NOTARGET` (128) | `notarget ON` / `notarget OFF` |
+| `noclip` (Host_Noclip_f) | `movetype` != NOCLIP -> `MOVETYPE_NOCLIP` (8), else `MOVETYPE_WALK` (3) | `noclip ON` / `noclip OFF` |
+| `kill` (Host_Kill_f) | health <= 0 -> message, no QC call; else `time=sv.time`, self=player, `bq_exec(ClientKill)` | `""` or `Can't suicide -- allready dead!` |
+| `give <item> [value]` (Host_Give_f) | see below | `""` |
+| `impulse <n>` | n = atoi; 0..255 and `deadflag == 0` -> `v.impulse = n`; else no-op | `""` |
+| anything else | nothing | `unknown command: <first token>` |
+
+- **noclip**: only `movetype` changes, exactly like this WinQuake's `Host_Noclip_f` (no
+  flag/solid edits; `noclip_anglehack` there is client-view only). No new physics was
+  needed: `bq_client_think` skips watermove and `q1fs.air_move` sets `velocity = wishvel`
+  (no friction/gravity, `upmove` allowed) when `movetype == MOVETYPE_NOCLIP`, and
+  `bq_physics_client`'s NOCLIP branch does `origin += dt*velocity` with no collision, then
+  `LinkEdict(true)` + `PlayerPostThink` (same as C `SV_Physics_Client`). Toggling off sets
+  `MOVETYPE_WALK` unconditionally (C).
+- **give** (Host_Give_f, first letter of arg 1, `atoi(arg 2)`):
+  - digit `'2'..'9'`: `items |= IT_SHOTGUN << (digit - '2')` (2 shotgun 1, 3 super shotgun 2,
+    4 nailgun 4, 5 super nailgun 8, 6 grenade launcher 16, 7 rocket launcher 32,
+    8 lightning 64, 9 bit 128); `'0'`/`'1'` are hipnotic-only -> nothing.
+  - `s` `ammo_shells`, `n` `ammo_nails`, `r` `ammo_rockets`, `c` `ammo_cells`, `h` `health`
+    (C's rogue-only `l`/`m`/`p` have no fields -> ignored; C has no armor case, `a` ->
+    `armorvalue` is an extension).
+  - With a value: C set semantics (`field = atoi(value)`; `"7abc"` -> 7, non-numeric -> 0).
+  - Value omitted: **extension** — C's `atoi("")` = 0 would zero the field, so `give shells`
+    instead ADDS a pickup-sized amount: shells +20, nails +25, rockets +5, cells +6,
+    health +25, armor +25.
+- **impulse**: `0` is allowed and clears a pending impulse (C's client only sends non-zero
+  cmd impulses, so `if (i)` there; here the console may set 0). A console-set impulse
+  survives `bq_apply_cmd` (it only overwrites when `cmd.impulse != 0`) and QC's
+  `PlayerPreThink` consumes it on the next `Game.step` (field returns to 0).
+- **Engine commands** (`map`, `restart`, `quit`, `fullscreen`, `save`, `load`, `help`,
+  `sensitivity`, `invertmouse`, `changelevel`, ...) are NOT handled here: the engine must
+  strip/handle them before calling; `console_command` answers `unknown command: <token>`
+  for them. Empty/whitespace-only input returns `""`.
+- **kill in the shipped progs**: `ClientKill` = `bprint "<name> suicides"`, `set_suicide_frame`
+  (deadflag -> 2), then `respawn()` (`PutClientInServer` -> health back to 100 at the spawn
+  point). So right after `kill`: deadflag 2, hp 100, log has `player` + ` suicides`;
+  after ~20 idle frames deadflag settles to 3 (DEAD_RESPAWNABLE). C's "already dead" check
+  is `health <= 0`.
+
 ## HostOps (all implemented; `mut v: Vm` where q1qc passes it)
 
 | Callback | Behaviour |
@@ -293,6 +353,19 @@ clears). `spawn_player` copies PutClientInServer angles into `v_angle` and clear
   continuation exactly (origin (480,44.11,24.03), t 3.1666646, 78 snapshot entities).
   Skill-0 save (609791 B) round-trips too; BadMagic/Truncated/SkillMismatch (skill 2 vs
   saved 0)/MapMismatch (e1m2 vs saved e1m1) rejected.
+- **Console (Wave 6)**: e1m1 boot player: hp 100, shells 25, nails/rockets/cells/armor 0,
+  items 4353 (AXE|SHELLS|SHOTGUN), flags 4616, movetype 3, deadflag 0. `god`: flags
+  4616 -> 4680 -> 4616 (`godmode ON/OFF`); notarget 4616 -> 4744 -> 4616; `GOD` /
+  `Notarget` case-insensitive. `give shells 50` -> 50, `give shells` -> 70; `give s 12` ->
+  12; `give nails 10` 10 then +25 -> 35; rockets 5 -> 10; cells 3 -> 13; health 100 ->
+  `give h 80` -> 80 -> `give health` -> 105; armor 0 -> 25 -> 100 -> 50;
+  items 4353 -> 4355 (`give 3`) -> 4419 (`give 8`); `give 1`/`give 0`/`give zzz 99`/`give`
+  no-ops. `kill`: deadflag 2.0, hp 100 (respawned), log `player`/` suicides`, qc_errors 0;
+  +20 frames deadflag 3.0; hp 0 -> `Can't suicide -- allready dead!` with 0 QC calls.
+  `impulse 2` -> 2, `impulse 255` -> 255, 256/-1/missing ignored, next step clears it to 0;
+  deadflag 1 -> impulse ignored. Noclip at spawn facing yaw 180: plain walk blocked at
+  x=424.03125; noclip walk 60 frames x=80.00026 (x=280 at frame 30, z held 88.03125);
+  10 frames upmove z 88.03 -> 154.70; noclip on+off restores the stop at x=424.03125.
 - Pilot box tests: 8 tests cover all six faces, min/max edge asymmetry, diagonal corner,
   misses, startsolid both/inside-out, zero length, Minkowski expansion (`PLAYER_MINS/MAXS`
   floor hit z 24+eps), two-box nearest, passent, NOMONSTERS (boxes skipped, brushes still
@@ -375,8 +448,18 @@ clears). `spawn_player` copies PutClientInServer angles into `v_angle` and clear
   Save: no container compression/checksum, no quicksave slot handling, stats not restored,
   load requires map+skill to match the save's boot; `pmove`/client-side state is a fresh
   `spawn_state` (engine calls `PutClientInServer`-equivalent only at boot).
+- **Console gaps (Wave 6)**: no `fly`/`pause`/`say`/`name`/`status`/`kick`/`viewmodel`
+  commands (multiplayer/engine-only); no hipnotic/rogue give branches (no such content);
+  `give` with no value is a deliberate convenience extension (C would zero the field);
+  `armor` give is an extension (not in C); engine commands return unknown; `sensitivity`/
+  `invertmouse` are engine-side; messages omit C's trailing newline; C's `noclip`
+  anglehack (view pitch behaviour) is client-side and not modelled.
 - `for ... else { false }` for searched loops (lint); `Vec.truncate(n)` trims; `??` needs a
   fallback; `"${f32}"` formats; `t_bq_*` test helpers, keep names unique in package.
+- Console scar: `i64` has no `.to_i32_sat()` (clamp by hand then `.to_i32()`); `u8` byte
+  literals compare fine (`c >= '2' && c <= '9'`); `default_add` if-chain needs an explicit
+  `: f32` annotation; a helper returning a read-borrow `str` parameter must `.clone()` it
+  (`on_msg.clone()`), and nested field reads like `toks[1]` are cloned too.
 - `blood test -k ... game/ui_tests.blood` from `game/` still loads the workspace when engine
   is mid-edit; a mirror workspace (`pilot`, `qc`, `game`) in /tmp works while engine breaks.
 - Scoped checks while other lanes edit engine/pilot: `blood test -k "bq " game/...`,

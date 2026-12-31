@@ -1,0 +1,312 @@
+// console.blood — gameplay console commands (engine console -> server).
+//
+// `Game.console_command(g, cmd)` is the frozen engine API: `cmd` is a trimmed
+// console line; the engine handles its own commands (map/restart/quit/
+// fullscreen/save/load/changelevel/...) before calling this and prints the
+// returned text ("" = handled silently). No needs: pure player-edict edits and
+// QC calls through bq_exec (VmError -> srv.log/faulted like any other call).
+//
+// Ports WinQuake host_cmd.c (single-player: cvars.deathmatch == 0, so the
+// `deathmatch && !privileged` gate never trips; when deathmatch != 0 the
+// toggles/give stay silent like C, there is no privileged client here):
+//
+//   god          Host_God_f        toggle FL_GODMODE on the player edict
+//   notarget     Host_Notarget_f   toggle FL_NOTARGET
+//   noclip       Host_Noclip_f     movetype MOVETYPE_NOCLIP <-> MOVETYPE_WALK
+//   kill         Host_Kill_f       time = sv.time, self = player, QC ClientKill
+//   give t [v]   Host_Give_f       see console_give
+//   impulse n    client impulse    v.impulse = n (0..255) if deadflag == 0
+//
+// Messages follow C's SV_ClientPrintf text without the trailing newline:
+// "godmode ON"/"godmode OFF", "notarget ON"/"notarget OFF", "noclip ON"/
+// "noclip OFF", "Can't suicide -- allready dead!". Unknown commands return
+// "unknown command: <first token>".
+
+namespace bqgame
+
+//=============================================================================
+// Token helpers
+//=============================================================================
+
+priv fn console_tokens(line: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = line.len()
+    let i = 0u64
+    while i < n {
+        while i < n && line.byte(i) <= 32 {
+            i += 1
+        }
+        let start = i
+        while i < n && line.byte(i) > 32 {
+            i += 1
+        }
+        if i > start {
+            out.push(line[start..i].clone())
+        }
+    }
+    out
+}
+
+/// ASCII lowercase (Cmd_ExecuteString matches command names case-insensitively).
+priv fn console_lower(s: str) -> str {
+    let out = ""
+    let i = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            std.text.push_byte(mut out, (c + 32) & 127)
+        } else {
+            std.text.push_byte(mut out, c & 127)
+        }
+        i += 1
+    }
+    out
+}
+
+/// C atoi: optional whitespace/sign, leading digits, stop at the first
+/// non-digit (anything unparsable -> 0).
+priv fn console_atoi(s: str) -> i32 {
+    let n = s.len()
+    let i = 0u64
+    while i < n && s.byte(i) <= 32 {
+        i += 1
+    }
+    let sign: i32 = 1
+    if i < n && (s.byte(i) == '-' || s.byte(i) == '+') {
+        if s.byte(i) == '-' {
+            sign = -1
+        }
+        i += 1
+    }
+    let acc: i64 = 0
+    while i < n {
+        let c = s.byte(i)
+        if c < '0' || c > '9' {
+            break
+        }
+        acc = acc * 10 + (c - '0').to_i64()
+        i += 1
+    }
+    let x = acc * sign.to_i64()
+    if x > 2147483647 {
+        return 2147483647
+    }
+    if x < -2147483648 {
+        return -2147483648
+    }
+    x.to_i32()
+}
+
+//=============================================================================
+// god / notarget
+//=============================================================================
+
+priv fn console_toggle_flag(mut g: Game, field_ofs: u64, bit: i32, on_msg: str, off_msg: str) -> str {
+    let pe = PLAYER_EDICT
+    let fl = bq_ei(g.vm, pe, field_ofs)
+    let nf = fl ^ bit
+    bq_esi(mut g.vm, pe, field_ofs, nf)
+    if (nf & bit) != 0 { on_msg.clone() } else { off_msg.clone() }
+}
+
+//=============================================================================
+// noclip (Host_Noclip_f)
+//=============================================================================
+
+/// Host_Noclip_f only swaps `movetype`: MOVETYPE_NOCLIP -> MOVETYPE_WALK, any
+/// other -> MOVETYPE_NOCLIP. (No flags/solid change in WinQuake; the
+/// `noclip_anglehack` there is a client view detail, not server state.) The
+/// movement itself is already ported: SV_ClientThink/AirMove copies the wish
+/// velocity straight into velocity when movetype == NOCLIP (no friction, no
+/// gravity, upmove allowed) and SV_Physics_Client for NOCLIP does
+/// `origin += frametime * velocity` with no collision, then LinkEdict(true)
+/// and PlayerPostThink — see bq_client_think / bq_physics_client.
+priv fn console_noclip(mut g: Game) -> str {
+    let pe = PLAYER_EDICT
+    let mt = bq_ei(g.vm, pe, g.srv.fields.movetype)
+    if mt != q1fs.MOVETYPE_NOCLIP {
+        bq_esi(mut g.vm, pe, g.srv.fields.movetype, q1fs.MOVETYPE_NOCLIP)
+        "noclip ON"
+    } else {
+        bq_esi(mut g.vm, pe, g.srv.fields.movetype, q1fs.MOVETYPE_WALK)
+        "noclip OFF"
+    }
+}
+
+//=============================================================================
+// kill (Host_Kill_f)
+//=============================================================================
+
+priv fn console_kill(mut g: Game) -> str {
+    let pe = PLAYER_EDICT
+    let hp = bq_ef(g.vm, pe, g.srv.fields.health)
+    if hp <= 0.0 {
+        return "Can't suicide -- allready dead!"
+    }
+    // Host_Kill_f: pr_global_struct->time = sv.time; self = player;
+    // PR_ExecuteProgram(ClientKill).
+    let tofs = g.srv.g.time_g
+    bq_sgf32(mut g.vm, tofs, g.srv.time)
+    let fk = g.srv.funcs.client_kill
+    let _ = bq_exec(mut g.vm, mut g.srv, fk, pe, 0, "ClientKill")
+    ""
+}
+
+//=============================================================================
+// give (Host_Give_f)
+//=============================================================================
+
+/// Host_Give_f uses only the first letter of arg 1 and `atoi(arg 2)`:
+///   0-9  digits >= '2': items |= IT_SHOTGUN << (digit - '2')
+///        ('2' shotgun .. '8' lightning; '0'/'1' are hipnotic-only -> nothing)
+///   s    ammo_shells = v          n  ammo_nails = v
+///   r    ammo_rockets = v         c  ammo_cells = v
+///   h    health = v
+/// (C also has rogue-only l/m/p which have no fields here -> ignored, and no
+/// armor case; 'a' -> armorvalue is a small extension.)
+///
+/// Value omitted: C's atoi("") = 0 would zero the field, so `give shells`
+/// with no number instead ADDS a fixed pickup-sized amount (shells +20,
+/// nails +25, rockets +5, cells +6, health +25, armor +25). With a number the
+/// C set semantics apply unchanged.
+priv fn console_give(mut g: Game, toks: Vec<str>) -> str {
+    if toks.len() < 2 {
+        return ""
+    }
+    let t = toks[1].clone()
+    if t.len() == 0 {
+        return ""
+    }
+    let pe = PLAYER_EDICT
+    let has_val = toks.len() >= 3
+    let v = if has_val { console_atoi(toks[2].clone()) } else { 0 }
+    let f = g.srv.fields
+    let b = t.byte(0)
+
+    // digits '2'..'9': weapon item bits (IT_SHOTGUN = 1, 1 << (digit - '2')).
+    if b >= '2' && b <= '9' {
+        let old = bq_ef(g.vm, pe, f.items).to_i64()
+        let sh = (b - '2').to_i64()
+        let bit: i64 = 1
+        let k = 0i64
+        while k < sh {
+            bit = bit * 2
+            k += 1
+        }
+        bq_esf(mut g.vm, pe, f.items, (old | bit).to_f32())
+        return ""
+    }
+
+    // Ammo / health / armor: set with a value, add a default without one.
+    let default_add: f32 = if b == 's' {
+        20.0
+    } else if b == 'n' {
+        25.0
+    } else if b == 'r' {
+        5.0
+    } else if b == 'c' {
+        6.0
+    } else if b == 'h' {
+        25.0
+    } else if b == 'a' {
+        25.0
+    } else {
+        -1.0
+    }
+    if default_add < 0.0 {
+        return ""
+    }
+    let ofs = if b == 's' {
+        f.ammo_shells
+    } else if b == 'n' {
+        f.ammo_nails
+    } else if b == 'r' {
+        f.ammo_rockets
+    } else if b == 'c' {
+        f.ammo_cells
+    } else if b == 'h' {
+        f.health
+    } else {
+        f.armorvalue
+    }
+    let nv = if has_val {
+        v.to_f32()
+    } else {
+        bq_ef(g.vm, pe, ofs) + default_add
+    }
+    bq_esf(mut g.vm, pe, ofs, nv)
+    ""
+}
+
+//=============================================================================
+// impulse
+//=============================================================================
+
+/// `impulse <n>`: 0..255 sets the player's v.impulse while alive
+/// (deadflag == 0); QC's PlayerPreThink/ImpulseCommands consumes it on the
+/// next Game.step. Missing/out-of-range/dead -> silent no-op.
+priv fn console_impulse(mut g: Game, toks: Vec<str>) -> str {
+    if toks.len() < 2 {
+        return ""
+    }
+    let n = console_atoi(toks[1].clone())
+    if n < 0 || n > 255 {
+        return ""
+    }
+    let pe = PLAYER_EDICT
+    let df = bq_ef(g.vm, pe, g.srv.fields.deadflag)
+    if df != 0.0 {
+        return ""
+    }
+    bq_esf(mut g.vm, pe, g.srv.fields.impulse, n.to_f32())
+    ""
+}
+
+//=============================================================================
+// Game.console_command — frozen engine entry point
+//=============================================================================
+
+/// Run one trimmed console line. Returns the text to print ("" = handled
+/// silently). Unknown command -> "unknown command: <first token>". Engine
+/// commands (map/restart/quit/fullscreen/save/load/changelevel/...) are NOT
+/// handled here; the engine strips them before calling.
+pub fn Game.console_command(mut g: Game, cmd: str) -> str {
+    let toks = console_tokens(cmd)
+    if toks.len() == 0 {
+        return ""
+    }
+    let name = console_lower(toks[0].clone())
+    if name == "god" {
+        if g.srv.cvars.deathmatch != 0.0 {
+            return ""
+        }
+        return console_toggle_flag(mut g, g.srv.fields.flags, q1fs.FL_GODMODE, "godmode ON", "godmode OFF")
+    }
+    if name == "notarget" {
+        if g.srv.cvars.deathmatch != 0.0 {
+            return ""
+        }
+        return console_toggle_flag(mut g, g.srv.fields.flags, q1fs.FL_NOTARGET, "notarget ON", "notarget OFF")
+    }
+    if name == "noclip" {
+        if g.srv.cvars.deathmatch != 0.0 {
+            return ""
+        }
+        return console_noclip(mut g)
+    }
+    if name == "kill" {
+        return console_kill(mut g)
+    }
+    if name == "give" {
+        if g.srv.cvars.deathmatch != 0.0 {
+            return ""
+        }
+        return console_give(mut g, toks)
+    }
+    if name == "impulse" {
+        return console_impulse(mut g, toks)
+    }
+    let msg = "unknown command: "
+    msg.push(toks[0].clone())
+    msg
+}
