@@ -46,6 +46,51 @@ pub struct SoundEvent {
     pub ent: u32
 }
 
+/// Temp-entity kinds decoded from `SVC_TEMPENTITY` + `TE_*` ids (protocol.h).
+/// The TE ids map to these as: Spike 0, SuperSpike 1, Gunshot 2, Explosion 3,
+/// Tarexplosion 4, Lightning 5/6/9 (TE_LIGHTNING1/2/3), WizSpike 7,
+/// KnightSpike 8, LavaSplash 10, Teleport 11, Blood 12.
+@derive(Copy, Eq)
+pub enum TempEffect {
+    Spike
+    SuperSpike
+    Explosion
+    Tarexplosion
+    Lightning
+    WizSpike
+    KnightSpike
+    LavaSplash
+    Teleport
+    Blood
+    Gunshot
+}
+
+/// One decoded `SVC_TEMPENTITY` message (TE_* argument shapes from
+/// cl_parse.c / cl_tent.c). `origin` is the position (TE_LIGHTNING*: beam
+/// start); `origin2` is the beam end for Lightning and zero otherwise.
+/// `count` is the TE_GUNSHOT/TE_BLOOD count byte when the progs writes one
+/// (the shipped id1 progs.dat writes 3 coords only -> 0); `frame` holds the
+/// second byte of a two-byte variant (0 for every decoded effect here).
+@derive(Copy)
+pub struct TempEnt {
+    pub effect: TempEffect
+    pub origin: [f32; 3]
+    pub origin2: [f32; 3]
+    pub count: u8
+    pub frame: u8
+}
+
+/// One `PF_particle` (`SV_StartParticle`) event, i.e. the QC `particle(origin,
+/// dir, color, count)` builtin. `color` is the palette index byte and `count`
+/// the particle count byte as C truncates them.
+@derive(Copy)
+pub struct Particle {
+    pub origin: [f32; 3]
+    pub dir: [f32; 3]
+    pub color: u8
+    pub count: u8
+}
+
 pub struct Snapshot {
     pub entities: Vec<RenderEntity>
     pub view: ViewState
@@ -58,6 +103,10 @@ pub struct Snapshot {
     pub armor: f32
     pub items: f32
     pub weaponframe: f32
+    /// Player horizontal speed `sqrt(velocity.x^2 + velocity.y^2)`.
+    pub speed: f32
+    /// `flags & FL_ONGROUND != 0`.
+    pub onground: bool
 }
 
 pub fn ViewState.zero() -> ViewState {
@@ -87,5 +136,7 @@ pub fn Snapshot.empty() -> Snapshot {
         armor: 0.0
         items: 0.0
         weaponframe: 0.0
+        speed: 0.0
+        onground: false
     }
 }

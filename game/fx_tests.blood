@@ -1,0 +1,591 @@
+// fx_tests.blood — Wave 5 tests: temp entities (SVC_TEMPENTITY decode from
+// Write* plus real gameplay), particles (PF_particle), snapshot speed /
+// onground, and save/load bytes roundtrip.
+
+namespace bqgame
+
+priv fn fx_eff_is(e: TempEffect, want: TempEffect) -> bool {
+    match e {
+        .Spike => match want { .Spike => true, _ => false },
+        .SuperSpike => match want { .SuperSpike => true, _ => false },
+        .Explosion => match want { .Explosion => true, _ => false },
+        .Tarexplosion => match want { .Tarexplosion => true, _ => false },
+        .Lightning => match want { .Lightning => true, _ => false },
+        .WizSpike => match want { .WizSpike => true, _ => false },
+        .KnightSpike => match want { .KnightSpike => true, _ => false },
+        .LavaSplash => match want { .LavaSplash => true, _ => false },
+        .Teleport => match want { .Teleport => true, _ => false },
+        .Blood => match want { .Blood => true, _ => false },
+        .Gunshot => match want { .Gunshot => true, _ => false },
+    }
+}
+
+priv fn fx_near(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn fx_vec_near(a: [f32; 3], b: [f32; 3], eps: f32) -> bool {
+    fx_near(a[0], b[0], eps) && fx_near(a[1], b[1], eps) && fx_near(a[2], b[2], eps)
+}
+
+priv fn fx_write(mut s: Server, dest: u64, kind: u64, num: f32) {
+    s.write_message(dest, kind, num, "")
+}
+
+priv fn fx_write_str(mut s: Server, dest: u64, text: str) {
+    s.write_message(dest, q1qc.WRITE_STRING, 0.0, text)
+}
+
+/// Write SVC_TEMPENTITY + TE id + 3 coords to `dest`.
+priv fn fx_te3(mut s: Server, dest: u64, te: f32, x: f32, y: f32, z: f32) {
+    fx_write(mut s, dest, q1qc.WRITE_BYTE, 23.0)
+    fx_write(mut s, dest, q1qc.WRITE_BYTE, te)
+    fx_write(mut s, dest, q1qc.WRITE_COORD, x)
+    fx_write(mut s, dest, q1qc.WRITE_COORD, y)
+    fx_write(mut s, dest, q1qc.WRITE_COORD, z)
+}
+
+priv fn fx_count_fx(s: Server, needle: str) -> u64 {
+    let c = 0u64
+    let i = 0u64
+    while i < s.fx.len() {
+        if s.fx[i].contains(needle) {
+            c += 1
+        }
+        i += 1
+    }
+    c
+}
+
+//=============================================================================
+// Particles: PF_particle builtin from QC (SpawnBlood) + real hitscan blood
+//=============================================================================
+
+test "bq fx particles: SpawnBlood QC particle and real hitscan blood" {
+    provide { std.sys.Host } {
+        let maybe = t_bq_p_id1()?
+        let .Some(dir) = maybe else {
+            return
+        }
+        let game = load_game(dir, "e1m1")?
+        let idle = t_bq_play_cmd(0.0, 0.0, 0.0, 0, 0, 90.0)
+        let f = 0u64
+        while f < 5 {
+            game.step(1.0 / 30.0, idle)
+            f += 1
+        }
+        assert game.srv.particles.len() == 0
+
+        // Direct QC path: SpawnBlood(org, 15) calls the particle() builtin.
+        let fb = game.vm.progs.function_index("SpawnBlood")
+        match fb {
+            .Some(fi) => {
+                let _ = game.vm.execute(mut game.srv, fi, PLAYER_EDICT, 0, [q1qc.QcValue.Vector(q1qc.vec3(480.0, -352.0, 88.0)), q1qc.QcValue.Float(15.0)])?
+            }
+            .None => assert false
+        }
+        assert game.srv.particles.len() >= 1
+        let p0 = game.srv.particles[0]
+        std.sys.Stdio.eprintln("spawnblood particle: origin=(${p0.origin[0]},${p0.origin[1]},${p0.origin[2]}) dir=(${p0.dir[0]},${p0.dir[1]},${p0.dir[2]}) color=${p0.color} count=${p0.count} stats=${game.srv.stats.particle_requests}")
+        assert fx_vec_near(p0.origin, [480.0, -352.0, 88.0], 0.01)
+        assert p0.color == 73
+
+        // Real gameplay: shotgun a monster -> TraceAttack -> SpawnBlood ->
+        // particle() for every pellet that hits flesh.
+        let pick = t_bq_pick_monster_spot(mut game, 104.0, false)
+        let mon = pick.0
+        let yaw = pick.1
+        assert mon != 0
+        let attack = t_bq_play_cmd(0.0, 0.0, 0.0, 1, 0, yaw)
+        let total = 0u64
+        let first = Particle { origin: [0.0, 0.0, 0.0], dir: [0.0, 0.0, 0.0], color: 0, count: 0 }
+        let got_first = false
+        let frames = 0u64
+        while frames < 45 {
+            game.step(1.0 / 30.0, attack)
+            frames += 1
+            let j = 0u64
+            while j < game.srv.particles.len() {
+                let p = game.srv.particles[j]
+                total += 1
+                if !got_first {
+                    first = p
+                    got_first = true
+                }
+                j += 1
+            }
+        }
+        std.sys.Stdio.eprintln("hitscan particles: total=${total} first=(${first.origin[0]},${first.origin[1]},${first.origin[2]}) color=${first.color} count=${first.count} mon=${mon} qcerr=${game.srv.stats.qc_errors}")
+        assert total > 0
+        assert first.color == 73
+        assert !game.srv.faulted
+    }
+}
+
+//=============================================================================
+// Temp entities: decoder (synthetic Write* sequences) + real gameplay
+//=============================================================================
+
+test "bq fx tempents decoder: every TE_* shape and other SVC handling" {
+    provide { std.sys.Host } {
+        let maybe = t_bq_p_id1()?
+        let .Some(dir) = maybe else {
+            return
+        }
+        let game = load_game(dir, "e1m1")?
+        let idle = t_bq_play_cmd(0.0, 0.0, 0.0, 0, 0, 90.0)
+        let f = 0u64
+        while f < 3 {
+            game.step(1.0 / 30.0, idle)
+            f += 1
+        }
+        assert game.srv.tempents.len() == 0
+
+        // Every 3-coord TE.
+        let ids: [f32; 9] = [0.0, 1.0, 2.0, 3.0, 4.0, 7.0, 8.0, 10.0, 11.0]
+        let wants: [TempEffect; 9] = [
+            TempEffect.Spike, TempEffect.SuperSpike, TempEffect.Gunshot,
+            TempEffect.Explosion, TempEffect.Tarexplosion, TempEffect.WizSpike,
+            TempEffect.KnightSpike, TempEffect.LavaSplash, TempEffect.Teleport,
+        ]
+        let k = 0u64
+        while k < 9 {
+            let x = 10.0 + k.to_f32() * 8.0
+            fx_te3(mut game.srv, 0, ids[k], x, 200.0, 300.0)
+            assert game.srv.tempents.len() == k + 1
+            let t = game.srv.tempents[k]
+            assert fx_eff_is(t.effect, wants[k])
+            assert fx_vec_near(t.origin, [x, 200.0, 300.0], 0.01)
+            assert fx_vec_near(t.origin2, [0.0, 0.0, 0.0], 0.0001)
+            assert t.frame == 0
+            // Gunshot defaults count to 1 (shipped progs writes 3 coords, no
+            // count byte); the others leave count 0.
+            if ids[k] == 2.0 {
+                assert t.count == 1
+            } else {
+                assert t.count == 0
+            }
+            k += 1
+        }
+
+        // TE_LIGHTNING2 (6): entity short + start coords + end coords.
+        fx_write(mut game.srv, 0, q1qc.WRITE_BYTE, 23.0)
+        fx_write(mut game.srv, 0, q1qc.WRITE_BYTE, 6.0)
+        fx_write(mut game.srv, 0, q1qc.WRITE_SHORT, 7.0)
+        fx_write(mut game.srv, 0, q1qc.WRITE_COORD, 16.0)
+        fx_write(mut game.srv, 0, q1qc.WRITE_COORD, -32.0)
+        fx_write(mut game.srv, 0, q1qc.WRITE_COORD, 48.0)
+        fx_write(mut game.srv, 0, q1qc.WRITE_COORD, 64.0)
+        fx_write(mut game.srv, 0, q1qc.WRITE_COORD, 80.0)
+        fx_write(mut game.srv, 0, q1qc.WRITE_COORD, 96.0)
+        assert game.srv.tempents.len() == 10
+        let lt = game.srv.tempents[9]
+        assert fx_eff_is(lt.effect, TempEffect.Lightning)
+        assert fx_vec_near(lt.origin, [16.0, -32.0, 48.0], 0.01)
+        assert fx_vec_near(lt.origin2, [64.0, 80.0, 96.0], 0.01)
+
+        // TE_BLOOD (12, QW shape): count byte + coords.
+        fx_write(mut game.srv, 0, q1qc.WRITE_BYTE, 23.0)
+        fx_write(mut game.srv, 0, q1qc.WRITE_BYTE, 12.0)
+        fx_write(mut game.srv, 0, q1qc.WRITE_BYTE, 2.0)
+        fx_write(mut game.srv, 0, q1qc.WRITE_COORD, 5.0)
+        fx_write(mut game.srv, 0, q1qc.WRITE_COORD, 6.0)
+        fx_write(mut game.srv, 0, q1qc.WRITE_COORD, 7.0)
+        assert game.srv.tempents.len() == 11
+        let bt = game.srv.tempents[10]
+        assert fx_eff_is(bt.effect, TempEffect.Blood)
+        assert bt.count == 2
+        assert fx_vec_near(bt.origin, [5.0, 6.0, 7.0], 0.01)
+
+        // TE_LIGHTNINGBLOOD (13) is consumed (3 coords) and ignored.
+        fx_te3(mut game.srv, 0, 13.0, 1.0, 2.0, 3.0)
+        assert game.srv.tempents.len() == 11
+        assert fx_count_fx(game.srv, "write: te 13 ignored") == 1
+
+        // An unknown TE id drops the rest of that dest's stream, logged once.
+        fx_write(mut game.srv, 1, q1qc.WRITE_BYTE, 23.0)
+        fx_write(mut game.srv, 1, q1qc.WRITE_BYTE, 99.0)
+        fx_write(mut game.srv, 1, q1qc.WRITE_BYTE, 23.0)
+        fx_write(mut game.srv, 1, q1qc.WRITE_BYTE, 3.0)
+        fx_write(mut game.srv, 1, q1qc.WRITE_COORD, 1.0)
+        fx_write(mut game.srv, 1, q1qc.WRITE_COORD, 1.0)
+        fx_write(mut game.srv, 1, q1qc.WRITE_COORD, 1.0)
+        assert game.srv.tempents.len() == 11
+        assert fx_count_fx(game.srv, "write: te 99 ignored") == 1
+
+        // Other SVC_* records: SVC_KILLEDMONSTER (27, 0 args) and
+        // SVC_FINALE (31, string) are consumed/logged once, and decoding
+        // resynchronises for the TE that follows.
+        fx_write(mut game.srv, 0, q1qc.WRITE_BYTE, 27.0)
+        fx_write(mut game.srv, 0, q1qc.WRITE_BYTE, 31.0)
+        fx_write_str(mut game.srv, 0, "the end")
+        fx_te3(mut game.srv, 0, 3.0, 9.0, 8.0, 7.0)
+        assert game.srv.tempents.len() == 12
+        let et = game.srv.tempents[11]
+        assert fx_eff_is(et.effect, TempEffect.Explosion)
+        assert fx_vec_near(et.origin, [9.0, 8.0, 7.0], 0.01)
+        assert fx_count_fx(game.srv, "write: svc 27 ignored") == 1
+        assert fx_count_fx(game.srv, "write: svc 31 ignored") == 1
+        // Writing another svc 27 does not log a second time.
+        fx_write(mut game.srv, 0, q1qc.WRITE_BYTE, 27.0)
+        assert fx_count_fx(game.srv, "write: svc 27 ignored") == 1
+
+        // Unknown SVC byte: logged once, rest of that stream dropped.
+        fx_write(mut game.srv, 2, q1qc.WRITE_BYTE, 250.0)
+        fx_write(mut game.srv, 2, q1qc.WRITE_BYTE, 23.0)
+        fx_write(mut game.srv, 2, q1qc.WRITE_BYTE, 3.0)
+        fx_write(mut game.srv, 2, q1qc.WRITE_COORD, 1.0)
+        fx_write(mut game.srv, 2, q1qc.WRITE_COORD, 1.0)
+        fx_write(mut game.srv, 2, q1qc.WRITE_COORD, 1.0)
+        assert game.srv.tempents.len() == 12
+        assert fx_count_fx(game.srv, "write: svc 250 ignored") == 1
+
+        // Per-frame lifetime: Game.step clears tempents, particles and the
+        // write buffers at the START of the step.
+        game.step(1.0 / 30.0, idle)
+        assert game.srv.tempents.len() == 0
+        assert game.srv.particles.len() == 0
+        let bi = 0u64
+        while bi < game.srv.msg_bufs.len() {
+            assert game.srv.msg_bufs[bi].len() == 0
+            bi += 1
+        }
+        // A TE written after the step decodes again on a clean buffer.
+        fx_te3(mut game.srv, 0, 4.0, 3.0, 2.0, 1.0)
+        assert game.srv.tempents.len() == 1
+        assert fx_eff_is(game.srv.tempents[0].effect, TempEffect.Tarexplosion)
+        std.sys.Stdio.eprintln("tempent decoder: 11 TE kinds decoded, lightning start/end + blood count, te13/te99/svc27/svc31/svc250 logged once, step clears")
+    }
+}
+
+test "bq fx tempents real: shotgun wall gives TE_GUNSHOT, spawn_tfog gives TE_TELEPORT" {
+    provide { std.sys.Host } {
+        let maybe = t_bq_p_id1()?
+        let .Some(dir) = maybe else {
+            return
+        }
+        let game = load_game(dir, "e1m1")?
+        let idle = t_bq_play_cmd(0.0, 0.0, 0.0, 0, 0, 90.0)
+        let f = 0u64
+        while f < 5 {
+            game.step(1.0 / 30.0, idle)
+            f += 1
+        }
+        // Watch every frame while holding attack: shotgun pellets -> TraceAttack
+        // -> WriteByte(SVC_TEMPENTITY, TE_GUNSHOT) + 3 coords on the wall.
+        let attack = t_bq_play_cmd(0.0, 0.0, 0.0, 1, 0, 90.0)
+        let total = 0u64
+        let guns = 0u64
+        let others = 0u64
+        let first = TempEnt { effect: TempEffect.Spike, origin: [0.0, 0.0, 0.0], origin2: [0.0, 0.0, 0.0], count: 0, frame: 0 }
+        let got_first = false
+        let frames = 0u64
+        while frames < 40 {
+            game.step(1.0 / 30.0, attack)
+            frames += 1
+            let j = 0u64
+            while j < game.srv.tempents.len() {
+                let te = game.srv.tempents[j]
+                total += 1
+                if fx_eff_is(te.effect, TempEffect.Gunshot) {
+                    guns += 1
+                    if !got_first {
+                        first = te
+                        got_first = true
+                    }
+                } else {
+                    others += 1
+                }
+                j += 1
+            }
+        }
+        let writes_te = fx_count_fx(game.srv, "write: dest=0 kind=0 num=23.0")
+        std.sys.Stdio.eprintln("real tempents: total=${total} gunshot=${guns} others=${others} first_origin=(${first.origin[0]},${first.origin[1]},${first.origin[2]}) count=${first.count} frame=${first.frame} te23_writes=${writes_te} qcerr=${game.srv.stats.qc_errors}")
+        assert guns > 0
+        assert fx_vec_near(first.origin2, [0.0, 0.0, 0.0], 0.0001)
+        assert first.count == 1 && first.frame == 0
+        assert !fx_vec_near(first.origin, [0.0, 0.0, 0.0], 0.001)
+        assert !game.srv.faulted
+
+        // Real QC function spawn_tfog(org) (called by teleport/trigger code)
+        // writes SVC_TEMPENTITY + TE_TELEPORT + the org coords.
+        let before = game.srv.tempents.len()
+        let ft = game.vm.progs.function_index("spawn_tfog")
+        match ft {
+            .Some(fi) => {
+                let _ = game.vm.execute(mut game.srv, fi, PLAYER_EDICT, 0, [q1qc.QcValue.Vector(q1qc.vec3(112.0, 224.0, 336.0))])?
+            }
+            .None => assert false
+        }
+        assert game.srv.tempents.len() == before + 1
+        let tp = game.srv.tempents[before]
+        assert fx_eff_is(tp.effect, TempEffect.Teleport)
+        assert fx_vec_near(tp.origin, [112.0, 224.0, 336.0], 0.01)
+        std.sys.Stdio.eprintln("spawn_tfog tempent: teleport origin=(${tp.origin[0]},${tp.origin[1]},${tp.origin[2]})")
+    }
+}
+
+//=============================================================================
+// Snapshot: speed + onground
+//=============================================================================
+
+test "bq fx snapshot: speed and onground while idle, walking and jumping" {
+    provide { std.sys.Host } {
+        let maybe = t_bq_p_id1()?
+        let .Some(dir) = maybe else {
+            return
+        }
+        let game = load_game(dir, "e1m1")?
+        let idle = t_bq_play_cmd(0.0, 0.0, 0.0, 0, 0, 90.0)
+        let f = 0u64
+        while f < 5 {
+            game.step(1.0 / 30.0, idle)
+            f += 1
+        }
+        let snap = Snapshot.empty()
+        game.fill_snapshot(mut snap)
+        std.sys.Stdio.eprintln("snapshot idle: speed=${snap.speed} onground=${snap.onground}")
+        assert snap.speed == 0.0
+        assert snap.onground
+
+        // Walk forward: speed rises, still on ground.
+        let walk = t_bq_play_cmd(200.0, 0.0, 0.0, 0, 0, 90.0)
+        let max_speed = 0.0f32
+        let air_walk = 0u64
+        let wf = 0u64
+        while wf < 30 {
+            game.step(1.0 / 30.0, walk)
+            wf += 1
+            game.fill_snapshot(mut snap)
+            if snap.speed > max_speed {
+                max_speed = snap.speed
+            }
+            if !snap.onground {
+                air_walk += 1
+            }
+        }
+        // Snapshot speed must equal the player's horizontal velocity length.
+        let vel = bq_ev(game.vm, PLAYER_EDICT, game.srv.fields.velocity)
+        let want_speed = std.f32.sqrt(vel[0] * vel[0] + vel[1] * vel[1])
+        std.sys.Stdio.eprintln("snapshot walk: max_speed=${max_speed} end_speed=${snap.speed} want=${want_speed} air_walk=${air_walk}/30 onground=${snap.onground}")
+        assert max_speed > 50.0
+        assert fx_near(snap.speed, want_speed, 0.001)
+        assert air_walk < 15
+
+        // Jump (buttons bit1 = button2): onground goes false while airborne.
+        let jump = t_bq_play_cmd(200.0, 0.0, 0.0, 2, 0, 90.0)
+        let air = 0u64
+        let land = 0u64
+        let seen_air = false
+        let jf = 0u64
+        while jf < 40 {
+            game.step(1.0 / 30.0, jump)
+            jf += 1
+            game.fill_snapshot(mut snap)
+            if !snap.onground {
+                air += 1
+                seen_air = true
+            } else if seen_air {
+                land += 1
+            }
+        }
+        let flags = bq_ei(game.vm, PLAYER_EDICT, game.srv.fields.flags)
+        std.sys.Stdio.eprintln("snapshot jump: air_frames=${air} landed=${land} end_onground=${snap.onground} flags=${flags} speed=${snap.speed}")
+        assert air > 3
+        assert snap.onground
+        // Snapshot onground mirrors the edict flags bit.
+        assert snap.onground == ((flags & 512) != 0)
+    }
+}
+
+//=============================================================================
+// Save / load bytes
+//=============================================================================
+
+priv fn fx_snap_close(a: Snapshot, b: Snapshot, eps: f32) -> bool {
+    if !fx_near(a.time, b.time, eps) { return false }
+    if !fx_near(a.health, b.health, 0.00001) { return false }
+    if !fx_near(a.currentammo, b.currentammo, 0.00001) { return false }
+    if !fx_near(a.weapon, b.weapon, 0.00001) { return false }
+    if !fx_near(a.armor, b.armor, 0.00001) { return false }
+    if !fx_near(a.items, b.items, 0.00001) { return false }
+    if !fx_near(a.weaponframe, b.weaponframe, 0.00001) { return false }
+    if !fx_near(a.speed, b.speed, eps) { return false }
+    if a.onground != b.onground { return false }
+    if !fx_vec_near(a.view.origin, b.view.origin, eps) { return false }
+    if !fx_vec_near(a.view.angles, b.view.angles, eps) { return false }
+    if a.entities.len() != b.entities.len() { return false }
+    let i = 0u64
+    while i < a.entities.len() {
+        let ea = a.entities[i]
+        let eb = b.entities[i]
+        if ea.model != eb.model || ea.frame != eb.frame || ea.skin != eb.skin || ea.effects != eb.effects {
+            return false
+        }
+        if !fx_vec_near(ea.origin, eb.origin, eps) { return false }
+        if !fx_vec_near(ea.angles, eb.angles, eps) { return false }
+        i += 1
+    }
+    true
+}
+
+test "bq save: save_bytes / load_game_saved roundtrip and deterministic resume" {
+    provide { std.sys.Host } {
+        let maybe = t_bq_p_id1()?
+        let .Some(dir) = maybe else {
+            return
+        }
+        let game = load_game(dir, "e1m1")?
+        let idle = t_bq_play_cmd(0.0, 0.0, 0.0, 0, 0, 90.0)
+        let f = 0u64
+        while f < 5 {
+            game.step(1.0 / 30.0, idle)
+            f += 1
+        }
+        // Play 30 frames of walking so the saved state is not a boot state.
+        let walk = t_bq_play_cmd(200.0, 0.0, 0.0, 0, 0, 90.0)
+        let w = 0u64
+        while w < 30 {
+            game.step(1.0 / 30.0, walk)
+            w += 1
+        }
+        let snap0 = Snapshot.empty()
+        game.fill_snapshot(mut snap0)
+        let porg = t_bq_porg(game.vm, game.srv)
+        let phealth = bq_ef(game.vm, PLAYER_EDICT, game.srv.fields.health)
+        let pammo = bq_ef(game.vm, PLAYER_EDICT, game.srv.fields.currentammo)
+        let ptime = game.srv.time
+        let ned = game.vm.num_edicts
+        let mon = t_bq_find_class(game.vm, game.srv, "monster_army")
+        assert mon != 0
+        let mon_org = bq_ev(game.vm, mon, game.srv.fields.origin)
+        let mon_frame = bq_ef(game.vm, mon, game.srv.fields.frame)
+        let mon_hp = bq_ef(game.vm, mon, game.srv.fields.health)
+        let models0 = game.srv.model_precache.len()
+        let sounds0 = game.srv.sound_precache.len()
+
+        let bytes = game.save_bytes()
+        std.sys.Stdio.eprintln("save: bytes=${bytes.len()} time=${ptime} origin=(${porg[0]},${porg[1]},${porg[2]}) edicts=${ned} mon=${mon} mon_org=(${mon_org[0]},${mon_org[1]},${mon_org[2]}) mon_frame=${mon_frame}")
+
+        // Keep playing the original 30 more frames (state moves on).
+        let g = 0u64
+        while g < 30 {
+            game.step(1.0 / 30.0, walk)
+            g += 1
+        }
+        let snapA = Snapshot.empty()
+        game.fill_snapshot(mut snapA)
+        let a_org = t_bq_porg(game.vm, game.srv)
+        let a_time = game.srv.time
+        assert !fx_vec_near(a_org, porg, 1.0)
+
+        // Load the save into a fresh Game.
+        let game2 = load_game_saved(dir, "e1m1", 1, bytes.view_of())?
+        let snapB0 = Snapshot.empty()
+        game2.fill_snapshot(mut snapB0)
+        let b_org = t_bq_porg(game2.vm, game2.srv)
+        let bmon_org = bq_ev(game2.vm, mon, game2.srv.fields.origin)
+        let bmon_frame = bq_ef(game2.vm, mon, game2.srv.fields.frame)
+        let bmon_hp = bq_ef(game2.vm, mon, game2.srv.fields.health)
+        std.sys.Stdio.eprintln("load: origin=(${b_org[0]},${b_org[1]},${b_org[2]}) time=${game2.srv.time} edicts=${game2.vm.num_edicts} mon_org=(${bmon_org[0]},${bmon_org[1]},${bmon_org[2]}) mon_frame=${bmon_frame} snap_eq=${fx_snap_close(snapB0, snap0, 0.0001)}")
+        assert fx_vec_near(b_org, porg, 0.0001)
+        assert fx_near(game2.srv.time, ptime, 0.0001)
+        assert game2.vm.num_edicts == ned
+        assert fx_near(bq_ef(game2.vm, PLAYER_EDICT, game2.srv.fields.health), phealth, 0.0001)
+        assert fx_near(bq_ef(game2.vm, PLAYER_EDICT, game2.srv.fields.currentammo), pammo, 0.0001)
+        assert game2.srv.model_precache.len() == models0
+        assert game2.srv.sound_precache.len() == sounds0
+        assert fx_vec_near(bmon_org, mon_org, 0.0001)
+        assert fx_near(bmon_frame, mon_frame, 0.001)
+        assert fx_near(bmon_hp, mon_hp, 0.001)
+        assert fx_snap_close(snapB0, snap0, 0.0001)
+        assert game2.srv.state is .Active
+        assert game2.vm.state_active
+
+        // Playing the loaded game 30 frames with the same cmd must match the
+        // original's 30-frame continuation exactly (globals, edicts, rng,
+        // freetimes all restored).
+        let h = 0u64
+        while h < 30 {
+            game2.step(1.0 / 30.0, walk)
+            h += 1
+        }
+        let snapB1 = Snapshot.empty()
+        game2.fill_snapshot(mut snapB1)
+        let b1_org = t_bq_porg(game2.vm, game2.srv)
+        std.sys.Stdio.eprintln("resume: A=(${a_org[0]},${a_org[1]},${a_org[2]}) t=${a_time} B=(${b1_org[0]},${b1_org[1]},${b1_org[2]}) t=${game2.srv.time} snap_eq=${fx_snap_close(snapB1, snapA, 0.0001)} entities=${snapB1.entities.len()}")
+        assert fx_near(game2.srv.time, a_time, 0.0001)
+        assert fx_vec_near(b1_org, a_org, 0.0001)
+        assert fx_snap_close(snapB1, snapA, 0.0001)
+
+        // Save at skill 0 too, and check the validation errors.
+        let g0 = load_game_skill(dir, "e1m1", 0)?
+        let z = 0u64
+        while z < 10 {
+            g0.step(1.0 / 30.0, idle)
+            z += 1
+        }
+        let snap00 = Snapshot.empty()
+        g0.fill_snapshot(mut snap00)
+        let bytes0 = g0.save_bytes()
+        let g0b = load_game_saved(dir, "e1m1", 0, bytes0.view_of())?
+        let snap00b = Snapshot.empty()
+        g0b.fill_snapshot(mut snap00b)
+        assert g0b.srv.current_skill == 0
+        assert g0b.vm.num_edicts == g0.vm.num_edicts
+        assert fx_snap_close(snap00b, snap00, 0.0001)
+
+        let badbytes = bytes0.clone()
+        badbytes.put_u32_le(0, 0)
+        let bad_magic = try {
+            let _ = parse_save(badbytes.view_of())?
+            false
+        } catch {
+            e => match e {
+                .BadMagic => true,
+                _ => false,
+            }
+        }
+        assert bad_magic
+        let tiny_err = try {
+            let _ = parse_save(bytes0.view_of()[0..4])?
+            false
+        } catch {
+            e => match e {
+                .Truncated => true,
+                _ => false,
+            }
+        }
+        assert tiny_err
+        let short_is_err = try {
+            let _ = parse_save(bytes.view_of()[0..12])?
+            false
+        } catch {
+            e => match e {
+                .Truncated => true,
+                _ => false,
+            }
+        }
+        assert short_is_err
+        // Wrong skill (save is skill 0, boot skill 2 -> effective 2).
+        let s_kind = try {
+            let _ = load_game_saved(dir, "e1m1", 2, bytes0.view_of())?
+            "ok"
+        } catch {
+            SaveError.SkillMismatch => "SkillMismatch",
+            e => fail e,
+        }
+        assert s_kind == "SkillMismatch"
+        // Wrong map.
+        let m_kind = try {
+            let _ = load_game_saved(dir, "e1m2", 0, bytes0.view_of())?
+            "ok"
+        } catch {
+            SaveError.MapMismatch => "MapMismatch",
+            e => fail e,
+        }
+        assert m_kind == "MapMismatch"
+        std.sys.Stdio.eprintln("save errors: skill=${s_kind} map=${m_kind}")
+        std.sys.Stdio.eprintln("save/load: roundtrip ok skill0=${bytes0.len()}B skill1=${bytes.len()}B; badmagic/short/skill-mismatch/map-mismatch rejected")
+    }
+}

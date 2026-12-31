@@ -222,6 +222,21 @@ pub struct Server {
     pub unresolved_sounds: Vec<u64> = Vec.new<u64>()
     /// Names already logged as "sound: no precache" (log once).
     pub missing_sounds_logged: Vec<str> = Vec.new<str>()
+    /// Decoded SVC_TEMPENTITY events for this frame; cleared at the START of
+    /// Game.step and read by the engine after step (boot-time events stay
+    /// until the first step clears them, like `sounds`).
+    pub tempents: Vec<TempEnt> = Vec.new<TempEnt>()
+    /// PF_particle events for this frame; same lifetime as `tempents`.
+    pub particles: Vec<Particle> = Vec.new<Particle>()
+    /// Per-destination Write* byte streams (index = MSG_BROADCAST..MSG_INIT,
+    /// 0..3) used to decode SVC_TEMPENTITY messages out of the WriteByte ..
+    /// WriteCoord calls. Cleared at the START of Game.step.
+    pub msg_bufs: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    /// Next byte to decode in each msg_bufs stream (parallel to msg_bufs).
+    pub msg_pos: Vec<u64> = Vec.new<u64>()
+    /// SVC/TE ids already logged as unknown (log once).
+    pub unknown_svc_logged: Vec<u8> = Vec.new<u8>()
+    pub unknown_te_logged: Vec<u8> = Vec.new<u8>()
     /// Level name (e.g. "e1m1"), the global `mapname`.
     pub map_name: str
     /// "maps/<name>.bsp", model_precache[0].
@@ -467,6 +482,335 @@ priv fn bq_log_missing_sound(mut h: Server, sample: str) {
     }
 }
 
+//=============================================================================
+// Write* message buffering + SVC_TEMPENTITY decoding
+//
+// QuakeC emits temp entities by WriteByte(MSG_*, SVC_TEMPENTITY=23),
+// WriteByte(MSG_*, TE_*), WriteCoord/WriteEntity/WriteByte args, then
+// multicast(). `write_message` (HostOps) used to only log those writes; now
+// each write is encoded into a per-destination byte stream (MSG_BROADCAST=0,
+// MSG_ONE=1, MSG_ALL=2, MSG_INIT=3) and decoded into `Server.tempents` as
+// soon as a complete SVC_TEMPENTITY record is present. Other SVC_* records
+// are consumed (known argument shapes) and logged once per type.
+//
+// The shipped id1 progs.dat writes the WinQuake TE shapes:
+//   TE_SPIKE/SUPERSPIKE/GUNSHOT/EXPLOSION/TAREXPLOSION/WIZSPIKE/
+//   KNIGHTSPIKE/LAVASPLASH/TELEPORT : 3 coords (6 bytes)
+//   TE_LIGHTNING1/2/3               : entity short + start coords + end coords
+//   TE_BLOOD (12, QW shape)         : count byte + 3 coords
+//   TE_LIGHTNINGBLOOD (13)          : 3 coords (consumed, no enum value, ignored)
+//=============================================================================
+
+pub const SVC_TEMPENTITY: u8 = 23
+pub const TE_SPIKE: u8 = 0
+pub const TE_SUPERSPIKE: u8 = 1
+pub const TE_GUNSHOT: u8 = 2
+pub const TE_EXPLOSION: u8 = 3
+pub const TE_TAREXPLOSION: u8 = 4
+pub const TE_LIGHTNING1: u8 = 5
+pub const TE_LIGHTNING2: u8 = 6
+pub const TE_WIZSPIKE: u8 = 7
+pub const TE_KNIGHTSPIKE: u8 = 8
+pub const TE_LIGHTNING3: u8 = 9
+pub const TE_LAVASPLASH: u8 = 10
+pub const TE_TELEPORT: u8 = 11
+pub const TE_BLOOD: u8 = 12
+pub const TE_LIGHTNINGBLOOD: u8 = 13
+
+/// Euclidean byte of an integer: (x mod 256) in 0..255 (C's `x & 0xff`).
+priv fn bq_byte_of(x: i64) -> u8 {
+    let r = x % 256
+    let p = if r < 0 { r + 256 } else { r }
+    p.to_u8()
+}
+
+priv fn Server.msg_put(mut s: Server, dest: u64, b: u8) {
+    while s.msg_bufs.len() < 4 {
+        s.msg_bufs.push(Vec.new<u8>())
+        s.msg_pos.push(0)
+    }
+    let d = if dest < 4 { dest } else { 0 }
+    s.msg_bufs[d].push(b)
+}
+
+/// MSG_WriteShort: little-endian 16-bit two's complement.
+priv fn Server.msg_put_i16(mut s: Server, dest: u64, v: i64) {
+    let lo = bq_byte_of(v).to_u32().to_i64()
+    let hi = (v - lo) / 256
+    s.msg_put(dest, bq_byte_of(v))
+    s.msg_put(dest, bq_byte_of(hi))
+}
+
+/// Encode one Write* call into the per-dest stream (common.c MSG_Write*).
+pub fn bq_msg_append(mut s: Server, dest: u64, kind: u64, num: f32, text: str) {
+    let d = if dest < 4 { dest } else { 0 }
+    if kind == q1qc.WRITE_BYTE || kind == q1qc.WRITE_CHAR {
+        s.msg_put(d, bq_byte_of(num.to_i32_sat().to_i64()))
+    } else if kind == q1qc.WRITE_SHORT {
+        s.msg_put_i16(d, num.to_i32_sat().to_i64())
+    } else if kind == q1qc.WRITE_LONG {
+        let v = num.to_i32_sat().to_i64()
+        let b0 = bq_byte_of(v).to_u32().to_i64()
+        let v1 = (v - b0) / 256
+        let b1 = bq_byte_of(v1).to_u32().to_i64()
+        let v2 = (v1 - b1) / 256
+        let b2 = bq_byte_of(v2).to_u32().to_i64()
+        let v3 = (v2 - b2) / 256
+        s.msg_put(d, bq_byte_of(v))
+        s.msg_put(d, bq_byte_of(v1))
+        s.msg_put(d, bq_byte_of(v2))
+        s.msg_put(d, bq_byte_of(v3))
+    } else if kind == q1qc.WRITE_COORD {
+        // (int)(f * 8) as little-endian short.
+        s.msg_put_i16(d, (num * 8.0).to_i32_sat().to_i64())
+    } else if kind == q1qc.WRITE_ANGLE {
+        // ((int)f * 256 / 360) & 255
+        let q = num.to_i32_sat().to_i64()
+        s.msg_put(d, bq_byte_of(q * 256 / 360))
+    } else if kind == q1qc.WRITE_STRING {
+        let n = text.len()
+        let i = 0u64
+        while i < n {
+            s.msg_put(d, text.byte(i))
+            i += 1
+        }
+        s.msg_put(d, 0)
+    } else if kind == q1qc.WRITE_ENTITY {
+        s.msg_put_i16(d, num.to_i32_sat().to_i64())
+    }
+}
+
+/// Drop all per-destination write buffers (start of Game.step / after load).
+pub fn bq_clear_msgs(mut s: Server) {
+    let i = 0u64
+    while i < s.msg_bufs.len() {
+        s.msg_bufs[i].clear()
+        s.msg_pos[i] = 0
+        i += 1
+    }
+}
+
+priv fn bq_rd_i16_at(buf: Vec<u8>, at: u64) -> i64 {
+    let b0 = buf[at].to_u32().to_i64()
+    let b1 = buf[at + 1].to_u32().to_i64()
+    let raw = b0 + b1 * 256
+    if raw >= 32768 { raw - 65536 } else { raw }
+}
+
+priv fn bq_rd_coord_at(buf: Vec<u8>, at: u64) -> f32 {
+    bq_rd_i16_at(buf, at).to_f32() * 0.125
+}
+
+priv fn bq_log_svc_ignored(mut s: Server, id: u8) {
+    let found = for i in 0..s.unknown_svc_logged.len() {
+        if s.unknown_svc_logged[i] == id {
+            break true
+        }
+    } else {
+        false
+    }
+    if !found {
+        s.unknown_svc_logged.push(id)
+        let line = "write: svc ${id} ignored"
+        s.fx.push(line)
+    }
+}
+
+priv fn bq_log_te_ignored(mut s: Server, id: u8) {
+    let found = for i in 0..s.unknown_te_logged.len() {
+        if s.unknown_te_logged[i] == id {
+            break true
+        }
+    } else {
+        false
+    }
+    if !found {
+        s.unknown_te_logged.push(id)
+        let line = "write: te ${id} ignored"
+        s.fx.push(line)
+    }
+}
+
+/// Fixed argument-byte length of a non-temp-entity SVC record (-1 = a
+/// NUL-terminated string, -2 = unknown: drop the rest of the stream).
+priv fn bq_svc_arglen(id: u8) -> i64 {
+    if id == 0 || id == 1 || id == 2 { return 0 }                    // bad, nop, disconnect
+    if id == 3 { return 5 }                                            // updatestat: byte + long
+    if id == 4 { return 4 }                                            // version: long
+    if id == 5 { return 2 }                                            // setview: short
+    if id == 7 { return 4 }                                            // time: float
+    if id == 8 || id == 9 { return -1 }                                // print, stufftext: string
+    if id == 10 { return 3 }                                           // setangle: angle3
+    if id == 12 || id == 13 { return -2 }                              // lightstyle/updatename: byte+string
+    if id == 14 { return 3 }                                           // updatefrags: byte + short
+    if id == 16 { return 2 }                                           // stopsound: short
+    if id == 17 { return 2 }                                           // updatecolors: byte + byte
+    if id == 19 { return 2 }                                           // damage: armor + blood bytes
+    if id == 24 || id == 25 { return 1 }                               // setpause, signonnum: byte
+    if id == 26 { return -1 }                                          // centerprint: string
+    if id == 27 || id == 28 || id == 30 || id == 33 { return 0 }       // killedmonster, foundsecret, intermission, sellscreen
+    if id == 31 { return -1 }                                          // finale: string
+    if id == 32 { return 2 }                                           // cdtrack: byte + byte
+    -2
+}
+
+/// Decode every complete SVC_TEMPENTITY record in every dest buffer.
+pub fn Server.decode_msgs(mut s: Server) {
+    let d = 0u64
+    while d < s.msg_bufs.len() && d < 4 {
+        s.decode_dest(d)
+        d += 1
+    }
+}
+
+priv fn Server.decode_dest(mut s: Server, d: u64) {
+    loop (pos: u64 = s.msg_pos[d]) {
+        let n = s.msg_bufs[d].len()
+        if pos >= n {
+            s.msg_pos[d] = pos
+            break
+        }
+        let cmd = s.msg_bufs[d][pos]
+        if cmd == SVC_TEMPENTITY {
+            if pos + 1 >= n {
+                s.msg_pos[d] = pos
+                break
+            }
+            let te = s.msg_bufs[d][pos + 1]
+            let is_beam = te == TE_LIGHTNING1 || te == TE_LIGHTNING2 || te == TE_LIGHTNING3
+            let arglen: u64 = 6
+            if is_beam {
+                arglen = 14
+            } else if te == TE_BLOOD {
+                arglen = 7
+            } else if te == TE_LIGHTNINGBLOOD {
+                arglen = 6
+            } else if te > TE_LIGHTNINGBLOOD {
+                // Unknown TE id: no way to know its length; drop this stream
+                // for the rest of the step (msg_pos past any possible end;
+                // bq_clear_msgs resets it at the start of the next step).
+                bq_log_te_ignored(mut s, te)
+                s.msg_pos[d] = 18446744073709551615
+                break
+            }
+            let total = 2 + arglen
+            if pos + total > n {
+                s.msg_pos[d] = pos
+                break
+            }
+            if te <= TE_TELEPORT || te == TE_BLOOD || te == TE_LIGHTNINGBLOOD {
+                let effect: Option<TempEffect> = if te == TE_SPIKE {
+                    .Some(TempEffect.Spike)
+                } else if te == TE_SUPERSPIKE {
+                    .Some(TempEffect.SuperSpike)
+                } else if te == TE_GUNSHOT {
+                    .Some(TempEffect.Gunshot)
+                } else if te == TE_EXPLOSION {
+                    .Some(TempEffect.Explosion)
+                } else if te == TE_TAREXPLOSION {
+                    .Some(TempEffect.Tarexplosion)
+                } else if is_beam {
+                    .Some(TempEffect.Lightning)
+                } else if te == TE_WIZSPIKE {
+                    .Some(TempEffect.WizSpike)
+                } else if te == TE_KNIGHTSPIKE {
+                    .Some(TempEffect.KnightSpike)
+                } else if te == TE_LAVASPLASH {
+                    .Some(TempEffect.LavaSplash)
+                } else if te == TE_TELEPORT {
+                    .Some(TempEffect.Teleport)
+                } else if te == TE_BLOOD {
+                    .Some(TempEffect.Blood)
+                } else {
+                    .None
+                }
+                let o = [0.0f32, 0.0, 0.0]
+                let o2 = [0.0f32, 0.0, 0.0]
+                let at = pos + 2
+                let cnt = if te == TE_BLOOD {
+                    s.msg_bufs[d][at].to_u32()
+                } else if te == TE_GUNSHOT {
+                    // The shipped progs writes no count byte; default 1 so a
+                    // QW-style 20*count consumer still gets 20 particles.
+                    1u32
+                } else {
+                    0u32
+                }
+                if is_beam {
+                    // short entity (dropped; TempEnt has no entity field) + start + end
+                    o[0] = bq_rd_coord_at(s.msg_bufs[d], at + 2)
+                    o[1] = bq_rd_coord_at(s.msg_bufs[d], at + 4)
+                    o[2] = bq_rd_coord_at(s.msg_bufs[d], at + 6)
+                    o2[0] = bq_rd_coord_at(s.msg_bufs[d], at + 8)
+                    o2[1] = bq_rd_coord_at(s.msg_bufs[d], at + 10)
+                    o2[2] = bq_rd_coord_at(s.msg_bufs[d], at + 12)
+                } else if te == TE_BLOOD {
+                    o[0] = bq_rd_coord_at(s.msg_bufs[d], at + 1)
+                    o[1] = bq_rd_coord_at(s.msg_bufs[d], at + 3)
+                    o[2] = bq_rd_coord_at(s.msg_bufs[d], at + 5)
+                } else {
+                    o[0] = bq_rd_coord_at(s.msg_bufs[d], at)
+                    o[1] = bq_rd_coord_at(s.msg_bufs[d], at + 2)
+                    o[2] = bq_rd_coord_at(s.msg_bufs[d], at + 4)
+                }
+                match effect {
+                    .Some(e) => {
+                        s.tempents.push(TempEnt {
+                            effect: e
+                            origin: o
+                            origin2: o2
+                            count: cnt.to_u8()
+                            frame: 0
+                        })
+                    }
+                    .None => {
+                        bq_log_te_ignored(mut s, te)
+                    }
+                }
+            }
+            s.msg_pos[d] = pos + total
+            continue(pos + total)
+        }
+
+        // Non-temp-entity SVC_* record: consume its arguments, log once.
+        let skip = bq_svc_arglen(cmd)
+        if skip >= 0 {
+            let total = 1 + skip.to_u64()
+            if pos + total > n {
+                s.msg_pos[d] = pos
+                break
+            }
+            bq_log_svc_ignored(mut s, cmd)
+            s.msg_pos[d] = pos + total
+            continue(pos + total)
+        }
+        if skip == -1 {
+            // NUL-terminated string: wait for the terminator.
+            let q = pos + 1
+            let hit = n
+            while q < n {
+                if s.msg_bufs[d][q] == 0 {
+                    hit = q
+                    break
+                }
+                q += 1
+            }
+            if hit >= n {
+                s.msg_pos[d] = pos
+                break
+            }
+            bq_log_svc_ignored(mut s, cmd)
+            s.msg_pos[d] = hit + 1
+            continue(hit + 1)
+        }
+        // Unknown SVC byte: log once, drop this destination's stream for the
+        // rest of the step (sentinel position; cleared at the next step).
+        bq_log_svc_ignored(mut s, cmd)
+        s.msg_pos[d] = 18446744073709551615
+        break
+    }
+}
+
 impl q1qc.HostOps for Server {
     fn print(mut h: Server, kind: u64, client: u64, text: str) {
         let _ = kind
@@ -510,6 +854,12 @@ impl q1qc.HostOps for Server {
         h.stats.particle_requests += 1
         let line = "particle: origin=${origin.x},${origin.y},${origin.z} dir=${dir.x},${dir.y},${dir.z} color=${color} count=${count}"
         h.fx.push(line)
+        h.particles.push(Particle {
+            origin: [origin.x, origin.y, origin.z]
+            dir: [dir.x, dir.y, dir.z]
+            color: bq_byte_of(color.to_i32_sat().to_i64())
+            count: bq_byte_of(count.to_i32_sat().to_i64())
+        })
     }
 
     fn ambientsound(mut h: Server, pos: q1qc.Vec3, sample: str, volume: f32, attenuation: f32) {
@@ -703,6 +1053,8 @@ impl q1qc.HostOps for Server {
         h.stats.write_requests += 1
         let line = "write: dest=${dest} kind=${kind} num=${num} text=${text}"
         h.fx.push(line)
+        bq_msg_append(mut h, dest, kind, num, text)
+        h.decode_msgs()
     }
 
     fn movetogoal(mut h: Server, mut v: q1qc.Vm, self_ed: u64, goal: u64, dist: f32) {

@@ -187,6 +187,8 @@ pub enum VmError {
     TooManyArgs
     /// ED_Alloc ran off MAX_EDICTS ("no free edicts").
     TooManyEdicts
+    /// restore_state was handed a state whose dimensions do not match this VM.
+    BadState
 }
 
 //=============================================================================
@@ -981,6 +983,90 @@ pub fn Vm.is_free(v: Vm, edict: u64) -> bool {
         return true
     }
     v.free[edict]
+}
+
+//=============================================================================
+// Save / load state (additive engine API)
+//=============================================================================
+
+/// Everything mutable that a save game has to carry: the global words, every
+/// edict record, the allocation state (`num_edicts`, free flags, freetimes),
+/// `sv.time`, the ss_active flag, the PR_random seed and the string table
+/// (including temporary strings appended during play, so edict string offsets
+/// stay valid). Progs tables, the symbol cache and the call stack are not
+/// included: load rebuilds the VM from the same progs.dat and restores into it
+/// (the call stack is empty between frames).
+pub struct VmState {
+    pub globals: Vec<u8>
+    pub edicts: Vec<u8>
+    pub strings: Vec<u8>
+    pub num_edicts: u64
+    pub free: Vec<bool>
+    pub freetime: Vec<f32>
+    pub time: f32
+    pub state_active: bool
+    pub rng: u64
+}
+
+/// Snapshot the VM's mutable state.
+pub fn Vm.save_state(v: Vm) -> VmState {
+    VmState {
+        globals: v.globals.clone()
+        edicts: v.edicts.clone()
+        strings: v.progs.strings.clone()
+        num_edicts: v.num_edicts
+        free: v.free.clone()
+        freetime: v.freetime.clone()
+        time: v.time
+        state_active: v.state_active
+        rng: v.rng
+    }
+}
+
+/// Restore a state saved by `save_state` into a VM built from the same progs.
+/// Fails VmError.BadState when a dimension does not match this VM (wrong
+/// progs, truncated save). The symbol cache is per-progs and left untouched;
+/// the QC `time` global is part of the saved globals.
+pub fn Vm.restore_state(mut v: Vm, state: VmState) -> () fails { VmError } {
+    if state.globals.len() != v.globals.len() {
+        fail VmError.BadState
+    }
+    if state.edicts.len() != v.edicts.len() {
+        fail VmError.BadState
+    }
+    if state.free.len() != v.free.len() || state.freetime.len() != v.freetime.len() {
+        fail VmError.BadState
+    }
+    if state.num_edicts < v.maxclients + 1 || state.num_edicts > v.max_edicts {
+        fail VmError.BadState
+    }
+    if state.strings.len() < 1 {
+        fail VmError.BadState
+    }
+    let i = 0u64
+    while i < state.globals.len() {
+        v.globals[i] = state.globals[i]
+        i += 1
+    }
+    let j = 0u64
+    while j < state.edicts.len() {
+        v.edicts[j] = state.edicts[j]
+        j += 1
+    }
+    let k = 0u64
+    while k < state.free.len() {
+        v.free[k] = state.free[k]
+        v.freetime[k] = state.freetime[k]
+        k += 1
+    }
+    v.progs.strings = state.strings.clone()
+    v.num_edicts = state.num_edicts
+    v.time = state.time
+    v.state_active = state.state_active
+    v.rng = state.rng
+    // Call stack is empty between frames; drop any stale frame state.
+    v.frames.clear()
+    v.localstack.clear()
 }
 
 //=============================================================================

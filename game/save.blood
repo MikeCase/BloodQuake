@@ -1,0 +1,375 @@
+// save.blood — save-game bytes for bqgame (Wave 5).
+//
+// `Game.save_bytes(g)` serializes the mutable server + VM state into an own
+// binary format; `load_game_saved(target, map_name, skill, data)` re-boots the
+// map at that skill with `load_game_skill` (so models/sounds/precache and the
+// world edicts are rebuilt deterministically), checks the save against the
+// fresh boot, then restores the VM state (globals, edicts, strings,
+// allocation state, time, rng) and the server fields, and refreshes the
+// physics brush/box lists.
+//
+// Format (all little-endian):
+//   magic "BQSV" (4 bytes) | u32 version (1)
+//   u32 map_len | map_name utf8
+//   i32 current_skill | f32 srv time
+//   14 x f32 cvars (skill, deathmatch, coop, teamplay, nomonsters, sv_gravity,
+//     sv_friction, sv_stopspeed, sv_accelerate, sv_maxspeed,
+//     sv_waterfriction, sv_wateraccelerate, sv_idealpitchscale, sv_nostep)
+//   u32 progs crc | u32 model_precache len | u32 sound_precache len
+//   u32 num_edicts
+//   u32 globals_len | globals bytes
+//   u32 edicts_len | edicts bytes
+//   u32 strings_len | strings bytes (progs string table incl. temp strings)
+//   u32 free_len | free bytes (0/1 per edict)
+//   u32 freetime_len | f32 per edict
+//   u8 vm state_active | f32 vm time | u64 rng (lo, hi)
+//   u64 nav_rand (lo, hi) | u32 check_edict | f32 check_lasttime
+//
+// Not saved: stats counters, logs/fx, pending queues, sounds/tempents/
+// particles (per-step events), boot spawn_parms (recomputed), the VM call
+// stack (empty between frames).
+
+namespace bqgame
+
+pub const SAVE_MAGIC: [u8; 4] = [66, 81, 83, 86]
+pub const SAVE_VERSION: u32 = 1
+
+@derive(Copy, Show)
+pub enum SaveError {
+    /// Data does not start with "BQSV".
+    BadMagic
+    /// Unknown format version.
+    BadVersion(u32)
+    /// Unexpected end of data.
+    Truncated
+    /// The save is for a different map than the one requested.
+    MapMismatch
+    /// The effective skill of the boot differs from the saved one.
+    SkillMismatch
+    /// progs.dat crc differs from the save.
+    ProgsMismatch
+    /// model/sound precache counts differ from the save.
+    PrecacheMismatch
+    /// VM state dimensions do not match the fresh VM / restore failed.
+    VmState
+}
+
+pub struct SaveData {
+    pub map_name: str
+    pub current_skill: i32
+    pub srv_time: f32
+    pub cvars: Cvars
+    pub progs_crc: u32
+    pub model_count: u64
+    pub sound_count: u64
+    pub num_edicts: u64
+    pub globals: Vec<u8>
+    pub edicts: Vec<u8>
+    pub strings: Vec<u8>
+    pub free: Vec<bool>
+    pub freetime: Vec<f32>
+    pub vm_active: bool
+    pub vm_time: f32
+    pub rng: u64
+    pub nav_rand: u64
+    pub check_edict: u64
+    pub check_lasttime: f32
+}
+
+//=============================================================================
+// Encoding helpers
+//=============================================================================
+
+priv fn sv_put_u64(mut b: Vec<u8>, v: u64) {
+    // Two little-endian 32-bit halves (u64 split; avoids bit ops on u64).
+    let lo = v % 4294967296
+    let hi = v / 4294967296
+    b.push_u32_le(lo.to_u32())
+    b.push_u32_le(hi.to_u32())
+}
+
+priv fn sv_put_bytes(mut b: Vec<u8>, bytes: Vec<u8>) {
+    b.push_u32_le(bytes.len().to_u32())
+    let i = 0u64
+    while i < bytes.len() {
+        b.push(bytes[i])
+        i += 1
+    }
+}
+
+/// Serialize the game state (no capabilities needed).
+pub fn Game.save_bytes(g: Game) -> Vec<u8> {
+    let vm = g.vm
+    let srv = g.srv
+    let out = Vec.with_capacity<u8>(65536)
+    for i in 0..4 {
+        out.push(SAVE_MAGIC[i])
+    }
+    out.push_u32_le(SAVE_VERSION)
+    // map name
+    out.push_u32_le(srv.map_name.len().to_u32())
+    let mi = 0u64
+    while mi < srv.map_name.len() {
+        out.push(srv.map_name.byte(mi))
+        mi += 1
+    }
+    out.push_u32_le(srv.current_skill.to_u32())
+    out.push_u32_le(std.f32.to_bits(srv.time))
+    let c = srv.cvars
+    out.push_u32_le(std.f32.to_bits(c.skill))
+    out.push_u32_le(std.f32.to_bits(c.deathmatch))
+    out.push_u32_le(std.f32.to_bits(c.coop))
+    out.push_u32_le(std.f32.to_bits(c.teamplay))
+    out.push_u32_le(std.f32.to_bits(c.nomonsters))
+    out.push_u32_le(std.f32.to_bits(c.sv_gravity))
+    out.push_u32_le(std.f32.to_bits(c.sv_friction))
+    out.push_u32_le(std.f32.to_bits(c.sv_stopspeed))
+    out.push_u32_le(std.f32.to_bits(c.sv_accelerate))
+    out.push_u32_le(std.f32.to_bits(c.sv_maxspeed))
+    out.push_u32_le(std.f32.to_bits(c.sv_waterfriction))
+    out.push_u32_le(std.f32.to_bits(c.sv_wateraccelerate))
+    out.push_u32_le(std.f32.to_bits(c.sv_idealpitchscale))
+    out.push_u32_le(std.f32.to_bits(c.sv_nostep))
+    out.push_u32_le(vm.progs.crc)
+    out.push_u32_le(srv.model_precache.len().to_u32())
+    out.push_u32_le(srv.sound_precache.len().to_u32())
+    out.push_u32_le(vm.num_edicts.to_u32())
+    // VM state
+    let st = vm.save_state()
+    sv_put_bytes(mut out, st.globals)
+    sv_put_bytes(mut out, st.edicts)
+    sv_put_bytes(mut out, st.strings)
+    out.push_u32_le(st.free.len().to_u32())
+    let fi = 0u64
+    while fi < st.free.len() {
+        out.push(if st.free[fi] { 1 } else { 0 })
+        fi += 1
+    }
+    out.push_u32_le(st.freetime.len().to_u32())
+    let ti = 0u64
+    while ti < st.freetime.len() {
+        out.push_u32_le(std.f32.to_bits(st.freetime[ti]))
+        ti += 1
+    }
+    out.push(if st.state_active { 1 } else { 0 })
+    out.push_u32_le(std.f32.to_bits(st.time))
+    sv_put_u64(mut out, st.rng)
+    sv_put_u64(mut out, srv.nav_rand)
+    out.push_u32_le(srv.check_edict.to_u32())
+    out.push_u32_le(std.f32.to_bits(srv.check_lasttime))
+    out
+}
+
+//=============================================================================
+// Decoding helpers (bounds checked)
+//=============================================================================
+
+priv fn sv_need(d: [u8], pos: u64, n: u64) -> bool fails { SaveError } {
+    if pos + n > d.len() {
+        fail SaveError.Truncated
+    }
+    true
+}
+
+priv fn sv_u32(d: [u8], pos: u64) -> u32 fails { SaveError } {
+    let _ = sv_need(d, pos, 4)?
+    d[pos].to_u32()
+        | (d[pos + 1].to_u32() << 8)
+        | (d[pos + 2].to_u32() << 16)
+        | (d[pos + 3].to_u32() << 24)
+}
+
+priv fn sv_f32(d: [u8], pos: u64) -> f32 fails { SaveError } {
+    std.f32.from_bits(sv_u32(d, pos)?)
+}
+
+priv fn sv_u64(d: [u8], pos: u64) -> u64 fails { SaveError } {
+    let lo = sv_u32(d, pos)?.to_u64()
+    let hi = sv_u32(d, pos + 4)?.to_u64()
+    lo + hi * 4294967296
+}
+
+priv fn sv_bytes(d: [u8], pos: u64) -> (Vec<u8>, u64) fails { SaveError } {
+    let len = sv_u32(d, pos)?.to_u64()
+    let start = pos + 4
+    let _ = sv_need(d, start, len)?
+    let out = Vec.with_capacity<u8>(len)
+    let i = 0u64
+    while i < len {
+        out.push(d[start + i])
+        i += 1
+    }
+    (out, start + len)
+}
+
+/// Parse and validate a save blob (header, sections, exact length).
+pub fn parse_save(d: [u8]) -> SaveData fails { SaveError } {
+    if d.len() < 8 {
+        fail SaveError.Truncated
+    }
+    if d[0] != SAVE_MAGIC[0] || d[1] != SAVE_MAGIC[1] || d[2] != SAVE_MAGIC[2] || d[3] != SAVE_MAGIC[3] {
+        fail SaveError.BadMagic
+    }
+    let ver = sv_u32(d, 4)?
+    if ver != SAVE_VERSION {
+        fail SaveError.BadVersion(ver)
+    }
+    let pos: u64 = 8
+    // map name
+    let mlen = sv_u32(d, pos)?.to_u64()
+    pos += 4
+    let _ = sv_need(d, pos, mlen)?
+    let map_name = ""
+    let mi = 0u64
+    while mi < mlen {
+        std.text.push_byte(mut map_name, d[pos + mi] & 127)
+        mi += 1
+    }
+    pos += mlen
+    let current_skill = std.u32.cast_signed(sv_u32(d, pos)?)
+    pos += 4
+    let srv_time = sv_f32(d, pos)?
+    pos += 4
+    let c = Cvars.new()
+    c.skill = sv_f32(d, pos)?
+    c.deathmatch = sv_f32(d, pos + 4)?
+    c.coop = sv_f32(d, pos + 8)?
+    c.teamplay = sv_f32(d, pos + 12)?
+    c.nomonsters = sv_f32(d, pos + 16)?
+    c.sv_gravity = sv_f32(d, pos + 20)?
+    c.sv_friction = sv_f32(d, pos + 24)?
+    c.sv_stopspeed = sv_f32(d, pos + 28)?
+    c.sv_accelerate = sv_f32(d, pos + 32)?
+    c.sv_maxspeed = sv_f32(d, pos + 36)?
+    c.sv_waterfriction = sv_f32(d, pos + 40)?
+    c.sv_wateraccelerate = sv_f32(d, pos + 44)?
+    c.sv_idealpitchscale = sv_f32(d, pos + 48)?
+    c.sv_nostep = sv_f32(d, pos + 52)?
+    pos += 56
+    let progs_crc = sv_u32(d, pos)?
+    let model_count = sv_u32(d, pos + 4)?.to_u64()
+    let sound_count = sv_u32(d, pos + 8)?.to_u64()
+    let num_edicts = sv_u32(d, pos + 12)?.to_u64()
+    pos += 16
+    let (globals, p1) = sv_bytes(d, pos)?
+    let (edicts, p2) = sv_bytes(d, p1)?
+    let (strings, p3) = sv_bytes(d, p2)?
+    // free flags
+    let flen = sv_u32(d, p3)?.to_u64()
+    let fstart = p3 + 4
+    let _ = sv_need(d, fstart, flen)?
+    let free = Vec.with_capacity<bool>(flen)
+    let fi = 0u64
+    while fi < flen {
+        free.push(d[fstart + fi] != 0)
+        fi += 1
+    }
+    // freetimes
+    let p4 = fstart + flen
+    let tlen = sv_u32(d, p4)?.to_u64()
+    let tstart = p4 + 4
+    let _ = sv_need(d, tstart, tlen * 4)?
+    let freetime = Vec.with_capacity<f32>(tlen)
+    let ti = 0u64
+    while ti < tlen {
+        freetime.push(sv_f32(d, tstart + ti * 4)?)
+        ti += 1
+    }
+    let p5 = tstart + tlen * 4
+    let _ = sv_need(d, p5, 1 + 4 + 8 + 8 + 4 + 4)?
+    let vm_active = d[p5] != 0
+    let vm_time = sv_f32(d, p5 + 1)?
+    let rng = sv_u64(d, p5 + 5)?
+    let nav_rand = sv_u64(d, p5 + 13)?
+    let check_edict = sv_u32(d, p5 + 21)?.to_u64()
+    let check_lasttime = sv_f32(d, p5 + 25)?
+    if p5 + 29 != d.len() {
+        fail SaveError.Truncated
+    }
+    SaveData {
+        map_name
+        current_skill
+        srv_time
+        cvars: c
+        progs_crc
+        model_count
+        sound_count
+        num_edicts
+        globals
+        edicts
+        strings
+        free
+        freetime
+        vm_active
+        vm_time
+        rng
+        nav_rand
+        check_edict
+        check_lasttime
+    }
+}
+
+//=============================================================================
+// load_game_saved
+//=============================================================================
+
+/// Restore a game saved with `Game.save_bytes` on `map_name` at `skill`:
+/// boots the map fresh with `load_game_skill` (same needs/fails as
+/// `load_game`), verifies the save belongs to this map/skill/progs/precache,
+/// restores the VM state + server time/cvars/counters, refreshes the physics
+/// brush/box lists and clears the Write* message buffers. The Game is Active
+/// and ready for `step` / `fill_snapshot` exactly like a fresh `load_game`.
+pub fn load_game_saved(target: str, map_name: str, skill: i32, data: [u8]) -> Game needs { std.sys.Fs, std.sys.Stdio } fails { q1fs.FsError, q1fs.HunkError, q1fs.BspError, q1qc.ProgsError, q1qc.VmError, std.sys.IoError, FieldsError, LoadError, SaveError } {
+    let sv = parse_save(data)?
+    let want_level = level_name_for(map_name)
+    if sv.map_name != want_level {
+        fail SaveError.MapMismatch
+    }
+    // Effective skill the boot will use (same clamp as load_game_skill).
+    let cs0 = (skill.to_f32() + 0.5).to_i32_sat()
+    let eff: i32 = if cs0 < 0 { 0 } else if cs0 > 3 { 3 } else { cs0 }
+    if eff != sv.current_skill {
+        fail SaveError.SkillMismatch
+    }
+    let g = load_game_skill(target, map_name, skill)?
+    if g.vm.progs.crc != sv.progs_crc {
+        fail SaveError.ProgsMismatch
+    }
+    if g.srv.model_precache.len() != sv.model_count || g.srv.sound_precache.len() != sv.sound_count {
+        fail SaveError.PrecacheMismatch
+    }
+    let st = q1qc.VmState {
+        globals: sv.globals
+        edicts: sv.edicts
+        strings: sv.strings
+        num_edicts: sv.num_edicts
+        free: sv.free
+        freetime: sv.freetime
+        time: sv.vm_time
+        state_active: sv.vm_active
+        rng: sv.rng
+    }
+    let restored = try {
+        g.vm.restore_state(st)?
+        true
+    } catch {
+        e => {
+            let _ = e
+            false
+        }
+    }
+    if !restored {
+        fail SaveError.VmState
+    }
+    g.srv.cvars = sv.cvars
+    g.srv.time = sv.srv_time
+    g.srv.current_skill = sv.current_skill
+    g.srv.nav_rand = sv.nav_rand
+    g.srv.check_edict = sv.check_edict
+    g.srv.check_lasttime = sv.check_lasttime
+    g.srv.state = .Active
+    g.vm.set_active(true)
+    refresh_brush_entities(g.vm, mut g.srv)
+    bq_clear_msgs(mut g.srv)
+    g
+}

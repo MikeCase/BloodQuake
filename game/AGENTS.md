@@ -11,18 +11,23 @@ Wave 3: entity-vs-entity box clipping (SV_HullForBox / SV_ClipToLinks in pilot) 
 monster attacks, sight/aim checks and solid blocking involve monsters/player/crates/rockets.
 Wave 4: engine support — SoundEvent queue + raw WAV sound_data, snapshot HUD fields, palette
 -> kind-4 BspModel pickups, load_game_skill, normalized changelevel + take helper.
+Wave 5: temp-entity decode from Write* (TempEnt/TempEffect), PF_particle events (Particle),
+snapshot speed/onground, VM state save/restore (q1qc.VmState) + Game.save_bytes /
+load_game_saved.
 
 | File | What |
 |---|---|
 | `fields.blood` | `Fields` (77 entvars offsets), `G` (globals incl. `force_retouch`, `parm1..16`), `Funcs`, `FieldsError`, typed offset accessors, `bq_vec`/`bq_parse_f32` |
 | `entity.blood` | tolerant edict/global accessors, `bq_exec` (catch VmError), `refresh_brush_entities` (rebuilds brushes + entity boxes), `bq_sync_brush`/`bq_sync_box`, `bq_link_edict`/`bq_unlink_edict`, `bq_sv_move` (= `q1fs.sv_move_with_boxes` over world + brushes + `Server.entity_boxes`), `bq_point_contents`, `bq_test_entity_position`, `bq_touch_links`, `bq_impact`, `bq_emit_sound`, `bq_anglemod` |
 | `phys.blood` | `bq_movevars`, PlayerState read/write, velocity/water/stuck checks, `bq_push_entity`, `bq_fly_move`, `bq_walk_move`, CheckBottom/DropToFloor, `bq_movestep`/`bq_step_direction`/`bq_changeyaw`/`bq_new_chase_dir`/`bq_movetogoal`, `bq_aim` (exact PF_aim now that boxes are hit), `bq_checkclient`, `bq_run_think`, `bq_physics_*`, `bq_sv_physics`, `bq_apply_cmd`, `bq_client_think` |
-| `frame.blood` | **`Game.step(mut g: Game, dt: f32, cmd: Cmd)`** — frozen engine entry point |
-| `server.blood` | `Cvars`, `Stats`, `Server` (+ `entity_boxes`, `sounds`, `sound_data`, `unresolved_sounds`), `impl q1qc.HostOps for Server`, `find_sound_slot`/`flush_sounds`/`resolve_sound_origins`, `take_pending_changelevel`, `flush_models`/`flush_pending`, `Server.trace`/`pointcontents`, `open_fs`/pack probing |
+| `frame.blood` | **`Game.step(mut g: Game, dt: f32, cmd: Cmd)`** — frozen engine entry point; clears sounds/unresolved/tempents/particles + write buffers at step start |
+| `server.blood` | `Cvars`, `Stats`, `Server` (+ `entity_boxes`, `sounds`, `sound_data`, `unresolved_sounds`, `tempents`, `particles`, `msg_bufs`/`msg_pos`), `impl q1qc.HostOps for Server`, `find_sound_slot`/`flush_sounds`/`resolve_sound_origins`, `take_pending_changelevel`, `flush_models`/`flush_pending`, `bq_msg_append`/`Server.decode_msgs`/`bq_clear_msgs`, `Server.trace`/`pointcontents`, `open_fs`/pack probing |
 | `spawn.blood` | `Game`, `EntLexer`, ED_LoadFromFile/ParseEdict `load_entities`, `spawn_player`, `load_game`, `fill_snapshot`/`Game.fill_snapshot` |
-| `snapshot.blood` | `RenderEntity`, `ViewState`, `Cmd`, `Snapshot` (+ Wave 4 `armor`/`items`/`weaponframe`), `SoundEvent` |
+| `save.blood` | `SaveError`, `SaveData`, `parse_save`, `Game.save_bytes`, `load_game_saved` |
+| `snapshot.blood` | `RenderEntity`, `ViewState`, `Cmd`, `Snapshot` (+ Wave 4 `armor`/`items`/`weaponframe`, Wave 5 `speed`/`onground`), `SoundEvent`, `TempEffect`, `TempEnt`, `Particle` |
 | `boot_tests.blood` | cvars + lexer/parser; real e1m1 boot (dir + single-PAK + snapshot/trace) |
 | `ui_tests.blood` | sounds/sound_data/fire events, HUD fields, BspModel pickups + logs, skill, changelevel, pickup touch, monster/weapon frames |
+| `fx_tests.blood` | particles (QC SpawnBlood + hitscan blood), tempent decoder (all TE_* shapes, other SVC_*, per-step clear), real TE_GUNSHOT + spawn_tfog TE_TELEPORT, snapshot speed/onground, save/load roundtrip + resume determinism + error cases |
 | `phys_tests.blood` | real e1m1: walk, jump, fire, trigger/door walk, brush trace + drop, hitscan-vs-monster, monster-hurts-player, traceline boxes, solid monster blocking |
 | `pilot/phys.blood` (additive) | `EntityBox`, `trace_box` (SV_HullForBox 6-plane hull + DIST_EPSILON), `clip_move_to_box`, `sv_move_with_boxes(world, boxes, ...)`; `sv_move` is now `sv_move_with_boxes` with an empty box list |
 | `pilot/phys_box_tests.blood` (new) | trace_box faces/edges/corners/startsolid/expansion; sv_move_with_boxes nearest/passent/NOMONSTERS/MISSILE/owner/size filters |
@@ -40,9 +45,14 @@ game.step(dt, cmd)                                 // no needs; clamp dt to 0.00
 game.fill_snapshot(mut snap)                       // after step
 game.srv.sounds                                    // per-step SoundEvents (cleared at step start)
 game.srv.sound_data[i]                             // WAV bytes for sound_precache[i]
+game.srv.tempents                                  // per-step TempEnts (SVC_TEMPENTITY decode)
+game.srv.particles                                 // per-step Particles (PF_particle)
+snap.speed / snap.onground                         // player horizontal speed + FL_ONGROUND
 game.srv.take_pending_changelevel()                // Option<str> map name, clears
 
 let g0 = load_game_skill(target, "e1m1", 0)?       // explicit skill 0..3 (clamped)
+let bytes = game.save_bytes()                      // Vec<u8>, no deps
+let g2 = load_game_saved(target, "e1m1", 1, bytes.view_of())?   // re-boots + restores VM/server
 ```
 
 `Game { pub vm, pub srv }`; `Server` owns `fs`, `models`, `phys`, `entity_boxes` (Vec<q1fs.
@@ -97,9 +107,81 @@ clears). `spawn_player` copies PutClientInServer angles into `v_angle` and clear
   over 30 attack frames takes 6 distinct values (first 1) and `snapshot.viewmodel.frame`
   tracks it. `RenderEntity.frame` = float -> `to_i32_sat` clamped >= 0 -> u32; QC frames are
   integers. So "no animations" was not a dead-frame-field bug: frames are produced and sent.
-- **Temp-entity messages** (`WriteByte`/`WriteChar`/... after `SVC_TEMP_ENTITY` TE_* ids) are
-  NOT decoded; every write stays a generic `write: dest=.. kind=.. num=.. text=..` fx line
-  (optional item skipped).
+- (Wave 5 replaced the "not decoded" limitation: Write* now feeds a per-dest byte stream and
+  SVC_TEMPENTITY becomes `Server.tempents`. Generic `write: ...` fx lines are kept.)
+
+## Temp entities, particles, save/load (Wave 5)
+
+- **Types** (`snapshot.blood`):
+  - `@derive(Copy, Eq) enum TempEffect { Spike, SuperSpike, Explosion, Tarexplosion,
+    Lightning, WizSpike, KnightSpike, LavaSplash, Teleport, Blood, Gunshot }`.
+  - `@derive(Copy) struct TempEnt { effect: TempEffect, origin: [f32;3], origin2: [f32;3],
+    count: u8, frame: u8 }`.
+  - `@derive(Copy) struct Particle { origin: [f32;3], dir: [f32;3], color: u8, count: u8 }`.
+  - `Snapshot` adds `speed: f32` = `sqrt(vel.x^2 + vel.y^2)` and `onground: bool` =
+    `(flags & FL_ONGROUND) != 0`; `Snapshot.empty()` zeros/false them; no-player reads
+    0/false.
+- **Server fields**: `tempents: Vec<TempEnt>`, `particles: Vec<Particle>`,
+  `msg_bufs: Vec<Vec<u8>>` (4 per-dest streams, index = MSG_BROADCAST 0 / MSG_ONE 1 /
+  MSG_ALL 2 / MSG_INIT 3), `msg_pos: Vec<u64>`, `unknown_svc_logged`/`unknown_te_logged`.
+  `Game.step` clears `tempents`, `particles` and the write buffers at the START (same as
+  `sounds`); the engine reads them after step. Boot emits no tempents/particles/writes
+  (e1m1: 0/0/0), so an engine reading right after `load_game` sees empty vectors.
+- **Write* buffering**: `HostOps.write_message(dest, kind, num, text)` still pushes the
+  generic `write: dest=.. kind=.. num=.. text=..` fx line and stats.write_requests, then
+  `bq_msg_append` encodes the wire bytes exactly like common.c `MSG_Write*`:
+  BYTE/CHAR 1 byte; SHORT/ENTITY 2 LE; LONG 4 LE; COORD `(int)(f*8)` LE short; ANGLE
+  `((int)f*256/360)&255`; STRING bytes + NUL. `Server.decode_msgs` then walks each dest
+  stream from `msg_pos` and pushes `TempEnt`s as soon as a complete record is present.
+  Message shapes decoded (from `cl_tent.c` CL_ParseTEnt / CL_ParseBeam):
+  - TE 0 SPIKE, 1 SUPERSPIKE, 2 GUNSHOT, 3 EXPLOSION, 4 TAREXPLOSION, 7 WIZSPIKE,
+    8 KNIGHTSPIKE, 10 LAVASPLASH, 11 TELEPORT: 3 coords. `origin2` zero.
+  - TE 5/6/9 LIGHTNING1/2/3: entity short (discarded — `TempEnt` has no entity field) +
+    start coords (`origin`) + end coords (`origin2`) -> `TempEffect.Lightning`.
+  - TE 12 BLOOD: count byte + 3 coords (QW `CL_ParseTEnt` shape; the shipped id1 progs.dat
+    has no TE_BLOOD — `SpawnBlood` uses `particle()` instead) -> count = byte.
+  - TE 13 LIGHTNINGBLOOD: 3 coords consumed, no enum value -> ignored, fx log once
+    `write: te 13 ignored`.
+  - `count`: Gunshot defaults 1 (shipped progs writes no count byte; a 20*count consumer
+    still gets 20 particles), Blood = wire count byte, all others 0. `frame` always 0.
+  - Unknown TE id (>13): fx log once `write: te <id> ignored`, the dest stream is dropped
+    for the rest of the step (sentinel `msg_pos`; reset next step).
+  - Other `SVC_*` records: consumed by known arg shapes (KILLEDMONSTER 27 / FOUNDSECRET 28 /
+    INTERMISSION 30 / SELLSCREEN 33: 0 args; FINALE 31 / PRINT 8 / STUFFTEXT 9 / CENTERPRINT
+    26: string; CDTRACK 32 / STOPSOUND 16 / UPDATEVEC 17 / DAMAGE 19: 2 bytes; SETVIEW 5: 2;
+    UPDATESTAT 3: 5; VERSION 4 / TIME 7: 4; SETANGLE 10 / UPDATEFRAGS 14: 3; SETPAUSE 24 /
+    SIGNONNUM 25: 1; BAD/NOP/DISCONNECT: 0), log once per type `write: svc <id> ignored`, and
+    decoding resynchronises. Unknown SVC byte: fx log once `write: svc <id> ignored`, drop
+    that dest stream for the step. Real gameplay writes SVC_KILLEDMONSTER (27) to MSG_ALL
+    when a monster dies.
+- **Particles**: `HostOps.particle(origin, dir, color, count)` keeps its `particle: ...` fx
+  line and stats.particle_requests, and pushes `Particle { origin, dir, color, count }`
+  where color/count are the QC floats truncated to bytes (`& 0xff`). `particle()` is what
+  the shipped progs uses for blood/chunks: `SpawnBlood` -> `particle(org, dir, 73, ..)`,
+  `barrel_explode`/`SpawnChunk` -> color 75 count 255.
+- **Save/load**:
+  - `qc/vm.blood` (additive): `VmError.BadState`; `VmState { globals, edicts, strings,
+    num_edicts, free, freetime, time, state_active, rng }`; `Vm.save_state(v) -> VmState`;
+    `Vm.restore_state(mut v, state) fails { VmError }` (BadState on length mismatch;
+    validates num_edicts in maxclients+1..max_edicts; clones strings; clears frames /
+    localstack). `strings` is included so temporary strings appended during play keep
+    edict string offsets valid across save/load.
+  - `game/save.blood`: `SaveError { BadMagic, BadVersion(u32), Truncated, MapMismatch,
+    SkillMismatch, ProgsMismatch, PrecacheMismatch, VmState }`; `Game.save_bytes(g) ->
+    Vec<u8>` (no deps); `parse_save(data: [u8]) -> SaveData fails { SaveError }`;
+    `load_game_saved(target, map_name, skill, data: [u8]) -> Game needs { std.sys.Fs,
+    std.sys.Stdio } fails { load_game_skill's set, SaveError }`.
+  - `load_game_saved` parses+validates the blob first (magic/version/lengths/map ==
+    `level_name_for(map_name)`/effective skill == saved `current_skill`), calls
+    `load_game_skill(target, map_name, skill)`, checks progs crc + model/sound precache
+    counts, restores VM state + cvars + srv.time/current_skill/nav_rand/check_edict/
+    check_lasttime, sets srv Active + vm active, `refresh_brush_entities`, `bq_clear_msgs`.
+    Format (LE): `"BQSV"`, u32 version=1, map_len+map, i32 current_skill, f32 srv.time,
+    14 f32 cvars, u32 progs crc, u32 model_count, u32 sound_count, u32 num_edicts,
+    bytes(globals), bytes(edicts), bytes(strings), u32 free_len + bytes, u32 freetime_len +
+    f32s, u8 vm_active, f32 vm_time, u64 rng, u64 nav_rand, u32 check_edict, f32
+    check_lasttime. e1m1 bytes = 609791 (165 edicts at 2.17 s). Not saved: stats, logs/fx,
+    pending queues, per-step events, call stack.
 
 ## HostOps (all implemented; `mut v: Vm` where q1qc passes it)
 
@@ -118,7 +200,10 @@ clears). `spawn_player` copies PutClientInServer angles into `v_angle` and clear
 | `aim` | exact `PF_aim`: 2048 trace (`tr.ent` can now be a monster); candidates `takedamage==DAMAGE_AIM` + teamplay; trace-to-center `tr.ent == check` |
 | `checkclient` | cycles client slot every 0.1s; edict 1 if alive else 0 (no PVS) |
 | `movetogoal` | `SV_MoveToGoal` + StepDirection/NewChaseDir (C OFS_RETURN not mirrored; VM ignores ret) |
-| `sound`/`ambientsound`/`particle`/`lightstyle`/`stuffcmd`/`localcmd`/`write_message`/`makestatic`/`changelevel`/`on_break` | fx line + counter; `changelevel` sets `pending_changelevel`; `makestatic` logs only |
+| `sound`/`ambientsound` | fx line + counter + `SoundEvent` (Wave 4) |
+| `particle` | fx line + counter + `Particle` (Wave 5) |
+| `write_message` | fx line + counter + append to per-dest byte stream, decodes `SVC_TEMPENTITY` into `TempEnt`s (Wave 5) |
+| `lightstyle`/`stuffcmd`/`localcmd`/`makestatic`/`on_break`/`changelevel` | fx line + counter; `changelevel` sets `pending_changelevel`; `makestatic` logs only |
 
 ## Collision / entity boxes (Wave 3)
 
@@ -192,6 +277,22 @@ clears). `spawn_player` copies PutClientInServer angles into `v_angle` and clear
   like QC does. nomonsters: ent 0 frac 1 (boxes skipped).
 - **Solid blocking**: player starts 96 from frozen monster, holds forward 60 frames; ends
   32.03125 away (16+16+DIST_EPSILON), min distance 32.03125, never crosses to the far side.
+- **Tempents/particles (Wave 5)**: boot 0 tempents / 0 particles / 0 writes; 10 idle steps
+  emit none; shotgun held 40 frames at spawn: 18 tempents, all `Gunshot` (18 `TE_GUNSHOT`
+  writes), first origin (450.875,763.875,95.0) count 1 frame 0, 0 others; QC `spawn_tfog`
+  called with vec (112,224,336) -> 1 `Teleport` at (112,224,336); camera-space hitscan test:
+  12 particles total (color 73, first at (20.03,574.05,37.75) count 8) from SpawnBlood.
+  Decoder unit: 11 TE kinds decoded, Lightning origin (16,-32,48)/origin2 (64,80,96), Blood
+  count 2; TE 13/99 and svc 27/31/250 logged once; step clears tempents/particles/buffers.
+- **Snapshot motion**: idle speed 0.0 onground true; 30 frames forward: max speed 213.33 =
+  `sqrt(vel.x^2+vel.y^2)` (grounded, 8/30 frames onground false on the spawn steps);
+  jumping: 19 air frames, lands onground true, end speed 200.0 (jump command held).
+- **Save/load**: e1m1 after 30 walk frames + 5 idle: save 609791 bytes, time 2.1666656,
+  origin (480,-159.87,64.0), num_edicts 165, monster 34 at (248,2392,40.03) frame 3;
+  load -> snapshot equal; continuing 30 frames after load matches the original's 30-frame
+  continuation exactly (origin (480,44.11,24.03), t 3.1666646, 78 snapshot entities).
+  Skill-0 save (609791 B) round-trips too; BadMagic/Truncated/SkillMismatch (skill 2 vs
+  saved 0)/MapMismatch (e1m2 vs saved e1m1) rejected.
 - Pilot box tests: 8 tests cover all six faces, min/max edge asymmetry, diagonal corner,
   misses, startsolid both/inside-out, zero length, Minkowski expansion (`PLAYER_MINS/MAXS`
   floor hit z 24+eps), two-box nearest, passent, NOMONSTERS (boxes skipped, brushes still
@@ -264,9 +365,35 @@ clears). `spawn_player` copies PutClientInServer angles into `v_angle` and clear
   `unresolved_sounds`; `resolve_sound_origins(vm, srv)` runs after every `bq_exec`,
   `flush_pending` (boot), and at the end of `Game.step`. Clear sounds + unresolved list at
   the start of `Game.step`.
+- **Wave 5 gaps**: no sound/teleport/hud SVC decoding beyond skip/consume; TE 12/13 map to
+  QW Blood / ignored LightningBlood because the shipped progs.dat only ever emits TE 0..11
+  (WinQuake cl_tent.c's TE_EXPLOSION2=12/TE_BEAM=13 shape is not implemented); TE_LIGHTNING*
+  entity short is discarded; TempEnt.frame is always 0; tempent origins are the wire's
+  1/8-unit quantized coords; unknown TE/SVC bytes drop that dest stream for the rest of the
+  step; `multicast()` is not a q1qc builtin (the shipped progs writes to MSG_BROADCAST and
+  never calls it; a mod calling builtin #82 would fail UnimplementedBuiltin, not here).
+  Save: no container compression/checksum, no quicksave slot handling, stats not restored,
+  load requires map+skill to match the save's boot; `pmove`/client-side state is a fresh
+  `spawn_state` (engine calls `PutClientInServer`-equivalent only at boot).
 - `for ... else { false }` for searched loops (lint); `Vec.truncate(n)` trims; `??` needs a
   fallback; `"${f32}"` formats; `t_bq_*` test helpers, keep names unique in package.
 - `blood test -k ... game/ui_tests.blood` from `game/` still loads the workspace when engine
   is mid-edit; a mirror workspace (`pilot`, `qc`, `game`) in /tmp works while engine breaks.
 - Scoped checks while other lanes edit engine/pilot: `blood test -k "bq " game/...`,
   `blood test pilot/phys_tests.blood pilot/phys_box_tests.blood`, `blood lint`.
+- Write* streams: decode eagerly in `write_message` with `msg_pos[d]`; incomplete records
+  wait for more bytes; an unknown TE/SVC sets `msg_pos[d]` to the u64 max sentinel (any
+  real buffer is shorter) so the rest of that dest is ignored until `bq_clear_msgs` resets
+  it at the next step start. `msg_bufs`/`msg_pos` are created lazily on first write (len 0
+  on a fresh boot; loop guards `d < msg_bufs.len() && d < 4`).
+- q1qc `Vm.restore_state` takes the state by read-borrow, so it clones `strings` instead of
+  moving it (`moved_read_param` check); globals/edicts/free/freetime are copied element-wise.
+- Tests asserting a multi-fail function's error: a catch-all arm cannot print/inspect a
+  union error (only `e => fail e` or silent) and silent catch triggers lint; match the
+  expected `SaveError.Variant` arm and `e => fail e` for everything else.
+- `parse_save` needs >= 8 bytes before the magic check (a 4-byte prefix is `Truncated`, not
+  `BadMagic`); corrupt a real save's first u32 to test magic.
+- `std.text.push_byte` requires a byte proven < 128: `d[pos + mi] & 127` satisfies the
+  lint (`unsafe_text_push_byte`); `Vec<u8>` has `push_u32_le`/`put_u32_le`, floats via
+  `std.f32.to_bits`/`from_bits`; no `let mut` (locales are mutable until borrowed); no
+  `.to_i32_sat()` on `i64`/`u32` (use `std.u32.cast_signed` / `.to_f32()`).
