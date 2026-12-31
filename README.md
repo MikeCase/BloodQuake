@@ -1,110 +1,136 @@
 # BloodQuake
 
-Quake 1 engine transliterated to [Blood](https://github.com/anomalyco/blood) from id Software's
-GPL WinQuake source. Engine code only. No game data is shipped or downloaded — point it at your
-own Quake install (e.g. `$HOME/nvme1/SteamLibrary/steamapps/common/Quake`).
+**Quake 1, rewritten in [Blood](https://github.com/anomalyco/blood).**
 
-## Layout
+BloodQuake is a single-player Quake port: id Software's GPL WinQuake/GLQuake engine transliterated
+into the Blood programming language, with a native SDL2 + OpenGL front end. It runs the real
+retail game — your own `id1` data (`progs.dat`, BSP maps, MDLs, sprites, WADs, sounds, palette) —
+through a real QuakeC VM, server physics, and a GLQuake-parity renderer. No Quake assets are
+included or downloaded; you point it at a copy of the game you own.
 
-| Path | What |
+![e1m1 gameplay](docs/screenshots/walk-jump-fire.jpg)
+
+| | |
 |---|---|
-| `pilot/` | `q1fs` lib: PAK/FS, BSP + hulls, WAD/MDL/SPR, palette, world/submodel batches, ModelStore, collision + player move primitives |
-| `qc/` | `q1qc` lib: QuakeC VM (`progs.dat` loader, interpreter, builtins, `HostOps` host boundary) |
-| `game/` | `bqgame` lib: server (spawn, entities, physics, touch/think, `Game.step`, snapshot) |
-| `engine/` | `bqengine` binary: SDL2 + OpenGL window, input, world/entity/viewmodel renderer, `--play` loop |
+| ![HUD and pickups](docs/screenshots/hud.png) | ![Main menu](docs/screenshots/main-menu.png) |
+| HUD, crosshair, shotgun viewmodel | Main menu, skill select, Options |
+| ![Lighting parity](docs/screenshots/spawn-e1m1.jpg) | ![Sky](docs/screenshots/sky.jpg) |
+| Per-pixel lightmaps, entity lighting, HUD | GLQuake two-layer scrolling sky |
+| ![Dlights](docs/screenshots/dlight-muzzle.jpg) | ![Alias tint](docs/screenshots/dlight-alias.jpg) |
+| Muzzle-flash dlight + flashblend halo | Coloured dlight tint on models |
+| ![Particles](docs/screenshots/fx-particles.jpg) | ![Turbulent water](docs/screenshots/water-turb.jpg) |
+| Temp-entity particles and lightning | Turbulent liquids |
+| ![Biosuit tint](docs/screenshots/tint-biosuit.png) | ![Damage tint](docs/screenshots/tint-damage.jpg) |
+| Biosuit tint + HUD status label | Damage screen shift |
+| ![Messages](docs/screenshots/messages.jpg) | ![Options](docs/screenshots/options.png) |
+| Centerprint / pickup text | Display mode, resolution, sensitivity |
+| ![Debug overlay](docs/screenshots/debug-overlay.png) | ![Console](docs/screenshots/console.png) |
+| F3 debug overlay | `~` console |
 
-## Running-port plan (native SDL2 + OpenGL)
+## What's here
 
-First light = a native Blood window showing a textured, lightmapped Quake world, flew through
-with WASD + mouse from `e1m1.bsp` in the user's PAK0.
-
-| Milestone | What |
+| Package | Role |
 |---|---|
-| R0 smoke | done — `bqengine` opens SDL2+GL 4.6 window, presents frames |
-| R1 BSP loader | done — `bsp.blood`: BSP29 + miptex + palette (`e1m1`: 5516 faces, 81 textures) |
-| R2 world geometry | done — `world.blood`: e1m1 → 81 textures, 68 batches, 15,670 tris, per-vertex lightmap colour |
-| R3 renderer + camera | done — `bqengine <id1-dir>` renders e1m1, free-fly camera (WASD, mouse, Space/Ctrl, Shift, Esc) |
-| R4 models | done — MDL/sprite/submodel rendering via ModelStore + snapshot |
-| R5 game | done — QuakeC VM, spawn, entity physics, touch/think, movers, monsters step |
-| R6 player | done — input, movement, jump, weapons fire, triggers/doors; `--play` |
-| R7 polish | done — HUD, sound, fx, save/load, console, options, debug overlay, skill/main menu, map change + inventory carry, per-pixel lightmaps/lightstyles, dlights, mip/linear filtering, sky/turb, view roll, mouse menus, screen messages, powerup/damage/bonus/contents tints, entity/pickup lighting, animation + origin interpolation, resolution/window modes. Left: music (CD tracks), demos, multiplayer (stub) |
+| `pilot/` (`q1fs`) | Data + geometry library: PAK/FS, BSP29 + hulls, WAD/MDL/SPR, palette, world/submodel batches, lightmaps + mips, sky/turb classification, `ModelStore` incl. standalone BSP pickup models, collision + player-move primitives, `R_LightPoint` sampling |
+| `qc/` (`q1qc`) | QuakeC VM: `progs.dat` loader, all 66 opcodes, edict/global arenas, builtin table, `HostOps` trait host boundary (callbacks receive `mut Vm`, re-entrant `execute`) |
+| `game/` (`bqgame`) | Server: entity spawn from BSP entities, `SV_ClientThink`/`SV_Physics`, touch/think/pusher/toss/step, entity AABB clipping + hitscan/damage, movers, save/load, changelevel parms, snapshot, console commands |
+| `engine/` (`bqengine`) | SDL2 + OpenGL binary: input, world/brush/alias/sprite/viewmodel renderer, per-pixel lightmaps + 64 lightstyles, dlights + flashblend, sqrt-free fixed-function GL, HUD, messages, menus, console, debug overlay, F12 screenshots, audio mixer |
 
-## Pilot scope
+About 41k lines of Blood (including tests) across 231 tests; `blood check` and `blood lint` are clean.
 
-Source slice from `id-Software/Quake` (WinQuake): `crc.c` (80), `wad.c` (158), FS/PAK subset of
-`common.c` (~750–870), hunk-only subset of `zone.c` (~250), plus ~100–150 Blood shims.
+## Build and run
 
-| Milestone | Status |
-|---|---|
-| M0 scaffold | done |
-| M1 crc | done |
-| M2 wad in memory | done |
-| M3 fs + pak | done |
-| M4 wire + report | done |
-
-Findings and metrics: `PILOT-REPORT.md`. Playable-game architecture: `PLAN-R5.md`.
-
-## Run it
+Requirements: Linux x86-64-v3 (glibc), Clang 16+, the Blood 0.0.23 compiler (`~/.blood/bin/blood`),
+SDL2 and OpenGL 1.3+ (Mesa or NVIDIA), and your own Quake data (Steam `Quake/id1`, GOG, or retail).
 
 ```bash
 export PATH="$HOME/.blood/bin:$PATH"
 cd engine
 blood build
-./bqengine "$HOME/nvme1/SteamLibrary/steamapps/common/Quake/id1"
+./bqengine /path/to/Quake/id1
 ```
 
-Default with a target is the playable game — it starts at the main menu (New Game → skill):
+It starts at the main menu → **New Game** → pick a skill → e1m1. `--fullscreen`, `--width`,
+`--height`, `--window-mode windowed|borderless|exclusive`, and `--window-pos x,y` (pick a monitor)
+are available; the display settings, sensitivity and invert live in `bloodquake.cfg`.
 
-```bash
-./bqengine "$HOME/nvme1/SteamLibrary/steamapps/common/Quake/id1"
-```
+### Controls
 
-WASD, mouse look, Shift run, Space jump, LMB fire, 1–8 weapon impulse, F11/Alt+Enter borderless
-toggle, Esc pause menu (Resume / Save Game / Load Game / Restart Map / Options / Fullscreen /
-Main Menu / Quit), F5 quicksave / F9 quickload (`quicksave.bqs`), `~` console, F3 debug overlay
-(compact → full).
+| Input | Action |
+|---|---|
+| WASD / mouse | Move / look |
+| Shift | Run |
+| Space | Jump |
+| LMB | Fire / use |
+| 1–8 | Weapon impulse |
+| F5 / F9 | Quicksave / quickload (`quicksave.bqs`) |
+| F11 / Alt+Enter | Windowed ↔ borderless fullscreen |
+| F12 / PrintScreen | Save `screenshots/bloodquake_<ms>.png` |
+| F3 | Debug overlay: off → compact → full (FPS, frame-time split, position, counts, audio/FX, GL errors) |
+| `~` | Console — `help`, `map <name>`, `restart`, `quit`, `resolution 1280x720`, `windowmode exclusive`, `god`, `notarget`, `noclip`, `kill`, `give <item> [n]`, `impulse <n>`, `sensitivity`, `invertmouse`, `save`, `load`, `screenshot` |
+| Esc | Pause menu: Resume, Save Game, Load Game, Restart Map, Options, Fullscreen, Main Menu, Quit |
 
-Display: Options → Display Mode (Windowed / Borderless / Exclusive fullscreen) and Resolution
-(presets 640×480 … 1920×1080); CLI `--width W --height H --window-mode windowed|borderless|exclusive`
-(plus `--fullscreen` = borderless, `--window-pos x,y` to pick a monitor); console `resolution 1280x720`,
-`windowmode exclusive`. Saved in `bloodquake.cfg`. Borderless runs at the monitor's native resolution;
-exclusive snaps to the closest display mode and falls back to borderless if unavailable.
-HUD with sbar face, health, armor, ammo and crosshair; SDL audio mixer for sounds and ambient loops;
-temp-entity particles/beams; on-screen centerprint/sprint text (pickups, level text); powerup tints
-and HUD labels (BIOSUIT/QUAD/INVULN/INVIS/GOD); view roll; mouse-driven menus; main menu + skill +
-Options (mouse sensitivity, invert, fullscreen) persisted to `bloodquake.cfg`; map change on exits
-carries weapons/ammo/armor/health across levels (SetChangeParms/DecodeLevelParms).
+`--play-input "walk=N,jump=N,fire=N,strafe=N"`, `--console-cmd "..."`, `--screenshot-at N`,
+`--fx-demo`, `--debug-dlight`, `--debug-flashes`, `--debug-powerups`, `--mute`, `--no-flashblend`,
+`--freefly`, `--map e1mN` exist for automated checks and debugging (`--help` lists everything).
+`--freefly` is the old noclip world viewer.
 
-Renderer: per-pixel animated lightmaps (multitexture atlas + 64 lightstyles), dynamic lights
-(muzzle flash, explosions, lava/teleport/lightning, EF_BRIGHTLIGHT/DIMLIGHT entities) with
-per-vertex coloured tint on alias models/viewmodel plus flashblend halo sprites (`--no-flashblend`
-to disable), mipmapped linearly filtered textures, GLQuake sky layers and turbulent liquids; entity
-+ pickup lighting from the lightmap at each origin; 10 Hz monster/weapon animation frames
-vertex-blended, and 10 Hz entity origins interpolated between snapshots (keyed by edict id, snap >
-128 units).
+## Parity with WinQuake / GLQuake
 
-F12 (or PrintScreen, console `screenshot`, `--screenshot-at N`) saves the framebuffer incl. HUD and
-menus to `screenshots/bloodquake_<ms>.png` in the engine dir and prints the path.
+The target is behavioural parity with id's GPL engine, not a reimagining.
 
-Console commands: `map <name>`, `restart`, `quit`/`exit`, `fullscreen`, `save`, `load`,
-`sensitivity <v>`, `invertmouse`, `clear`, `help`, plus Quake's `god`, `notarget`, `noclip`,
-`kill`, `give <item> [n]`, `impulse <n>`.
+**Working**
+- PAK filesystem, BSP29 world + brush submodels + hulls, WAD/MDL/SPR/palette, CRC, hunk.
+- QuakeC VM: retail `progs.dat` (20,940 statements, 2,091 functions, 65 builtins) runs unchanged.
+- Server: entity spawn from BSP entities, skill filtering, player movement (`SV_ClientThink` +
+  `SV_Physics`: friction, accelerate, air/water move, jump, waterjump), gravity, step/slide/fly
+  moves, pusher movers (doors/platforms/buttons), toss/step/noclip/fly, triggers, touch/use/think/
+  blocked/impact callbacks, monster step movement + chase + attack, entity AABB clipping so
+  hitscan, melee and monster damage land, world+brush hull traces.
+- Gameplay state: weapons/ammo/armor/items, pickups, powerup timers, `SetChangeParms` inventory
+  carry across `changelevel` (e1m1→e1m2 verified with identical items/ammo/health/armor).
+- Rendering: per-pixel lightmaps (4,563 faces on e1m1, RGB atlas, multitexture), 64 animated
+  lightstyles (`R_AnimateLight`/`R_BuildLightMap`), mipmapped linearly-filtered textures,
+  GLQuake two-layer scrolling sky, turbulent liquids, entity + pickup lightmap sampling
+  (`R_LightPoint`/`R_LightPoint` clamps), dynamic lights (muzzle flash, explosions,
+  lava/teleport/lightning, `EF_BRIGHTLIGHT`/`EF_DIMLIGHT`, `gl_flashblend` halos), coloured dlight
+  tint on alias models/viewmodel, view bob + roll + punch, powerup/damage/bonus/contents screen
+  shifts (`V_CalcBlend`), 10 Hz animation-frame vertex blending and 10 Hz entity-origin
+  interpolation (keyed by edict id, snaps > 128 units).
+- Front end: HUD sbar (face, health, armor, ammo, red low-ammo/health), crosshair, centerprint and
+  sprint/bprint text, temp-entity particles/beams, SDL audio mixer (spatial falloff/pan, 24 voices,
+  ambient loops), pause/main/skill/options menus with keyboard + mouse, save/load, screenshots,
+  debug overlay, resolution/window modes.
+- Fixed along the way: `EF_MUZZLEFLASH` latch (WinQuake's `SV_CleanupEnts`), deferred `setmodel`
+  vs `setsize` bounds, palette-index light bytes, missing entity clipping.
 
-`--play-input "walk=120,jump=8,fire=20"` / `--frames N` / `--console-cmd "..."` /
-`--debug-overlay` / `--fx-demo` / `--window-pos x,y` skip the menu for automated checks.
+**Missing, and why**
 
-Networking is a deliberate stub for now: `--listen [port]`, `--connect host[:port]`,
-`--net-status` report single-player-only and exit; `engine/net.blood` documents the future
-protocol seam. Quake protocol multiplayer comes after Blood stabilizes.
+| Gap | Why |
+|---|---|
+| Multiplayer / networking | Only a documented stub (`engine/net.blood`, `--listen`/`--connect`/`--net-status` print "single-player only"). The client/server protocol (SVC stream, deltas, prediction) is the largest remaining piece and is deferred until Blood is more stable. |
+| Demo playback/recording | `.dem` files are recorded network message streams; without the SVC/net layer there is nothing to play them back through. |
+| Music | Quake's soundtrack is CD audio, not in the `pak` files; there is no data to play. |
+| Dlight occlusion / shadows | Dlights add per-texel with normal-facing falloff; no shadowing or per-pixel light occlusion. Alias dlights are per-vertex, pickups use lightmap texels only. |
+| Brush/viewmodel/angle interpolation | Origins are interpolated for alias, sprite and pickup entities; doors already move every frame, viewmodel/angles are not blended. |
+| Save format | `quicksave.bqs` is our own compact VM/server dump (not WinQuake `.sav` compatible); same-map only. |
+| Console scripting | No `exec`/autoconfig/aliases; command set covers gameplay/debug needs only. |
+| PNG size | Screenshots are uncompressed PNGs (2.3 MB at 1024×768). |
+| Blood language caveats | Blood is v0.0.23 pre-alpha: no `let mut`, shared file namespace, strict `needs`/`fails` ordering; several WinQuake quirks had to be preserved deliberately (sky/turb mapping, lightstyle math, `anorm_dots`, `SetChangeParms`, …). |
 
-Noclip world viewer (no weapons, no game logic): `bqengine <id1-dir|pak> --freefly [--map e1m1] [--spawn x,y,z,yaw_deg]`.
+## Project docs
 
-Known gaps: dlight colour on alias models is a scalar (no per-vertex tint), no `gl_flashblend`
-halo sprites for dlights; brush entity/angle/viewmodel positions not interpolated (only alias,
-sprite and pickup origins); no music (Quake's soundtrack is CD tracks, not in the pak); no demo
-playback; single-player only (networking stub).
+- [`PILOT-REPORT.md`](PILOT-REPORT.md) — the first transliteration pilot (qcommon/PAK/WAD) and throughput study.
+- [`PLAN-R5.md`](PLAN-R5.md) — architecture of the playable game (VM/server/engine boundaries).
+- `pilot/AGENTS.md`, `qc/AGENTS.md`, `game/AGENTS.md`, `engine/AGENTS.md` — scars, conventions, formulas.
 
-## License
+## License and legal
 
-GPLv2-or-later. See `LICENSE`. Quake is a trademark of id Software / ZeniMax; this is an
-unofficial port.
+BloodQuake's source is licensed under the **GNU GPL v2 or later** (see [`LICENSE`](LICENSE)),
+inherited from id Software's GPL WinQuake/GLQuake source releases.
+Quake and id are trademarks of id Software / ZeniMax / Microsoft; this is an unofficial port, not
+affiliated with or endorsed by them. **No Quake game data is included** — you must own a copy of
+Quake (Steam, GOG, or retail) and point BloodQuake at its `id1` directory. Please don't redistribute
+the game data. Screenshots in this README show the game running with the author's own data.
+
+Thanks to id Software for releasing the Quake source, and to the Blood language team.
