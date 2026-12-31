@@ -749,3 +749,192 @@ test "bq ui snapshot: god and powerup indicators" {
         assert !game.srv.faulted
     }
 }
+
+//=============================================================================
+// Wave 9: screen messages (HostOps.print queue)
+//=============================================================================
+
+test "bq ui messages: boot prints, pickup text, centerprint, per-step clear" {
+    provide { std.sys.Host } {
+        let maybe = t_bq_p_id1()?
+        let .Some(dir) = maybe else {
+            return
+        }
+        let game = load_game(dir, "e1m1")?
+        // Boot prints: ClientConnect bprints "player" + " entered the game\n".
+        std.sys.Stdio.eprintln("messages boot: len=${game.srv.messages.len()}")
+        assert game.srv.messages.len() == 2
+        let m0 = game.srv.messages[0]
+        let m1 = game.srv.messages[1]
+        assert m0.kind == 0 && m0.text == "player"
+        assert m1.kind == 0 && m1.text == " entered the game\n"
+        let idle = t_bq_play_cmd(0.0, 0.0, 0.0, 0, 0, 90.0)
+        game.step(1.0 / 30.0, idle)
+        assert game.srv.messages.len() == 0
+
+        // Let PlaceItem thinks run (t > 1.2) so the corridor item_shells has
+        // dropped to the floor at (528,720,80.03); then place the player on
+        // it and step: touch -> three SPRINT prints.
+        let f = 0u64
+        while f < 12 {
+            game.step(1.0 / 30.0, idle)
+            f += 1
+        }
+        assert game.srv.messages.len() == 0
+        let item = 0u64
+        let n = game.vm.num_edicts
+        let e = 1u64
+        while e < n {
+            if !game.vm.is_free(e) && t_bq_class_of(game.vm, game.srv, e) == "item_shells" {
+                let oo = bq_ev(game.vm, e, game.srv.fields.origin)
+                if oo[1] > 700.0 && oo[1] < 760.0 && oo[2] > 70.0 && oo[2] < 90.0 {
+                    item = e
+                    break
+                }
+            }
+            e += 1
+        }
+        assert item != 0
+        let io = bq_ev(game.vm, item, game.srv.fields.origin)
+        let shells0 = bq_ef(game.vm, PLAYER_EDICT, game.srv.fields.ammo_shells)
+        bq_esv(mut game.vm, PLAYER_EDICT, game.srv.fields.origin, [io[0], io[1], io[2] + 24.0])
+        game.step(1.0 / 30.0, idle)
+        let shells1 = bq_ef(game.vm, PLAYER_EDICT, game.srv.fields.ammo_shells)
+        let pm = game.srv.messages.clone()
+        std.sys.Stdio.eprintln("pickup: item=${item} shells ${shells0}->${shells1} messages=${pm.len()}")
+        for i in 0..pm.len() {
+            std.sys.Stdio.eprintln("  pickup msg kind=${pm[i].kind} text='${pm[i].text}'")
+        }
+        assert shells1 == shells0 + 20.0
+        assert pm.len() == 3
+        assert pm[0].kind == 1 && pm[0].text == "You got the "
+        assert pm[1].kind == 1 && pm[1].text == "shells"
+        assert pm[2].kind == 1 && pm[2].text == "\n"
+        // Cleared at the START of the next step.
+        game.step(1.0 / 30.0, idle)
+        assert game.srv.messages.len() == 0
+
+        // Direct HostOps.print (trait method): CENTERPRINT kind 2.
+        game.srv.print(q1qc.PRINT_CENTERPRINT, 1, "hello")
+        assert game.srv.messages.len() == 1
+        let mc = game.srv.messages[0]
+        assert mc.kind == 2 && mc.text == "hello"
+        assert game.srv.log[game.srv.log.len() - 1] == "hello"
+        game.step(1.0 / 30.0, idle)
+        assert game.srv.messages.len() == 0
+        std.sys.Stdio.eprintln("messages: boot 2 bprints cleared by step; pickup 3 sprints; centerprint kind=2; cleared each step")
+    }
+}
+
+//=============================================================================
+// Wave 9: changelevel parms (SV_SaveSpawnparms -> load_game_skill_parms)
+//=============================================================================
+
+test "bq ui changelevel parms: e1m1 inventory carries to e1m2" {
+    provide { std.sys.Host } {
+        let maybe = t_bq_p_id1()?
+        let .Some(dir) = maybe else {
+            return
+        }
+        let pe = PLAYER_EDICT
+        // Fresh e1m2 baseline.
+        let fresh = load_game_skill(dir, "e1m2", 1)?
+        let f_items = bq_ef(fresh.vm, pe, fresh.srv.fields.items)
+        let f_hp = bq_ef(fresh.vm, pe, fresh.srv.fields.health)
+        let f_ap = bq_ef(fresh.vm, pe, fresh.srv.fields.armorvalue)
+        let f_shells = bq_ef(fresh.vm, pe, fresh.srv.fields.ammo_shells)
+        let f_weapon = bq_ef(fresh.vm, pe, fresh.srv.fields.weapon)
+        std.sys.Stdio.eprintln("fresh e1m2: items=${f_items} hp=${f_hp} armor=${f_ap} shells=${f_shells} weapon=${f_weapon}")
+        assert f_items == 4353.0 && f_hp == 100.0 && f_ap == 0.0 && f_shells == 25.0 && f_weapon == 1.0
+
+        // e1m1 with collected inventory: super shotgun (give 3), ammo,
+        // armor 100 at armortype 0.8, health 75.
+        let g1 = load_game(dir, "e1m1")?
+        assert g1.console_command("give 3") == ""
+        assert g1.console_command("give shells 50") == ""
+        assert g1.console_command("give nails 30") == ""
+        assert g1.console_command("give rockets 12") == ""
+        assert g1.console_command("give cells 7") == ""
+        assert g1.console_command("give health 75") == ""
+        assert g1.console_command("give armor 100") == ""
+        bq_esf(mut g1.vm, pe, g1.srv.fields.armortype, 0.8)
+        let pre_items = bq_ef(g1.vm, pe, g1.srv.fields.items)
+        let pre_hp = bq_ef(g1.vm, pe, g1.srv.fields.health)
+        let pre_ap = bq_ef(g1.vm, pe, g1.srv.fields.armorvalue)
+        let pre_at = bq_ef(g1.vm, pe, g1.srv.fields.armortype)
+        let pre_sh = bq_ef(g1.vm, pe, g1.srv.fields.ammo_shells)
+        let pre_na = bq_ef(g1.vm, pe, g1.srv.fields.ammo_nails)
+        let pre_ro = bq_ef(g1.vm, pe, g1.srv.fields.ammo_rockets)
+        let pre_ce = bq_ef(g1.vm, pe, g1.srv.fields.ammo_cells)
+        let pre_wp = bq_ef(g1.vm, pe, g1.srv.fields.weapon)
+        std.sys.Stdio.eprintln("e1m1 pre: items=${pre_items} hp=${pre_hp} armor=${pre_ap} armortype=${pre_at} shells=${pre_sh} nails=${pre_na} rockets=${pre_ro} cells=${pre_ce} weapon=${pre_wp}")
+        assert pre_items == 4355.0 && pre_hp == 75.0 && pre_ap == 100.0
+
+        // SetChangeParms -> parm1..parm16.
+        let p = g1.changelevel_parms()
+        let plist = ""
+        for i in 0..16 {
+            plist.push(" ${p[i]}")
+        }
+        std.sys.Stdio.eprintln("parms:${plist} qcerr=${g1.srv.stats.qc_errors} faulted=${g1.srv.faulted}")
+        assert g1.srv.stats.qc_errors == 0 && !g1.srv.faulted
+        assert p[0] == 4355.0
+        assert p[1] == 75.0
+        assert p[2] == 100.0
+        assert p[3] == 50.0
+        assert p[4] == 30.0
+        assert p[5] == 12.0
+        assert p[6] == 7.0
+        assert p[7] == 1.0
+        assert std.f32.abs(p[8] - 80.0) < 0.001
+        let k = 9u64
+        while k < 16 {
+            assert p[k] == 0.0
+            k += 1
+        }
+
+        // Change level: the same inventory appears on e1m2.
+        let g2 = load_game_skill_parms(dir, "e1m2", 1, p)?
+        let n_items = bq_ef(g2.vm, pe, g2.srv.fields.items)
+        let n_hp = bq_ef(g2.vm, pe, g2.srv.fields.health)
+        let n_ap = bq_ef(g2.vm, pe, g2.srv.fields.armorvalue)
+        let n_at = bq_ef(g2.vm, pe, g2.srv.fields.armortype)
+        let n_sh = bq_ef(g2.vm, pe, g2.srv.fields.ammo_shells)
+        let n_na = bq_ef(g2.vm, pe, g2.srv.fields.ammo_nails)
+        let n_ro = bq_ef(g2.vm, pe, g2.srv.fields.ammo_rockets)
+        let n_ce = bq_ef(g2.vm, pe, g2.srv.fields.ammo_cells)
+        let n_wp = bq_ef(g2.vm, pe, g2.srv.fields.weapon)
+        let n_cur = bq_ef(g2.vm, pe, g2.srv.fields.currentammo)
+        let n_wm = g2.vm.string_str(bq_esofs(g2.vm, pe, g2.srv.fields.weaponmodel))
+        std.sys.Stdio.eprintln("e1m2 after changelevel: items=${n_items} hp=${n_hp} armor=${n_ap} armortype=${n_at} shells=${n_sh} nails=${n_na} rockets=${n_ro} cells=${n_ce} weapon=${n_wp} currentammo=${n_cur} weaponmodel=${n_wm} map=${g2.srv.map_name} qcerr=${g2.srv.stats.qc_errors} faulted=${g2.srv.faulted}")
+        assert g2.srv.map_name == "e1m2"
+        assert n_items == pre_items
+        assert n_hp == pre_hp
+        assert n_ap == pre_ap
+        assert std.f32.abs(n_at - pre_at) < 0.0001
+        assert n_sh == pre_sh && n_na == pre_na && n_ro == pre_ro && n_ce == pre_ce
+        assert n_wp == pre_wp
+        assert n_cur == 50.0
+        assert n_wm == "progs/v_shot.mdl"
+        assert g2.srv.stats.qc_errors == 0 && !g2.srv.faulted
+
+        // All-zero parms -> fresh spawn defaults.
+        let zero: [f32; 16] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        let gz = load_game_skill_parms(dir, "e1m2", 1, zero)?
+        std.sys.Stdio.eprintln("zero parms e1m2: items=${bq_ef(gz.vm, pe, gz.srv.fields.items)} hp=${bq_ef(gz.vm, pe, gz.srv.fields.health)} shells=${bq_ef(gz.vm, pe, gz.srv.fields.ammo_shells)}")
+        assert bq_ef(gz.vm, pe, gz.srv.fields.items) == 4353.0
+        assert bq_ef(gz.vm, pe, gz.srv.fields.health) == 100.0
+        assert bq_ef(gz.vm, pe, gz.srv.fields.ammo_shells) == 25.0
+
+        // Dead player: SetChangeParms falls back to SetNewParms values.
+        bq_esf(mut g1.vm, pe, g1.srv.fields.health, 0.0)
+        let pd = g1.changelevel_parms()
+        std.sys.Stdio.eprintln("dead parms: p1=${pd[0]} p2=${pd[1]} p3=${pd[2]} p4=${pd[3]} p8=${pd[7]}")
+        assert pd[0] == 4097.0 && pd[1] == 100.0 && pd[2] == 0.0 && pd[3] == 25.0 && pd[7] == 1.0
+        let gd = load_game_skill_parms(dir, "e1m2", 1, pd)?
+        assert bq_ef(gd.vm, pe, gd.srv.fields.items) == 4353.0
+        assert bq_ef(gd.vm, pe, gd.srv.fields.health) == 100.0
+        assert bq_ef(gd.vm, pe, gd.srv.fields.ammo_shells) == 25.0
+        std.sys.Stdio.eprintln("changelevel parms: e1m1 inventory restored on e1m2; fresh/zero/dead fall back to defaults")
+    }
+}

@@ -91,6 +91,15 @@ pub struct Particle {
     pub count: u8
 }
 
+/// One message emitted by `HostOps.print(kind, client, text)` (QC `print`,
+/// `bprint`, `sprint`, `centerprint`, ...). `kind` is the qc `PRINT_*` number:
+/// 0 bprint, 1 sprint, 2 centerprint, 3 dprint, 4 eprint, 5 coredump,
+/// 6 error, 7 warning. `text` is the raw QC string (trailing newline kept).
+pub struct ScreenMessage {
+    pub kind: u8
+    pub text: str
+}
+
 pub struct Snapshot {
     pub entities: Vec<RenderEntity>
     pub view: ViewState

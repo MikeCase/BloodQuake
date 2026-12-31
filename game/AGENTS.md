@@ -20,6 +20,10 @@ Wave 7: engine view support — `Server.lightstyles` (64 style strings from `Hos
 and `Snapshot.velocity` (player velocity vector for V_CalcRoll).
 Wave 8: player status indicators on Snapshot (`godmode`, `biosuit`, `quad`, `invuln`, `invis`)
 for engine screen tints; four powerup timer fields added to `Fields`.
+Wave 9: `ScreenMessage` queue (`Server.messages` from `HostOps.print`: bprint/sprint/
+centerprint text for the HUD) and changelevel parms (`Game.changelevel_parms` +
+`load_game_skill_parms`: SV_SaveSpawnparms -> SV_SpawnServer -> Host_Spawn_f so inventory
+carries across maps).
 
 | File | What |
 |---|---|
@@ -27,13 +31,13 @@ for engine screen tints; four powerup timer fields added to `Fields`.
 | `entity.blood` | tolerant edict/global accessors, `bq_exec` (catch VmError), `refresh_brush_entities` (rebuilds brushes + entity boxes), `bq_sync_brush`/`bq_sync_box`, `bq_link_edict`/`bq_unlink_edict`, `bq_sv_move` (= `q1fs.sv_move_with_boxes` over world + brushes + `Server.entity_boxes`), `bq_point_contents`, `bq_test_entity_position`, `bq_touch_links`, `bq_impact`, `bq_emit_sound`, `bq_anglemod` |
 | `phys.blood` | `bq_movevars`, PlayerState read/write, velocity/water/stuck checks, `bq_push_entity`, `bq_fly_move`, `bq_walk_move`, CheckBottom/DropToFloor, `bq_movestep`/`bq_step_direction`/`bq_changeyaw`/`bq_new_chase_dir`/`bq_movetogoal`, `bq_aim` (exact PF_aim now that boxes are hit), `bq_checkclient`, `bq_run_think`, `bq_physics_*`, `bq_sv_physics`, `bq_apply_cmd`, `bq_client_think` |
 | `frame.blood` | **`Game.step(mut g: Game, dt: f32, cmd: Cmd)`** — frozen engine entry point; clears sounds/unresolved/tempents/particles + write buffers at step start |
-| `server.blood` | `Cvars`, `Stats`, `Server` (+ `entity_boxes`, `sounds`, `sound_data`, `unresolved_sounds`, `tempents`, `particles`, `msg_bufs`/`msg_pos`, `lightstyles`), `impl q1qc.HostOps for Server`, `find_sound_slot`/`flush_sounds`/`resolve_sound_origins`, `take_pending_changelevel`, `flush_models`/`flush_pending`, `bq_msg_append`/`Server.decode_msgs`/`bq_clear_msgs`, `bq_empty_lightstyles`, `Server.lightstyle_value`, `Server.trace`/`pointcontents`, `open_fs`/pack probing |
-| `spawn.blood` | `Game`, `EntLexer`, ED_LoadFromFile/ParseEdict `load_entities`, `spawn_player`, `load_game`, `fill_snapshot`/`Game.fill_snapshot` |
+| `server.blood` | `Cvars`, `Stats`, `Server` (+ `entity_boxes`, `sounds`, `sound_data`, `unresolved_sounds`, `tempents`, `particles`, `messages`, `msg_bufs`/`msg_pos`, `lightstyles`), `impl q1qc.HostOps for Server`, `find_sound_slot`/`flush_sounds`/`resolve_sound_origins`, `take_pending_changelevel`, `flush_models`/`flush_pending`, `bq_msg_append`/`Server.decode_msgs`/`bq_clear_msgs`, `bq_empty_lightstyles`, `Server.lightstyle_value`, `Server.trace`/`pointcontents`, `open_fs`/pack probing |
+| `spawn.blood` | `Game`, `EntLexer`, ED_LoadFromFile/ParseEdict `load_entities`, `spawn_player`/`spawn_player_parms`/`spawn_player_finish`, `load_game`, `load_game_skill`, `load_game_skill_parms`, `Game.changelevel_parms`, `fill_snapshot`/`Game.fill_snapshot` |
 | `save.blood` | `SaveError`, `SaveData`, `parse_save`, `Game.save_bytes`, `load_game_saved` |
 | `console.blood` | **`Game.console_command(mut g: Game, cmd: str) -> str`** — god/notarget/noclip/kill/give/impulse |
-| `snapshot.blood` | `RenderEntity`, `ViewState`, `Cmd`, `Snapshot` (+ Wave 4 `armor`/`items`/`weaponframe`, Wave 5 `speed`/`onground`, Wave 7 `velocity`, Wave 8 `godmode`/`biosuit`/`quad`/`invuln`/`invis`), `SoundEvent`, `TempEffect`, `TempEnt`, `Particle` |
+| `snapshot.blood` | `RenderEntity`, `ViewState`, `Cmd`, `Snapshot` (+ Wave 4 `armor`/`items`/`weaponframe`, Wave 5 `speed`/`onground`, Wave 7 `velocity`, Wave 8 `godmode`/`biosuit`/`quad`/`invuln`/`invis`), `SoundEvent`, `TempEffect`, `TempEnt`, `Particle`, `ScreenMessage` |
 | `boot_tests.blood` | cvars + lexer/parser; real e1m1 boot (dir + single-PAK + snapshot/trace) |
-| `ui_tests.blood` | sounds/sound_data/fire events, HUD fields, BspModel pickups + logs, skill, changelevel, pickup touch, monster/weapon frames |
+| `ui_tests.blood` | sounds/sound_data/fire events, HUD fields, BspModel pickups + logs, skill, changelevel, pickup touch, monster/weapon frames, lightstyles, status flags, screen messages, changelevel parms |
 | `fx_tests.blood` | particles (QC SpawnBlood + hitscan blood), tempent decoder (all TE_* shapes, other SVC_*, per-step clear), real TE_GUNSHOT + spawn_tfog TE_TELEPORT, snapshot speed/onground, save/load roundtrip + resume determinism + error cases |
 | `console_tests.blood` | god/notarget flag toggles, give (set/add/items/armor), kill (ClientKill + already-dead), impulse (range/dead/QC consume), noclip (wall pass-through, upmove, toggle-off collision), unknown/engine commands |
 | `phys_tests.blood` | real e1m1: walk, jump, fire, trigger/door walk, brush trace + drop, hitscan-vs-monster, monster-hurts-player, traceline boxes, solid monster blocking |
@@ -67,6 +71,9 @@ let bytes = game.save_bytes()                      // Vec<u8>, no deps
 let g2 = load_game_saved(target, "e1m1", 1, bytes.view_of())?   // re-boots + restores VM/server
 
 let msg = game.console_command("give shells 50")   // no needs; "" = silent, else print
+game.srv.messages                                  // per-step ScreenMessage { kind, text } print queue
+let p = game.changelevel_parms()                   // [f32;16] SV_SaveSpawnparms / SetChangeParms
+let g2 = load_game_skill_parms(target, "e1m2", 1, p)?  // boot e1m2 with that inventory
 ```
 
 `Game { pub vm, pub srv }`; `Server` owns `fs`, `models`, `phys`, `entity_boxes` (Vec<q1fs.
@@ -279,11 +286,49 @@ privileged client here).
   (missing fields -> 0.0 -> false). No player -> all false. `srv.time` is the server time
   at the end of the last `Game.step` (1.0 at boot).
 
+## Screen messages + changelevel parms (Wave 9)
+
+- **ScreenMessage** (`snapshot.blood`): `{ kind: u8, text: str }` (not Copy; str owns).
+  `kind` is the qc PRINT_* value (`HostOps.print(kind, ...)`): 0 BPRINT, 1 SPRINT,
+  2 CENTERPRINT, 3 DPRINT, 4 EPRINT, 5 COREDUMP, 6 ERROR, 7 WARNING. `text` is the RAW QC
+  string (trailing `\n` kept; log still gets the stripped copy). `Server.messages:
+  Vec<ScreenMessage>` is cleared at the START of `Game.step` (with sounds/tempents); every
+  `HostOps.print` call pushes one entry. Boot prints exist until the first step clears
+  them: e1m1 boot -> 2 messages, both kind 0: `"player"`, `" entered the game\n"`.
+  Item pickup (`item_touch` -> 3 `sprint`s) -> kind 1 `"You got the "`, `"shells"`, `"\n"`.
+  DPRINT messages (e.g. `"Bonus item fell out of level at "`) also land in the queue
+  (kind 3); the engine can filter by kind. `load_game_saved` leaves messages as booted.
+- **Changelevel parms**:
+  - `Game.changelevel_parms(mut g: Game) -> [f32; 16]` = SV_SaveSpawnparms: sets QC
+    `time = srv.time`, executes `SetChangeParms` with self = player (edict 1), other = 0
+    via `bq_exec` (resolves sound origins; VmError -> log/faulted), reads `parm1..parm16`
+    globals. Missing function logs `changelevel_parms: SetChangeParms missing`; missing
+    function or VmError -> all zeros. NOTE: `svs.serverflags` is not carried (no slot in
+    the 16-parm contract; C's `DecodeLevelParms` resets parms only when serverflags != 0
+    and the map is maps/start.bsp, so with serverflags = 0 the parms survive a changelevel
+    to any map). No `flush_pending` (needs Fs/Stdio; SetChangeParms only touches fields/
+    globals).
+  - `load_game_skill_parms(target, map_name, skill, parms: [f32; 16]) -> Game` (same
+    needs/fails as `load_game_skill`): all-zero parms -> `load_game_skill` (fresh spawn);
+    otherwise `bq_load_game_impl(..., use_saved=true, parms)`: after `load_entities` and
+    `vm.set_active(true)`, `spawn_player_parms` seeds `srv.spawn_parms` + `vm.spawn_parms`
+    (PF_setspawnparms) + `parm1..16` globals and runs the same `spawn_player_finish`
+    (Host_Spawn_f: colormap/team/netname, ClientConnect, PutClientInServer). Skips
+    `SetNewParms`. QC `PutClientInServer` calls `DecodeLevelParms` which reads parm1..9:
+    items, health, armorvalue, ammo_shells, ammo_nails, ammo_rockets, ammo_cells, weapon,
+    armortype = parm9 * 0.01.
+  - `SetChangeParms` itself strips IT_KEY1|IT_KEY2|IT_INVISIBILITY|IT_INVULNERABILITY|
+    IT_SUIT|IT_QUAD from items, caps health to 50..100, floors shells at 25, and for a dead
+    player (health <= 0) calls `SetNewParms` -> fresh defaults parm1..9
+    (items 4097, health 100, armor 0, shells 25, weapon 1, armortype 0).
+  - `load_game_skill`/`load_game` fresh spawn unchanged (SetNewParms). `load_game_saved`
+    untouched (its own state restore).
+
 ## HostOps (all implemented; `mut v: Vm` where q1qc passes it)
 
 | Callback | Behaviour |
 |---|---|
-| `print` | append stripped text to `log`, `stats.prints` |
+| `print` | append stripped text to `log`, `stats.prints`, push raw `ScreenMessage { kind, text }` to `messages` (Wave 9) |
 | `cvar`/`cvar_set` | `Cvars` (unknown -> fx / 0.0) |
 | `precache` | MODEL: `model_precache`/`model_ids` + queue `pending_models`; SOUND: `sound_precache` |
 | `setmodel` | bounds from `models.info` (`SV_SetMinMaxSize`), links; queues `pending_setmodels` only while the model is still pending load |
@@ -425,6 +470,19 @@ privileged client here).
   after 20 idle steps (0.667 s) -> false (expiry via `Game.step`): biosuit at t=1.87, quad
   2.57, invuln 3.27, invis 3.97; qc_errors 0. Field offsets: invincible_finished 126,
   invisible_finished 127, super_damage_finished 128, radsuit_finished 129.
+- **Messages (Wave 9)**: boot `messages` = 2 entries kind 0 (`"player"`, `" entered the game\n"`),
+  cleared by the first step; item_shells pickup (player placed on the corridor item, 12 idle
+  steps then origin = item origin + 24 z, one step) -> shells 25 -> 45, 3 kind-1 messages
+  (`"You got the "`, `"shells"`, `"\n"`), cleared next step; direct
+  `srv.print(PRINT_CENTERPRINT, 1, "hello")` -> 1 kind-2 message `"hello"` (+ log line),
+  cleared next step.
+- **Changelevel parms (Wave 9)**: fresh e1m2 = items 4353, hp 100, armor 0, shells 25,
+  weapon 1. e1m1 with `give 3` + shells 50/nails 30/rockets 12/cells 7, health 75, armor
+  100, armortype 0.8: items 4355, parms `4355 75 100 50 30 12 7 1 80 0 0 0 0 0 0 0`;
+  `load_game_skill_parms(e1m2, 1, p)` -> items 4355, hp 75, armor 100, armortype 0.79999995,
+  shells 50, nails 30, rockets 12, cells 7, weapon 1, currentammo 50, weaponmodel
+  `progs/v_shot.mdl`, qc_errors 0. All-zero parms -> fresh (4353/100/25). Dead player
+  (health 0) -> SetNewParms parms (`4097 100 0 25 0 0 0 1 0 ...`) -> fresh e1m2 spawn.
 - Pilot box tests: 8 tests cover all six faces, min/max edge asymmetry, diagonal corner,
   misses, startsolid both/inside-out, zero length, Minkowski expansion (`PLAYER_MINS/MAXS`
   floor hit z 24+eps), two-box nearest, passent, NOMONSTERS (boxes skipped, brushes still
@@ -522,6 +580,19 @@ privileged client here).
   No engine-side tint here — the engine maps the five booleans to screen effects. Float
   literals inside string interpolations need a suffix/annotated binding (`${0.5}` fails
   untyped_literal).
+- **Wave 9 notes / gaps**: `serverflags` does not survive a changelevel (`load_game_skill_parms`
+  starts it at 0 as a fresh boot); `load_game_saved` does not restore messages (they are
+  boot messages after load); messages are raw strings (engine must trim/print per kind;
+  sprint is 3 writes of one line in the shipped progs, centerprint needs the accumulated
+  text or a kind filter); `Print` during `bq_link_edict` outside `Game.step` (e.g. a direct
+  touch call) lands in `messages` and is cleared at the next step start.
+- Pickup test gotcha: `HostOps.droptofloor` clips entity boxes, so don't stand on an
+  item's spawn spot before its `PlaceItem` think runs (t > 1.2 = 7 frames) or the item's
+  droptofloor hits the player box and `Bonus item fell out of level` (dprint kind 3).
+  Wait ~12 idle steps, then place the player at item origin + (0,0,24) and step: touch
+  fires at LinkEdict.
+- Calling failing helpers inside the refactored spawn path needs `?` on tail/return calls
+  (`spawn_player_finish(...)?`, `return load_game_skill(...)?`, `bq_load_game_impl(...)?`).
 - `for ... else { false }` for searched loops (lint); `Vec.truncate(n)` trims; `??` needs a
   fallback; `"${f32}"` formats; `t_bq_*` test helpers, keep names unique in package.
 - Console scar: `i64` has no `.to_i32_sat()` (clamp by hand then `.to_i32()`); `u8` byte

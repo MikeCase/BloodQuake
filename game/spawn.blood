@@ -379,10 +379,11 @@ pub fn load_entities(mut vm: q1qc.Vm, mut srv: Server, text: str) needs { std.sy
 // Player spawn (SV_ConnectClient + Host_Spawn_f)
 //=============================================================================
 
-/// SetNewParms -> spawn_parms, then Host_Spawn_f's client edict setup and
-/// ClientConnect + PutClientInServer on edict 1. VmErrors propagate (a broken
-/// progs/player boot is fatal); droptofloor etc. inside PutClientInServer go
-/// through the normal HostOps path.
+/// Fresh spawn (new game / map / restart): SetNewParms -> spawn_parms, then
+/// Host_Spawn_f's client edict setup and ClientConnect + PutClientInServer on
+/// edict 1. VmErrors propagate (a broken progs/player boot is fatal);
+/// droptofloor etc. inside PutClientInServer go through the normal HostOps
+/// path.
 pub fn spawn_player(mut vm: q1qc.Vm, mut srv: Server) needs { std.sys.Fs, std.sys.Stdio } fails { q1qc.VmError } {
     let f_snp = srv.funcs.set_new_parms
     let _ = vm.execute(mut srv, f_snp, 0, 0, [])?
@@ -391,7 +392,27 @@ pub fn spawn_player(mut vm: q1qc.Vm, mut srv: Server) needs { std.sys.Fs, std.sy
         srv.spawn_parms[i] = val
         vm.spawn_parms[i] = val
     }
+    spawn_player_finish(mut vm, mut srv)?
+}
 
+/// Changelevel spawn (SV_SaveSpawnparms -> Host_Spawn_f): skip SetNewParms and
+/// seed client_t.spawn_parms (client_t copy in `srv.spawn_parms` +
+/// `vm.spawn_parms` used by PF_setspawnparms, and the parm1..16 globals)
+/// with the saved parms. Host_Spawn_f then runs ClientConnect +
+/// PutClientInServer exactly like a fresh spawn; QC's DecodeLevelParms reads
+/// parm1..9 back into items/health/armor/ammo/weapon.
+pub fn spawn_player_parms(mut vm: q1qc.Vm, mut srv: Server, parms: [f32; 16]) needs { std.sys.Fs, std.sys.Stdio } fails { q1qc.VmError } {
+    for i in 0..NUM_SPAWN_PARMS {
+        let val = parms[i]
+        srv.spawn_parms[i] = val
+        vm.spawn_parms[i] = val
+    }
+    spawn_player_finish(mut vm, mut srv)?
+}
+
+/// Host_Spawn_f: colormap/team/netname, copy client_t.spawn_parms into the
+/// parm1..16 globals, ClientConnect, PutClientInServer, view-angle fix.
+priv fn spawn_player_finish(mut vm: q1qc.Vm, mut srv: Server) needs { std.sys.Fs, std.sys.Stdio } fails { q1qc.VmError } {
     let pe = PLAYER_EDICT
     // Host_Spawn_f: memset of the client edict is a no-op here (slot 1 is
     // never allocated and starts zeroed in Vm.new).
@@ -432,6 +453,58 @@ pub fn load_game(target: str, map_name: str) -> Game needs { std.sys.Fs, std.sys
 /// `current_skill = clamp(int(skill + 0.5), 0, 3)`, cvar skill set to it).
 /// Affects ED_LoadFromFile's NOT_EASY/NOT_MEDIUM/NOT_HARD spawnflag filter.
 pub fn load_game_skill(target: str, map_name: str, skill: i32) -> Game needs { std.sys.Fs, std.sys.Stdio } fails { q1fs.FsError, q1fs.HunkError, q1fs.BspError, q1qc.ProgsError, q1qc.VmError, std.sys.IoError, FieldsError, LoadError } {
+    let zero: [f32; 16] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    bq_load_game_impl(target, map_name, skill, false, zero)?
+}
+
+/// Changelevel boot: like `load_game_skill`, but the player spawns with the
+/// supplied `spawn_parms` (the output of `Game.changelevel_parms`, i.e.
+/// SV_SaveSpawnparms -> SV_SpawnServer -> Host_Spawn_f) instead of fresh
+/// `SetNewParms` defaults. All-zero parms fall back to a fresh spawn. Note
+/// `globals.serverflags` restarts at 0 (C carries svs.serverflags across the
+/// map change; the 16-parm contract has no slot for it).
+pub fn load_game_skill_parms(target: str, map_name: str, skill: i32, parms: [f32; 16]) -> Game needs { std.sys.Fs, std.sys.Stdio } fails { q1fs.FsError, q1fs.HunkError, q1fs.BspError, q1qc.ProgsError, q1qc.VmError, std.sys.IoError, FieldsError, LoadError } {
+    let any = false
+    for i in 0..16 {
+        if parms[i] != 0.0 {
+            any = true
+        }
+    }
+    if !any {
+        return load_game_skill(target, map_name, skill)?
+    }
+    bq_load_game_impl(target, map_name, skill, true, parms)?
+}
+
+/// SV_SaveSpawnparms (host_cmd.c / sv_main.c): execute QC `SetChangeParms`
+/// with self = player (edict 1) and other = world, then read `parm1..parm16`
+/// globals. For a dead player (health <= 0) SetChangeParms itself calls
+/// SetNewParms, so the result is a fresh-spawn set. A missing function or a
+/// VmError is logged (bq_exec / the log line) and yields all zeros.
+pub fn Game.changelevel_parms(mut g: Game) -> [f32; 16] {
+    let f_ch = g.srv.funcs.set_change_parms
+    if f_ch == 0 {
+        let line = "changelevel_parms: SetChangeParms missing"
+        g.srv.log.push(line)
+        let z: [f32; 16] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        return z
+    }
+    // SV_SaveSpawnparms runs inside the host frame: time = sv.time, self =
+    // the client edict (bq_exec sets self/other and resolves sound origins).
+    let tofs = g.srv.g.time_g
+    bq_sgf32(mut g.vm, tofs, g.srv.time)
+    let ok = bq_exec(mut g.vm, mut g.srv, f_ch, PLAYER_EDICT, 0, "SetChangeParms")
+    let out: [f32; 16] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    if !ok {
+        return out
+    }
+    for i in 0..NUM_SPAWN_PARMS {
+        out[i] = bq_gf32(g.vm, g.srv.g.parm_ofs(i))
+    }
+    out
+}
+
+priv fn bq_load_game_impl(target: str, map_name: str, skill: i32, use_saved: bool, parms: [f32; 16]) -> Game needs { std.sys.Fs, std.sys.Stdio } fails { q1fs.FsError, q1fs.HunkError, q1fs.BspError, q1qc.ProgsError, q1qc.VmError, std.sys.IoError, FieldsError, LoadError } {
     let fs = open_fs(target)?
     if fs.num_packs() == 0 {
         fail LoadError.NoPacks
@@ -565,8 +638,13 @@ pub fn load_game_skill(target: str, map_name: str, skill: i32) -> Game needs { s
     srv.state = .Active
     vm.set_active(true)
 
-    // Host_ConnectClient/SV_ConnectClient + Host_Spawn_f.
-    spawn_player(mut vm, mut srv)?
+    // Host_ConnectClient/SV_ConnectClient + Host_Spawn_f: fresh SetNewParms
+    // or the saved changelevel parms.
+    if use_saved {
+        spawn_player_parms(mut vm, mut srv, parms)?
+    } else {
+        spawn_player(mut vm, mut srv)?
+    }
     refresh_brush_entities(vm, mut srv)
 
     Game { vm, srv }

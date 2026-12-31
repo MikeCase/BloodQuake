@@ -216,6 +216,10 @@ pub struct Server {
     /// read by the engine after step. Ambient events from boot exist until the
     /// first step clears them.
     pub sounds: Vec<SoundEvent> = Vec.new<SoundEvent>()
+    /// Screen/console messages from HostOps.print this frame (kind PRINT_*,
+    /// raw text). Cleared at the START of Game.step; boot prints (e.g. the
+    /// ClientConnect "player"/" entered the game" bprints) stay until then.
+    pub messages: Vec<ScreenMessage> = Vec.new<ScreenMessage>()
     /// SoundEvent indices whose edict origin still has to be read from the VM
     /// (HostOps.sound has no Vm handle); drained by resolve_sound_origins after
     /// each execute.
@@ -835,8 +839,12 @@ pub fn Server.lightstyle_value(s: Server, style: u64) -> str {
 
 impl q1qc.HostOps for Server {
     fn print(mut h: Server, kind: u64, client: u64, text: str) {
-        let _ = kind
         let _ = client
+        // Screen-message queue for the engine: every print call, raw text.
+        h.messages.push(ScreenMessage {
+            kind: kind.to_u8()
+            text: text.clone()
+        })
         let n0 = text.len()
         let n = n0
         while n > 0 && text.byte(n - 1) == '\n' {

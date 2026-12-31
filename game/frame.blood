@@ -21,6 +21,7 @@ pub fn Game.step(mut g: Game, dt: f32, cmd: Cmd) {
     g.srv.unresolved_sounds.clear()
     g.srv.tempents.clear()
     g.srv.particles.clear()
+    g.srv.messages.clear()
     bq_clear_msgs(mut g.srv)
     match g.srv.state {
         .Loading => return,
