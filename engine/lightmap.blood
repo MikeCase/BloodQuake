@@ -169,8 +169,17 @@ pub fn lm_texel_at(samples: [u8], base: u64, num_styles: u64, styles: [u8; 4], v
 /// `faces[i]` corresponds to `lightmaps[i]`. Pure: no GL; atlases come back
 /// with tex = 0 and zeroed pixels.
 pub fn lm_build_set(lightmaps: [q1fs.FaceLightmap]) -> LightmapSet {
-    let size = LM_ATLAS_SIZE
-    let lim = size - 2
+    lm_build_set_sized(lightmaps, LM_ATLAS_SIZE)
+}
+
+/// Atlas edge length for standalone BSP model lightmaps (maps/b_*.bsp: a
+/// handful of faces each; 128 keeps the per-model atlas at 16 KB).
+pub const LM_MODEL_ATLAS_SIZE: u64 = 128
+
+/// `lm_build_set` with an explicit square atlas edge length.
+pub fn lm_build_set_sized(lightmaps: [q1fs.FaceLightmap], atlas_size: u64) -> LightmapSet {
+    let size = if atlas_size < 8 { 8 } else { atlas_size }
+    let lim = if size > 2 { size - 2 } else { 1 }
     let atlases: Vec<LightAtlas> = []
     let faces: Vec<LmFace> = Vec.with_capacity(lightmaps.len())
     let cx: u64 = 0

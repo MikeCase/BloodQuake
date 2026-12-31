@@ -795,7 +795,7 @@ priv fn sprite_texture(mut loader: EntityLoader, store: q1fs.ModelStore, id: q1f
 ///   rule from R4b).
 /// - sprite: camera-facing billboard.
 /// - none (no model key/classname entry, or placeholder): counted as skipped.
-priv fn append_entities(mut loader: EntityLoader, mut fs: q1fs.Fs, mut store: q1fs.ModelStore, entities: Vec<Entity>, palette: q1fs.Palette) needs { std.sys.Fs, Gl, std.sys.Stdio } {
+priv fn append_entities(mut loader: EntityLoader, mut fs: q1fs.Fs, mut store: q1fs.ModelStore, entities: Vec<Entity>, palette: q1fs.Palette, bsp: q1fs.Bsp) needs { std.sys.Fs, Gl, std.sys.Stdio } {
     for ei in 0..entities.len() {
         let model_field = entities[ei].model.clone()
         let classname = entities[ei].classname.clone()
@@ -837,7 +837,10 @@ priv fn append_entities(mut loader: EntityLoader, mut fs: q1fs.Fs, mut store: q1
                     loader.warnings += 1
                     continue
                 }
-                let mesh = mdl_mesh(mdl, entities[ei].frame, entities[ei].origin, entities[ei].angles)
+                // Alias light at the entity origin (default 'm' lightstyles:
+                // the free-fly viewer has no game/server lightstyle strings).
+                let lit = alias_light(bsp, entities[ei].origin, LightStyles.new(), false)
+                let mesh = mdl_mesh(mdl, entities[ei].frame, entities[ei].origin, entities[ei].angles, lit.1)
                 let tris = mesh.len() / VERTEX_FLOATS / 3
                 loader.entity_triangles += tris
                 loader.entity_vertices += tris * 3
@@ -970,7 +973,7 @@ pub fn draw_sprites(camera: Camera, sprites: [SpriteBillboard]) needs { Gl } {
 /// `with_entities` also places the static BSP entity lists (alias MDL batches,
 /// sprite billboards, `*N` brush instances) through an engine-side ModelStore;
 /// play mode passes false and lets the game snapshot place dynamic entities.
-priv fn load_map_geometry(target: str, map_file: str, with_entities: bool) -> (Scene, WorldStats, q1fs.Palette) needs { std.sys.Fs, Gl, std.sys.Stdio } fails { q1fs.FsError, q1fs.HunkError, q1fs.BspError, q1fs.PaletteError, std.sys.IoError, SceneError } {
+priv fn load_map_geometry(target: str, map_file: str, with_entities: bool) -> (Scene, WorldStats, q1fs.Palette, q1fs.Bsp) needs { std.sys.Fs, Gl, std.sys.Stdio } fails { q1fs.FsError, q1fs.HunkError, q1fs.BspError, q1fs.PaletteError, std.sys.IoError, SceneError } {
     let fs = q1fs.Fs.new(4 * 1024 * 1024)
     let packs = load_packs(mut fs, target)?
     if packs == 0 {
@@ -1085,7 +1088,7 @@ priv fn load_map_geometry(target: str, map_file: str, with_entities: bool) -> (S
         entity_triangles: 0
         entity_vertices: 0
     }
-    append_entities(mut loader, mut fs, mut store, entities, palette)
+    append_entities(mut loader, mut fs, mut store, entities, palette, bsp)
 
     let stats = WorldStats {
         packs
@@ -1133,7 +1136,7 @@ priv fn load_map_geometry(target: str, map_file: str, with_entities: bool) -> (S
         texture_ids: loader.texture_ids
         spawn
     }
-    (scene, stats, palette)
+    (scene, stats, palette, bsp)
 }
 
 /// Load the map for free-fly world mode: geometry + static BSP entity models.
@@ -1145,9 +1148,11 @@ pub fn load_world_scene(target: str, map_file: str) -> (Scene, WorldStats) needs
 /// Load map geometry for play mode: world textures, submodel-0 world batches,
 /// per-submodel brush meshes and the palette (for skin/sprite expansion). No
 /// static BSP entities: the game snapshot places every dynamic entity.
-pub fn load_play_geometry(target: str, map_file: str) -> (Scene, WorldStats, q1fs.Palette) needs { std.sys.Fs, Gl, std.sys.Stdio } fails { q1fs.FsError, q1fs.HunkError, q1fs.BspError, q1fs.PaletteError, std.sys.IoError, SceneError } {
+/// Play mode keeps the parsed BSP too: `q1fs.light_point` needs it to sample
+/// the lightmap under entity origins (`lighting.blood`).
+pub fn load_play_geometry(target: str, map_file: str) -> (Scene, WorldStats, q1fs.Palette, q1fs.Bsp) needs { std.sys.Fs, Gl, std.sys.Stdio } fails { q1fs.FsError, q1fs.HunkError, q1fs.BspError, q1fs.PaletteError, std.sys.IoError, SceneError } {
     let loaded = load_map_geometry(target, map_file, false)?
-    (loaded.0, loaded.1, loaded.2)
+    (loaded.0, loaded.1, loaded.2, loaded.3)
 }
 
 /// Append the loading summary to `out` (pure formatting; no services).

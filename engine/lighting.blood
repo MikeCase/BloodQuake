@@ -1,0 +1,128 @@
+// Copyright (C) 1996-1997 Id Software, Inc.
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License
+// as published by the Free Software Foundation; either version 2
+// of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+//
+// See the GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program; if not, write to the Free Software
+// Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+//
+// R7d entity lighting: sample the world lightmaps under an entity origin
+// (q1fs.light_point = GLQuake R_LightPoint / RecursiveLightPoint,
+// gl_rlight.c:236-357) and turn it into the ambient/shade pair GLQuake feeds
+// to R_DrawAliasModel (gl_rmain.c:476-523).
+//
+// C math matched:
+//   RecursiveLightPoint (gl_rlight.c:319-321):
+//       r += raw_sample[j] * d_lightstylevalue[styles[j]];  r >>= 8;
+//     R_LightPoint (gl_rlight.c:335-352): segment p .. p-(0,0,2048); a leaf
+//     miss (-1) -> 0; no lightdata -> 255.
+//   R_DrawAliasModel (gl_rmain.c:476-523):
+//       ambientlight = shadelight = R_LightPoint(origin);
+//       if (viewent && ambientlight < 24) ambientlight = shadelight = 24;
+//       if (ambientlight > 128) ambientlight = 128;
+//       if (ambientlight + shadelight > 192) shadelight = 192 - ambientlight;
+//       shadelight = shadelight / 200.0;      // vertex scale
+//       vertex colour l = shadedots[lightnormal] * shadelight   (329, 517)
+//   (dlights are not implemented; the player-edict min-8 and the flame
+//   fullbright hacks are skipped.)
+//   Viewmodel: sampled at the view (eye) origin with the min-24 rule
+//   (gl_rmain.c:679-708: `if (j < 24) j = 24;`) and suppressed while
+//   invisible or dead (R_DrawViewModel 648-676).
+
+namespace bqengine
+
+/// Style-weighted light at a traced point (RecursiveLightPoint, gl_rlight.c:
+/// 319-321): `sum_j raw_j * value[style_j] >> 8` (note >> 8, not the >> 7 of
+/// lightmap texels). 0 when the trace missed (no face under the point).
+pub fn light_point_value(lp: q1fs.LightPoint, styles: LightStyles) -> i32 {
+    if !lp.hit {
+        return 0
+    }
+    let sum: i64 = 0
+    for j in 0..lp.num_styles {
+        if j < 4 {
+            let raw = lp.samples[j].to_i64()
+            let si = lp.styles[j].to_u64()
+            let v = styles.at(si).to_i64()
+            if v > 0 {
+                sum += raw * v
+            }
+        }
+    }
+    (sum >> 8).to_i32()
+}
+
+/// Trace the world lightmap under `origin` and weight it with `styles`.
+pub fn light_at(bsp: q1fs.Bsp, origin: [f32; 3], styles: LightStyles) -> i32 {
+    let lp = q1fs.light_point(bsp, origin)
+    light_point_value(lp, styles)
+}
+
+/// R_DrawAliasModel light clamps (gl_rmain.c:476-523): raw R_LightPoint value
+/// -> (ambientlight 0..128, shadelight/200 vertex multiplier 0..0.96).
+/// `is_viewmodel` applies the `ambientlight < 24 -> 24` floor (479-480).
+pub fn alias_light_values(point_value: i32, is_viewmodel: bool) -> (f32, f32) {
+    let raw = if point_value < 0 { 0.0 } else { point_value.to_f32() }
+    let ambient: f32 = raw
+    let shade: f32 = raw
+    let a1 = if is_viewmodel && ambient < 24.0 { 24.0 } else { ambient }
+    let s1 = if is_viewmodel && ambient < 24.0 { 24.0 } else { shade }
+    let a2 = if a1 > 128.0 { 128.0 } else { a1 }
+    let s2 = if a2 + s1 > 192.0 { 192.0 - a2 } else { s1 }
+    let s3 = if s2 < 0.0 { 0.0 } else { s2 }
+    (a2, s3 / 200.0)
+}
+
+/// Alias entity light at `origin`: (ambientlight 0..128, shadelight/200).
+/// `is_viewmodel` = the first-person gun (min-24 rule at the eye origin).
+pub fn alias_light(bsp: q1fs.Bsp, origin: [f32; 3], styles: LightStyles, is_viewmodel: bool) -> (f32, f32) {
+    alias_light_values(light_at(bsp, origin, styles), is_viewmodel)
+}
+
+test "lp_and_alias_light_values" {
+    // Miss -> 0 (C: leaf miss -> 0).
+    let miss = q1fs.LightPoint { hit: false, samples: [200, 0, 0, 0], styles: [0, 255, 255, 255], num_styles: 1 }
+    let st = LightStyles.new()
+    assert light_point_value(miss, st) == 0
+    // Hit, one style 'm' (264): raw 100 -> 100*264 >> 8 = 103 (>>8, not >>7).
+    let hit100 = q1fs.LightPoint { hit: true, samples: [100, 0, 0, 0], styles: [0, 255, 255, 255], num_styles: 1 }
+    assert light_point_value(hit100, st) == 103
+    // Two styles summing: raw 64*264 + 64*264 = 33792 >> 8 = 132.
+    let hit2 = q1fs.LightPoint { hit: true, samples: [64, 64, 0, 0], styles: [0, 1, 255, 255], num_styles: 2 }
+    assert light_point_value(hit2, st) == 132
+    // Brightest style 'z' (550) with raw 255: 140250 >> 8 = 547 (C does not clamp).
+    let hot = LightStyles.new()
+    hot.values[0] = 550
+    let hitz = q1fs.LightPoint { hit: true, samples: [255, 0, 0, 0], styles: [0, 255, 255, 255], num_styles: 1 }
+    assert light_point_value(hitz, hot) == 547
+
+    // R_DrawAliasModel clamps:
+    // v = 100: ambient 100, shade 92 (100+100 > 192) -> 0.46.
+    let a100 = alias_light_values(100, false)
+    assert a100.0 == 100.0 && a100.1 > 0.459 && a100.1 < 0.461
+    // v = 64: ambient 64, shade 64 -> 0.32.
+    let a64 = alias_light_values(64, false)
+    assert a64.0 == 64.0 && a64.1 > 0.319 && a64.1 < 0.321
+    // v = 150: ambient clamped 128, shade 192-128 = 64 -> 0.32.
+    let a150 = alias_light_values(150, false)
+    assert a150.0 == 128.0 && a150.1 > 0.319 && a150.1 < 0.321
+    // v = 0: black without the viewmodel floor.
+    let a0 = alias_light_values(0, false)
+    assert a0.0 == 0.0 && a0.1 == 0.0
+    // Viewmodel: v = 8 -> floor 24 -> shade 24/200 = 0.12; v = 100 unchanged.
+    let vm8 = alias_light_values(8, true)
+    assert vm8.0 == 24.0 && vm8.1 > 0.119 && vm8.1 < 0.121
+    let vm100 = alias_light_values(100, true)
+    assert vm100.0 == 100.0 && vm100.1 > 0.459 && vm100.1 < 0.461
+    // Negative raw (bad trace) -> 0.
+    assert alias_light_values(-5, false).1 == 0.0
+}

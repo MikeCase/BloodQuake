@@ -222,11 +222,12 @@ pub fn brush_vertex(angles_deg: [f32; 3], x: f32, y: f32, z: f32) -> (f32, f32, 
     rotation_apply([-angles_deg[0], angles_deg[1], angles_deg[2]], x, y, z)
 }
 
-/// Alias vertex shade: GLQuake builds a shade vector from the entity yaw
-/// (gl_rmain.c: shadevector = normalize(cos(-yaw), sin(-yaw), 1)) and dots
-/// it with the vertex's quantized normal. Mapped to a 0..1 grey with ambient
-/// 0.45 so faces turned away from the light stay readable.
-pub fn alias_shade(lightnormal: u8, yaw_deg: f32) -> f32 {
+/// GLQuake `shadedots` value (anorm_dots.h table): the vertex normal dotted
+/// with the shade vector built from the entity yaw (gl_rmain.c:519-523:
+/// `shadevector = normalize(cos(-an), sin(-an), 1)`, `an = yaw/180*PI`),
+/// shifted up by one — the generated table equals `1 + dot(anorm,
+/// shadevector)` (verified against anorm_dots.h: values 0.7..2.0). Range 0..2.
+pub fn alias_shade_dot(lightnormal: u8, yaw_deg: f32) -> f32 {
     let idx: u64 = if lightnormal.to_u64() >= NUM_NORMALS { 0 } else { lightnormal.to_u64() }
     let nx = ANORMS[idx * 3]
     let ny = ANORMS[idx * 3 + 1]
@@ -235,8 +236,93 @@ pub fn alias_shade(lightnormal: u8, yaw_deg: f32) -> f32 {
     let lz = 1.0
     let inv = 1.0 / std.f32.pow(c * c + s * s + lz * lz, 0.5)
     let dot = nx * c * inv + ny * s * inv + nz * lz * inv
-    let d = if dot > 0.0 { dot } else { 0.0 }
-    std.f32.clamp(0.45 + 0.75 * d, 0.0, 1.0)
+    std.f32.clamp(1.0 + dot, 0.0, 2.0)
+}
+
+/// Per-vertex alias light scalar: `l = shadedots[lightnormal] * (shadelight /
+/// 200)` (GLQuake GL_DrawAliasFrame, gl_rmain.c:329 `l = shadedots[...] *
+/// shadelight; glColor3f(l, l, l)` with the shadelight/200 scale from
+/// gl_rmain.c:517), clamped 0..1. `shade_norm` comes from
+/// `lighting.blood` (`alias_light` -> (ambientlight, shadelight/200)).
+pub fn alias_vertex_light(lightnormal: u8, yaw_deg: f32, shade_norm: f32) -> f32 {
+    std.f32.clamp(alias_shade_dot(lightnormal, yaw_deg) * shade_norm, 0.0, 1.0)
+}
+
+/// Alias animation blend step in seconds: QC advances entity frames at 10 Hz.
+pub const ANIM_BLEND_STEP: f32 = 0.1
+
+/// Per-entity animation blend state: `prev` -> `cur` frame over `t` in 0..1.
+@derive(Copy) pub struct AnimEntry {
+    pub model: u32 = 0
+    pub prev: u32 = 0
+    pub cur: u32 = 0
+    pub t: f32 = 1.0
+}
+
+/// Advance one entry for `frame` of `model` after `dt` seconds: a different
+/// model resets to a static frame; a new frame starts a blend (prev = old cur,
+/// cur = new, t = 0); otherwise t grows by dt / ANIM_BLEND_STEP clamped to 1.
+pub fn anim_step(e: AnimEntry, model: u32, frame: u32, dt: f32) -> AnimEntry {
+    if e.model != model {
+        return AnimEntry { model, prev: frame, cur: frame, t: 1.0 }
+    }
+    if e.cur != frame {
+        return AnimEntry { model, prev: e.cur, cur: frame, t: 0.0 }
+    }
+    let nt = e.t + dt / ANIM_BLEND_STEP
+    AnimEntry { model, prev: e.prev, cur: e.cur, t: if nt > 1.0 { 1.0 } else { nt } }
+}
+
+/// Per-snapshot-index animation state for the entities in `Snapshot.entities`
+/// (the list is rebuilt in edict order each frame, so indices stay put while
+/// the entity count is unchanged; a count change or a different model at an
+/// index resets that slot). `blends` counts frame transitions (prev != cur),
+/// `blend_frames` counts frames where an entity actually rendered a blend.
+pub struct AnimState {
+    pub entries: Vec<AnimEntry>
+    pub blends: u64
+    pub blend_frames: u64
+}
+
+pub fn AnimState.new() -> AnimState {
+    AnimState { entries: [], blends: 0, blend_frames: 0 }
+}
+
+pub fn AnimState.reset(mut a: AnimState) {
+    a.entries.clear()
+}
+
+/// Advance every snapshot entity's entry by `dt` (new list size -> fresh
+/// static entries; else `anim_step` per index).
+pub fn AnimState.advance(mut a: AnimState, entities: [RenderEntity], dt: f32) {
+    if a.entries.len() != entities.len() {
+        let fresh: Vec<AnimEntry> = Vec.with_capacity(entities.len())
+        for i in 0..entities.len() {
+            fresh.push(AnimEntry { model: entities[i].model, prev: entities[i].frame, cur: entities[i].frame, t: 1.0 })
+        }
+        a.entries = fresh
+        return
+    }
+    for i in 0..a.entries.len() {
+        let old = a.entries[i]
+        let ne = anim_step(old, entities[i].model, entities[i].frame, dt)
+        if ne.cur != old.cur && ne.prev != ne.cur {
+            a.blends += 1
+        }
+        if ne.prev != ne.cur && ne.t < 1.0 {
+            a.blend_frames += 1
+        }
+        a.entries[i] = ne
+    }
+}
+
+/// Entry for snapshot index `i` (static default when missing).
+pub fn AnimState.entry(a: AnimState, i: u64) -> AnimEntry {
+    if i < a.entries.len() {
+        a.entries[i]
+    } else {
+        AnimEntry {}
+    }
 }
 
 /// Palette-expand an 8-bit indexed image into RGB8 (3 bytes per pixel).
@@ -272,13 +358,22 @@ pub fn expand_rgba(palette: q1fs.Palette, pixels: [u8]) -> Vec<u8> {
     out
 }
 
-/// Build the static interleaved mesh (8 f32 per vertex: world x,y,z; u,v;
-/// shade r,g,b) for one MDL entity at frame `frame`, pose 0. UVs follow
-/// gl_mesh.c BuildTris: s = (s + onseam/2 + 0.5) / skinwidth on back-side
-/// triangles (facesfront == 0), t = (t + 0.5) / skinheight, no v-flip.
-/// Positions are pose-0 `vertex_position` rotated by `angles` and translated
-/// by `origin`; colours are `alias_shade` grey (0..1).
-pub fn mdl_mesh(mdl: q1fs.Mdl, frame: i64, origin: [f32; 3], angles: [f32; 3]) -> Vec<f32> {
+/// Build the interleaved mesh (8 f32 per vertex: world x,y,z; u,v; light
+/// r,g,b) for one MDL entity at frame `frame`, pose 0. UVs follow gl_mesh.c
+/// BuildTris: s = (s + onseam/2 + 0.5) / skinwidth on back-side triangles
+/// (facesfront == 0), t = (t + 0.5) / skinheight, no v-flip. Positions are
+/// `vertex_position` rotated by `angles` and translated by `origin`; colour
+/// is `alias_vertex_light(lightnormalindex, yaw, shade_norm)` (GLQuake's
+/// `shadedots * shadelight/200`); `shade_norm` comes from `lighting.blood`.
+pub fn mdl_mesh(mdl: q1fs.Mdl, frame: i64, origin: [f32; 3], angles: [f32; 3], shade_norm: f32) -> Vec<f32> {
+    mdl_mesh_blend(mdl, frame, frame, 1.0, origin, angles, shade_norm)
+}
+
+/// Same as `mdl_mesh` but blending pose `prev_frame` -> `cur_frame` by `t`
+/// (0..1): positions are lerped in model space before the entity rotation
+/// (every pose has the same vertex count); shading uses the current frame's
+/// lightnormalindex. `t >= 0.999` or prev == cur takes the single-frame path.
+pub fn mdl_mesh_blend(mdl: q1fs.Mdl, prev_frame: i64, cur_frame: i64, t: f32, origin: [f32; 3], angles: [f32; 3], shade_norm: f32) -> Vec<f32> {
     let mesh: Vec<f32> = Vec.with_capacity(q1fs.Mdl.triangle_count(mdl) * 3 * VERTEX_FLOATS)
     let frame_count = q1fs.Mdl.frame_count(mdl)
     let sw = mdl.skinwidth.to_f32()
@@ -286,8 +381,15 @@ pub fn mdl_mesh(mdl: q1fs.Mdl, frame: i64, origin: [f32; 3], angles: [f32; 3]) -
     if frame_count == 0 || sw <= 0.0 || sh <= 0.0 {
         return mesh
     }
-    let frame_idx: u64 = if frame < 0 || frame.to_u64() >= frame_count { 0 } else { frame.to_u64() }
-    let .Some(pose) = q1fs.Mdl.frame_vertices(mdl, frame_idx, 0) else {
+    let cur_idx: u64 = if cur_frame < 0 || cur_frame.to_u64() >= frame_count { 0 } else { cur_frame.to_u64() }
+    let prev_raw: u64 = if prev_frame < 0 || prev_frame.to_u64() >= frame_count { cur_idx } else { prev_frame.to_u64() }
+    let blend = std.f32.clamp(t, 0.0, 1.0)
+    let single = blend >= 0.999 || prev_raw == cur_idx
+    let prev_idx: u64 = if single { cur_idx } else { prev_raw }
+    let .Some(pose) = q1fs.Mdl.frame_vertices(mdl, cur_idx, 0) else {
+        return mesh
+    }
+    let .Some(pose_prev) = q1fs.Mdl.frame_vertices(mdl, prev_idx, 0) else {
         return mesh
     }
     let numtris = q1fs.Mdl.triangle_count(mdl)
@@ -295,10 +397,21 @@ pub fn mdl_mesh(mdl: q1fs.Mdl, frame: i64, origin: [f32; 3], angles: [f32; 3]) -
     if mdl.triangles.len() < numtris {
         return mesh
     }
+    let sx = mdl.scale[0]
+    let sy = mdl.scale[1]
+    let sz = mdl.scale[2]
+    let ox = mdl.scale_origin[0]
+    let oy = mdl.scale_origin[1]
+    let oz = mdl.scale_origin[2]
     let yaw_deg = angles[1]
-    let t: u64 = 0
-    while t < numtris {
-        let tri = mdl.triangles[t]
+    // Entity rotation trigs hoisted out of the vertex loop (rotation_apply
+    // recomputes 3 sin_cos per call): identical Rz(yaw)*Ry(-pitch)*Rx(roll).
+    let (pitch_s, pitch_c) = std.f32.sin_cos(-angles[0] * DEG_TO_RAD)
+    let (yaw_s, yaw_c) = std.f32.sin_cos(angles[1] * DEG_TO_RAD)
+    let (roll_s, roll_c) = std.f32.sin_cos(angles[2] * DEG_TO_RAD)
+    let t_i: u64 = 0
+    while t_i < numtris {
+        let tri = mdl.triangles[t_i]
         let facesfront = tri.facesfront != 0
         let c: u64 = 0
         while c < 3 {
@@ -313,13 +426,38 @@ pub fn mdl_mesh(mdl: q1fs.Mdl, frame: i64, origin: [f32; 3], angles: [f32; 3]) -
             let s = if !facesfront && st.onseam != 0 { s0 + sw * 0.5 } else { s0 }
             let u = (s + 0.5) / sw
             let v = (st.t.to_f32() + 0.5) / sh
-            let pos = q1fs.Mdl.vertex_position(mdl, frame_idx, 0, vi) ?? [0.0, 0.0, 0.0]
-            let (rx, ry, rz) = rotation_apply(angles, pos[0], pos[1], pos[2])
-            let shade = alias_shade(pose[vi].lightnormalindex, yaw_deg)
+            // Lerp the raw pose bytes, then scale + scale_origin (same as
+            // vertex_position: v*scale + scale_origin) — avoids two
+            // vertex_position lookups per vertex.
+            let tv1 = pose[vi]
+            let pos: [f32; 3] = if single {
+                [tv1.v[0].to_f32() * sx + ox, tv1.v[1].to_f32() * sy + oy, tv1.v[2].to_f32() * sz + oz]
+            } else {
+                let tv0 = if vi < pose_prev.len() { pose_prev[vi] } else { tv1 }
+                let x0 = tv0.v[0].to_f32()
+                let y0 = tv0.v[1].to_f32()
+                let z0 = tv0.v[2].to_f32()
+                let x1 = tv1.v[0].to_f32()
+                let y1 = tv1.v[1].to_f32()
+                let z1 = tv1.v[2].to_f32()
+                [
+                    (x0 + (x1 - x0) * blend) * sx + ox,
+                    (y0 + (y1 - y0) * blend) * sy + oy,
+                    (z0 + (z1 - z0) * blend) * sz + oz,
+                ]
+            }
+            let y1 = pos[1] * roll_c - pos[2] * roll_s
+            let z1 = pos[1] * roll_s + pos[2] * roll_c
+            let x2 = pos[0] * pitch_c + z1 * pitch_s
+            let z2 = -pos[0] * pitch_s + z1 * pitch_c
+            let rx = x2 * yaw_c - y1 * yaw_s
+            let ry = x2 * yaw_s + y1 * yaw_c
+            let rz = z2
+            let shade = alias_vertex_light(pose[vi].lightnormalindex, yaw_deg, shade_norm)
             push_vertex(mut mesh, rx + origin[0], ry + origin[1], rz + origin[2], u, v, shade, shade, shade)
             c += 1
         }
-        t += 1
+        t_i += 1
     }
     mesh
 }
@@ -360,19 +498,153 @@ test "brush_rotation" {
 }
 
 test "alias_shade_table" {
-    // Index 5 is the +Z normal, index 84 is -Z: top face is brighter than bottom.
-    let top = alias_shade(5, 0.0)
-    let bottom = alias_shade(84, 0.0)
-    assert top > 0.9 && bottom >= 0.44 && bottom < 0.46
-    assert top <= 1.0 && bottom >= 0.0
-    // Out-of-range index falls back to normal 0 (no trap).
-    let oob = alias_shade(200, 45.0)
-    assert oob >= 0.0 && oob <= 1.0
-    // Yaw rotates the light: index 52 is the +X normal, 143 is -X. At yaw 0 the
-    // light vector leans +X (cos 0, sin 0, 1), so +X is bright and -X is dim;
-    // yaw 180 swaps them.
-    let posx_at_0 = alias_shade(52, 0.0)
-    let negx_at_0 = alias_shade(143, 0.0)
-    let posx_at_180 = alias_shade(52, 180.0)
-    assert posx_at_0 > 0.9 && negx_at_0 < 0.5 && posx_at_180 < 0.5
+    // GLQuake shadedots = 1 + dot(anorm, normalize(cos(-yaw), sin(-yaw), 1)):
+    // at yaw 0 the shade vector is (0.707, 0, 0.707); +Z (index 5) gives
+    // 1 + 0.707 = 1.707, -Z (index 84) 1 - 0.707 = 0.293.
+    let top = alias_shade_dot(5, 0.0)
+    let bottom = alias_shade_dot(84, 0.0)
+    assert top > 1.70 && top < 1.715
+    assert bottom > 0.285 && bottom < 0.30
+    // Out-of-range index falls back to normal 0 (no trap), value stays 0..2.
+    let oob = alias_shade_dot(200, 45.0)
+    assert oob >= 0.0 && oob <= 2.0
+    // Yaw rotates the light: index 52 is the +X normal, 143 is -X. At yaw 0
+    // the light leans +X, so +X is bright and -X dim; yaw 180 swaps them.
+    assert alias_shade_dot(52, 0.0) > 1.70 && alias_shade_dot(143, 0.0) < 0.30
+    assert alias_shade_dot(52, 180.0) < 0.30 && alias_shade_dot(143, 180.0) > 1.70
+    // Vertex light = shadedots * (shadelight/200) clamped 0..1: with the
+    // gl_rmain.c v=100 light (shadelight 92 -> 0.46): +Z -> 1.707*0.46 = 0.785,
+    // -Z -> 0.293*0.46 = 0.135. Bright light (0.96) with +Z clamps at 1.0.
+    let l_top = alias_vertex_light(5, 0.0, 0.46)
+    let l_bot = alias_vertex_light(84, 0.0, 0.46)
+    assert l_top > 0.78 && l_top < 0.79 && l_bot > 0.13 && l_bot < 0.14
+    assert alias_vertex_light(5, 0.0, 0.96) == 1.0
+    assert alias_vertex_light(84, 0.0, 0.96) > 0.28 && alias_vertex_light(84, 0.0, 0.96) < 0.285
+    assert alias_vertex_light(84, 0.0, 0.0) == 0.0
+}
+
+priv fn anim_test_mdl() -> q1fs.Mdl {
+    // Two frames, one triangle (3 verts): frame 0 at x 0/10/0, frame 1 shifted
+    // +10 in x. Vertices use normal 5 (+Z), scale 1, scale_origin 0.
+    let empty_name: [u8; 16] = [0u8; 16]
+    let tv0: Vec<q1fs.TriVert> = [q1fs.TriVert { v: [0, 0, 0], lightnormalindex: 5 }, q1fs.TriVert { v: [10, 0, 0], lightnormalindex: 5 }, q1fs.TriVert { v: [0, 10, 0], lightnormalindex: 5 }]
+    let tv1: Vec<q1fs.TriVert> = [q1fs.TriVert { v: [10, 0, 0], lightnormalindex: 5 }, q1fs.TriVert { v: [20, 0, 0], lightnormalindex: 5 }, q1fs.TriVert { v: [10, 10, 0], lightnormalindex: 5 }]
+    let bb = q1fs.TriVert { v: [0, 0, 0], lightnormalindex: 0 }
+    let poses0: Vec<q1fs.MdlPose> = [q1fs.MdlPose { bboxmin: bb, bboxmax: bb, name: empty_name, verts: tv0 }]
+    let poses1: Vec<q1fs.MdlPose> = [q1fs.MdlPose { bboxmin: bb, bboxmax: bb, name: empty_name, verts: tv1 }]
+    let iv: Vec<f32> = []
+    let frames: Vec<q1fs.MdlFrame> = [
+        q1fs.MdlFrame { kind: 0, bboxmin: bb, bboxmax: bb, name: empty_name, intervals: iv.clone(), poses: poses0 },
+        q1fs.MdlFrame { kind: 0, bboxmin: bb, bboxmax: bb, name: empty_name, intervals: iv, poses: poses1 },
+    ]
+    let st: Vec<q1fs.StVert> = [
+        q1fs.StVert { onseam: 0, s: 0, t: 0 },
+        q1fs.StVert { onseam: 0, s: 16, t: 0 },
+        q1fs.StVert { onseam: 0, s: 0, t: 16 },
+    ]
+    let tris: Vec<q1fs.MdlTriangle> = [q1fs.MdlTriangle { facesfront: 1, vertindex: [0, 1, 2] }]
+    q1fs.Mdl {
+        version: 6
+        flags: 0
+        scale: [1.0, 1.0, 1.0]
+        scale_origin: [0.0, 0.0, 0.0]
+        boundingradius: 100.0
+        eyeposition: [0.0, 0.0, 0.0]
+        numskins: 0
+        skinwidth: 64
+        skinheight: 64
+        numverts: 3
+        numtris: 1
+        numframes: 2
+        synctype: 0
+        size: 1.0
+        skins: []
+        stverts: st
+        triangles: tris
+        frames
+    }
+}
+
+test "alias_blend_frames" {
+    let mdl = anim_test_mdl()
+    let origin: [f32; 3] = [100.0, 200.0, 300.0]
+    let angles: [f32; 3] = [0.0, 0.0, 0.0]
+    let sn: f32 = 0.46
+    let exp_shade = alias_vertex_light(5, 0.0, sn)
+    // t = 0 -> frame 0 positions; t = 1 -> frame 1 positions; t = 0.5 midway.
+    let m0 = mdl_mesh_blend(mdl, 0, 1, 0.0, origin, angles, sn)
+    let m1 = mdl_mesh_blend(mdl, 0, 1, 1.0, origin, angles, sn)
+    let mh = mdl_mesh_blend(mdl, 0, 1, 0.5, origin, angles, sn)
+    assert m0.len() == 3 * VERTEX_FLOATS && m1.len() == m0.len() && mh.len() == m0.len()
+    // Vertex 0 world x: frame 0 -> 100, frame 1 -> 110, mid -> 105.
+    assert m0[0] > 99.99 && m0[0] < 100.01
+    assert m1[0] > 109.99 && m1[0] < 110.01
+    assert mh[0] > 104.99 && mh[0] < 105.01
+    // Vertex 1 x: 110 / 120 / 115.
+    let v1 = VERTEX_FLOATS
+    assert m0[v1] > 109.99 && m0[v1] < 110.01
+    assert m1[v1] > 119.99 && m1[v1] < 120.01
+    assert mh[v1] > 114.99 && mh[v1] < 115.01
+    // y/z pass through the origin offset unchanged (105? no: y 200 + 0).
+    assert mh[1] > 199.99 && mh[1] < 200.01 && m1[1] > 199.99 && m1[1] < 200.01
+    // UVs are frame independent (s 0.5/64 -> 0.0078 for vertex 0).
+    assert m0[3] > 0.0078 && m0[3] < 0.0079 && mh[3] == m0[3]
+    // Shade colour = alias_vertex_light (+Z normal, yaw 0, shade 0.46).
+    assert m0[5] > exp_shade - 0.0001 && m0[5] < exp_shade + 0.0001
+    assert m1[5] == m0[5] && mh[5] == m0[5]
+    // mdl_mesh(f, ...) == mdl_mesh_blend(f, f, 1): single-frame path.
+    let s0 = mdl_mesh(mdl, 0, origin, angles, sn)
+    assert s0.len() == m0.len() && s0[0] == m0[0] && s0[v1] == m0[v1]
+    // Out-of-range frames clamp to frame 0; blend with same frame is static.
+    let oob = mdl_mesh_blend(mdl, 9, 9, 0.5, origin, angles, sn)
+    assert oob[0] > 99.99 && oob[0] < 100.01
+}
+
+test "anim_step_state" {
+    // New model -> static entry at the frame, no blend.
+    let e0 = anim_step(AnimEntry {}, 7, 3, 0.016)
+    assert e0.model == 7 && e0.prev == 3 && e0.cur == 3 && e0.t == 1.0
+    // Same frame -> t advances by dt/0.1, clamped at 1.
+    let e1 = anim_step(AnimEntry { model: 7, prev: 3, cur: 3, t: 0.5 }, 7, 3, 0.016)
+    assert e1.t > 0.65 && e1.t < 0.67
+    let e2 = anim_step(AnimEntry { model: 7, prev: 3, cur: 3, t: 0.98 }, 7, 3, 0.1)
+    assert e2.t == 1.0
+    // New frame -> prev = old cur, cur = new, t = 0.
+    let e3 = anim_step(e0, 7, 4, 0.016)
+    assert e3.prev == 3 && e3.cur == 4 && e3.t == 0.0
+    // Subsequent frames grow t from there; 0.1 s total to reach 1.
+    let e4 = anim_step(e3, 7, 4, 0.05)
+    assert e4.t > 0.49 && e4.t < 0.51 && e4.prev == 3 && e4.cur == 4
+    let e5 = anim_step(e4, 7, 4, 0.05)
+    assert e5.t == 1.0
+
+    // AnimState.advance: initial list -> static; count change resets; frame
+    // transitions count blends and blend frames.
+    let st = AnimState.new()
+    let ents: Vec<RenderEntity> = [
+        RenderEntity { model: 1, origin: [0.0, 0.0, 0.0], angles: [0.0, 0.0, 0.0], frame: 0, skin: 0, effects: 0 },
+        RenderEntity { model: 2, origin: [10.0, 0.0, 0.0], angles: [0.0, 0.0, 0.0], frame: 5, skin: 0, effects: 0 },
+    ]
+    st.advance(ents.view_of(), 0.016)
+    assert st.entries.len() == 2 && st.blends == 0 && st.entry(0).cur == 0 && st.entry(1).cur == 5
+    // Entity 0 advances to frame 1 -> blend starts...
+    let ents2: Vec<RenderEntity> = [
+        RenderEntity { model: 1, origin: [0.0, 0.0, 0.0], angles: [0.0, 0.0, 0.0], frame: 1, skin: 0, effects: 0 },
+        RenderEntity { model: 2, origin: [10.0, 0.0, 0.0], angles: [0.0, 0.0, 0.0], frame: 5, skin: 0, effects: 0 },
+    ]
+    st.advance(ents2.view_of(), 0.016)
+    assert st.blends == 1 && st.entry(0).prev == 0 && st.entry(0).cur == 1 && st.entry(0).t < 0.2 && st.blend_frames == 1
+    // ... and grows t on following frames (after 6 more 16 ms frames ~0.96 s).
+    for k in 0..6 {
+        st.advance(ents2.view_of(), 0.016)
+    }
+    assert st.entry(0).t > 0.9 && st.entry(0).t <= 1.0
+    // Entity count change -> table rebuilt static (no blends).
+    let ents3: Vec<RenderEntity> = [
+        RenderEntity { model: 1, origin: [0.0, 0.0, 0.0], angles: [0.0, 0.0, 0.0], frame: 3, skin: 0, effects: 0 },
+    ]
+    let b_before = st.blends
+    st.advance(ents3.view_of(), 0.016)
+    assert st.entries.len() == 1 && st.blends == b_before && st.entry(0).cur == 3 && st.entry(0).t == 1.0
+    assert st.entry(5).model == 0 && st.entry(5).t == 1.0
 }

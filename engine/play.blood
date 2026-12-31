@@ -226,6 +226,70 @@ pub fn apply_debug_powerups(mut s: Snapshot, spec: str) {
     }
 }
 
+/// `--debug-flashes "damage=0.6,bonus=0.2,water=water|slime|lava"`: force the
+/// snapshot cshift fields after fill_snapshot for tint screenshots. `water`
+/// sets watertype (-3 water / -4 slime / -5 lava) and waterlevel 3;
+/// `waterlevel=N` overrides the level (0..3).
+pub fn apply_debug_flashes(mut s: Snapshot, spec: str) {
+    let parts = spec.split(",")
+    for i in 0..parts.len() {
+        let p = parts[i].trim()
+        let eq = p.find("=") ?? p.len()
+        if eq < p.len() {
+            let k = p[0..eq].trim()
+            let v = p[eq + 1..].trim()
+            if k == "damage" {
+                let n: Option<f32> = try {
+                    .Some(std.num.parse_f64(v)?.to_f32())
+                } catch {
+                    std.Malformed { .. } => .None
+                }
+                match n {
+                    .Some(x) => {
+                        s.damage_flash = x
+                    }
+                    .None => {}
+                }
+            } else if k == "bonus" {
+                let n: Option<f32> = try {
+                    .Some(std.num.parse_f64(v)?.to_f32())
+                } catch {
+                    std.Malformed { .. } => .None
+                }
+                match n {
+                    .Some(x) => {
+                        s.bonus_flash = x
+                    }
+                    .None => {}
+                }
+            } else if k == "water" {
+                if v == "water" {
+                    s.watertype = -3
+                    s.waterlevel = 3
+                } else if v == "slime" {
+                    s.watertype = -4
+                    s.waterlevel = 3
+                } else if v == "lava" {
+                    s.watertype = -5
+                    s.waterlevel = 3
+                }
+            } else if k == "waterlevel" {
+                let n: Option<f32> = try {
+                    .Some(std.num.parse_f64(v)?.to_f32())
+                } catch {
+                    std.Malformed { .. } => .None
+                }
+                match n {
+                    .Some(x) => {
+                        s.waterlevel = std.f32.clamp(x, 0.0, 3.0).to_u8()
+                    }
+                    .None => {}
+                }
+            }
+        }
+    }
+}
+
 /// Keys / buttons held between SDL events during play.
 @derive(Copy) priv struct PlayKeys {
     forward: bool = false
@@ -279,6 +343,13 @@ priv fn build_play_cmd(keys: PlayKeys, script: PlayScript, frame: u64, view_angl
     }
 }
 
+/// Cached alias light for one snapshot index (Copy, 32 bytes).
+@derive(Copy) priv struct LcEntry {
+    o: [f32; 3] = [0.0, 0.0, 0.0]
+    epoch: u64 = 0xFFFFFFFFFFFFFFFF
+    shade: f32 = 0.0
+}
+
 /// Render-side state for a play session: palette for skin/sprite expansion,
 /// GL texture cache, scratch sprite list and per-frame entity counters.
 priv struct PlayRender {
@@ -286,10 +357,17 @@ priv struct PlayRender {
     tex_cache: Map<str, u32>
     texture_ids: Vec<u32>
     sprites: Vec<SpriteBillboard>
-    /// Cached GL batches for standalone BSP models (`maps/b_*.bsp`): model id
-    /// parallel to `bsp_batches` (each entry's textures are in `texture_ids`).
+    /// Cached lit draw data for standalone BSP models (`maps/b_*.bsp`, the
+    /// pickup boxes): model id parallel to `bsp_lit` / `bsp_lms`. Each model
+    /// has its own textures + a small lightmap atlas (atlas textures live in
+    /// `texture_ids` so `clear_play_textures` frees them).
     bsp_ids: Vec<u64>
-    bsp_batches: Vec<Vec<DrawBatch>>
+    bsp_lit: Vec<Vec<LitBatch>>
+    bsp_lms: Vec<LightmapSet>
+    /// Per-snapshot-index alias light cache: recomputed only when the entity
+    /// origin moved or the lightstyle epoch changed (static items pickups and
+    /// monsters standing still sample the lightmap once).
+    light_cache: Vec<LcEntry>
     warnings: u64
     entity_brush: u64
     entity_bsp: u64
@@ -379,10 +457,16 @@ priv fn sprite_tex(mut pr: PlayRender, store: q1fs.ModelStore, id: q1fs.ModelId,
     tex
 }
 
-/// Get (or build once) the GL batches for a standalone BSP model
+/// Get (or build once) the lit draw data for a standalone BSP model
 /// (`maps/b_*.bsp`, ModelHandle.BspModel): expand its own WorldTexture list to
-/// RGB GL textures and convert its WorldBatches to interleaved 8-f32 meshes.
-/// Returns the cache index in `pr.bsp_batches`, or .None on failure.
+/// GL textures (mips), pack `BspModelData.lightmaps` into a small
+/// LM_MODEL_ATLAS_SIZE LightmapSet (filled + uploaded with the default
+/// lightstyle value; lightstyles are re-applied every frame in run_play like
+/// the world atlases) and convert its WorldBatches to LitBatches (base uv +
+/// atlas lightmap uv; vertices with lm == 0xFFFFFFFF get the white texel).
+/// Empty lightmaps -> an empty set -> every LitBatch has lightmap 0, which
+/// disables unit 1 in `draw_lit_mesh` (unlit white fallback).
+/// Returns the cache index in `pr.bsp_lit`, or .None on failure.
 priv fn bsp_model_batches(mut pr: PlayRender, store: q1fs.ModelStore, id: q1fs.ModelId) -> Option<u64> needs { Gl } {
     let key = id.to_u64()
     for i in 0..pr.bsp_ids.len() {
@@ -410,20 +494,21 @@ priv fn bsp_model_batches(mut pr: PlayRender, store: q1fs.ModelStore, id: q1fs.M
         }
         tids.push(tex)
     }
-    let batches: Vec<DrawBatch> = Vec.with_capacity(data.batches.len())
-    for bi in 0..data.batches.len() {
-        let tex_index = data.batches[bi].texture
-        let tid: u32 = if tex_index < tids.len() { tids[tex_index] } else { 0 }
-        let vs = data.batches[bi].vertices.view_of()
-        let mesh: Vec<f32> = Vec.with_capacity(vs.len() * VERTEX_FLOATS)
-        for vi in 0..vs.len() {
-            let v = vs[vi]
-            push_vertex(mut mesh, v.x, v.y, v.z, v.u, v.v, v.r.to_f32() / 255.0, v.g.to_f32() / 255.0, v.b.to_f32() / 255.0)
+    let lms = lm_build_set_sized(data.lightmaps.view_of(), LM_MODEL_ATLAS_SIZE)
+    lms.fill()
+    lms.upload()
+    for ai in 0..lms.atlases.len() {
+        let at = lms.atlas_tex(ai)
+        if at != 0 {
+            pr.texture_ids.push(at)
         }
-        batches.push(DrawBatch { texture: tid, mesh })
     }
+    let sky0: Vec<SkyBatch> = []
+    let turb0: Vec<TurbBatch> = []
+    let conv = convert_world_batches(data.batches.view_of(), tids.view_of(), lms, data.textures.view_of(), mut sky0, mut turb0)
     pr.bsp_ids.push(key)
-    pr.bsp_batches.push(batches)
+    pr.bsp_lit.push(conv.0)
+    pr.bsp_lms.push(lms)
     .Some(pr.bsp_ids.len() - 1)
 }
 
@@ -452,18 +537,26 @@ pub fn snapshot_counts(store: q1fs.ModelStore, entities: [RenderEntity]) -> (u64
 ///   - Brush { submodel } -> the shared map-space submodel batches with the
 ///     GLQuake brush transform (translate origin; Rz(yaw), Ry(+pitch), Rx(roll));
 ///     submodel 0 / unknown are counted as placeholders and skipped.
-///   - Alias -> `mdl_mesh` at the entity origin/angles/frame (`store.alias`),
-///     RGB skin texture from the palette.
-///   - Sprite -> camera-facing billboard quad (`store.sprite`), RGBA alpha test.
-///   - None (kind-0 placeholders like `maps/b_*.bsp`) -> skipped.
+///   - BspModel -> the cached per-model lit batches (lightmapped pickup boxes)
+///     with the same brush transform.
+///   - Alias -> `mdl_mesh` / `mdl_mesh_blend` (10 Hz frame interpolation from
+///     `anim`) at the entity origin/angles, RGB skin texture, lit from
+///     `alias_light(bsp, origin, styles)` (ambient/shade clamps of
+///     R_DrawAliasModel).
+///   - Sprite -> camera-facing billboard quad (`store.sprite`), fullbright
+///     (C R_DrawSpriteModel) RGBA alpha test.
+///   - None -> placeholder count.
 /// Counts are recorded in `pr` for the end-of-run summary.
-priv fn draw_snapshot_entities(mut pr: PlayRender, store: q1fs.ModelStore, brush_meshes: [Vec<LitBatch>], entities: [RenderEntity], camera: Camera) needs { Gl } {
+priv fn draw_snapshot_entities(mut pr: PlayRender, store: q1fs.ModelStore, brush_meshes: [Vec<LitBatch>], entities: [RenderEntity], camera: Camera, bsp: q1fs.Bsp, styles: LightStyles, style_epoch: u64, anim: AnimState) needs { Gl } {
     pr.sprites.clear()
     pr.entity_brush = 0
     pr.entity_bsp = 0
     pr.entity_alias = 0
     pr.entity_sprite = 0
     pr.entity_placeholder = 0
+    if pr.light_cache.len() < entities.len() {
+        pr.light_cache = Vec.filled(entities.len(), LcEntry {})
+    }
     for i in 0..entities.len() {
         let re = entities[i]
         let id: q1fs.ModelId = re.model
@@ -495,7 +588,7 @@ priv fn draw_snapshot_entities(mut pr: PlayRender, store: q1fs.ModelStore, brush
                 // R_DrawBrushModel transform (Rz(yaw) Ry(+pitch) Rx(roll)).
                 let cached = bsp_model_batches(mut pr, store, id)
                 if cached is .Some(k) {
-                    let count = pr.bsp_batches[k].len()
+                    let count = pr.bsp_lit[k].len()
                     if count > 0 {
                         Gl.push_matrix()
                         Gl.translatef(re.origin[0], re.origin[1], re.origin[2])
@@ -503,7 +596,7 @@ priv fn draw_snapshot_entities(mut pr: PlayRender, store: q1fs.ModelStore, brush
                         Gl.rotatef(re.angles[0], 0.0, 1.0, 0.0)
                         Gl.rotatef(re.angles[2], 1.0, 0.0, 0.0)
                         for bi in 0..count {
-                            draw_textured_mesh(pr.bsp_batches[k][bi].texture, pr.bsp_batches[k][bi].mesh.view_of())
+                            draw_lit_mesh(pr.bsp_lit[k][bi].texture, pr.bsp_lit[k][bi].lightmap, pr.bsp_lit[k][bi].mesh.view_of())
                         }
                         Gl.pop_matrix()
                     }
@@ -521,8 +614,34 @@ priv fn draw_snapshot_entities(mut pr: PlayRender, store: q1fs.ModelStore, brush
                     pr.warnings += 1
                     continue
                 }
-                let mesh = mdl_mesh(mdl, re.frame.to_i64(), re.origin, re.angles)
-                draw_textured_mesh(tex, mesh.view_of())
+                // Entity light at the origin (R_LightPoint + R_DrawAliasModel
+                // clamps), cached per index: reused while the lightstyle epoch
+                // is unchanged and the origin stays within 12 units of the last
+                // sample (q1fs.light_point is a full BSP trace, ~0.1 ms — a
+                // moving monster does not need a fresh trace every frame);
+                // plus the 10 Hz frame blend.
+                let shade: f32 = 0.0
+                let cached = i < pr.light_cache.len() && pr.light_cache[i].epoch == style_epoch && {
+                    let dx = pr.light_cache[i].o[0] - re.origin[0]
+                    let dy = pr.light_cache[i].o[1] - re.origin[1]
+                    let dz = pr.light_cache[i].o[2] - re.origin[2]
+                    dx * dx + dy * dy + dz * dz <= 144.0
+                }
+                if cached {
+                    shade = pr.light_cache[i].shade
+                } else {
+                    let lit = alias_light(bsp, re.origin, styles, false)
+                    shade = lit.1
+                    pr.light_cache[i] = LcEntry { o: re.origin, epoch: style_epoch, shade }
+                }
+                let ae = anim.entry(i)
+                if ae.model == re.model && ae.prev != ae.cur && ae.t < 1.0 {
+                    let meshb = mdl_mesh_blend(mdl, ae.prev.to_i64(), ae.cur.to_i64(), ae.t, re.origin, re.angles, shade)
+                    draw_textured_mesh(tex, meshb.view_of())
+                } else {
+                    let mesh = mdl_mesh(mdl, re.frame.to_i64(), re.origin, re.angles, shade)
+                    draw_textured_mesh(tex, mesh.view_of())
+                }
                 pr.entity_alias += 1
             }
             .Sprite { .. } => {
@@ -577,7 +696,7 @@ priv fn draw_snapshot_entities(mut pr: PlayRender, store: q1fs.ModelStore, brush
 /// (gl_rmain.c:710-713). `bob` (V_CalcBob, see fx.blood) shifts the gun origin
 /// by forward*bob*0.4 and z+bob (view.c V_CalcRefdef); no idle sway (v_idlescale
 /// is 0 in normal play).
-priv fn draw_viewmodel(mut pr: PlayRender, store: q1fs.ModelStore, view: ViewState, vm_opt: Option<RenderEntity>, bob: f32) needs { Gl } {
+priv fn draw_viewmodel(mut pr: PlayRender, store: q1fs.ModelStore, view: ViewState, vm_opt: Option<RenderEntity>, bob: f32, shade_norm: f32, anim: AnimEntry) needs { Gl } {
     let .Some(vm) = vm_opt else {
         return
     }
@@ -595,9 +714,17 @@ priv fn draw_viewmodel(mut pr: PlayRender, store: q1fs.ModelStore, view: ViewSta
     // look direction instead of pivoting the wrong way.
     let vm_angles = viewmodel_angles(view)
     let vm_origin = viewmodel_bob_origin(view, bob)
-    let mesh = mdl_mesh(mdl, vm.frame.to_i64(), vm_origin, vm_angles)
+    // Viewmodel light: sampled at the eye with the min-24 rule (gl_rmain.c:
+    // 679-708); `shade_norm` comes from alias_light(..., true). Frame blend
+    // mirrors the entity path (weaponframe changes at 10 Hz).
     Gl.depth_range(0.0, 0.3)
-    draw_textured_mesh(tex, mesh.view_of())
+    if anim.model == vm.model && anim.prev != anim.cur && anim.t < 1.0 {
+        let meshb = mdl_mesh_blend(mdl, anim.prev.to_i64(), anim.cur.to_i64(), anim.t, vm_origin, vm_angles, shade_norm)
+        draw_textured_mesh(tex, meshb.view_of())
+    } else {
+        let mesh = mdl_mesh(mdl, vm.frame.to_i64(), vm_origin, vm_angles, shade_norm)
+        draw_textured_mesh(tex, mesh.view_of())
+    }
     Gl.depth_range(0.0, 1.0)
 }
 
@@ -611,7 +738,9 @@ priv fn clear_play_textures(mut pr: PlayRender) needs { Gl } {
     pr.texture_ids.clear()
     pr.tex_cache = Map.new<str, u32>()
     pr.bsp_ids.clear()
-    pr.bsp_batches.clear()
+    pr.bsp_lit.clear()
+    pr.bsp_lms.clear()
+    pr.light_cache.clear()
 }
 
 /// Append any new `game.srv.log` lines to `out`; returns the new seen count.
@@ -796,6 +925,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
     let scene = geom.0
     let wstats = geom.1
     let palette = geom.2
+    let bsp = geom.3
     let cur_skill: i32 = 1
     let game = bqgame.load_game_skill(opts.target, level, cur_skill)?
     let script = parse_play_input(opts.play_input)
@@ -827,7 +957,9 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
         texture_ids: Vec.with_capacity(32)
         sprites: Vec.with_capacity(8)
         bsp_ids: []
-        bsp_batches: []
+        bsp_lit: []
+        bsp_lms: []
+        light_cache: Vec.new<LcEntry>()
         warnings: 0
         entity_brush: 0
         entity_bsp: 0
@@ -1036,6 +1168,11 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
     let mouse_wx: f32 = -1.0
     let mouse_wy: f32 = -1.0
     let lm_last_change_time: f32 = 0.0
+    // 10 Hz alias/viewmodel frame interpolation state.
+    let anim = AnimState.new()
+    let vm_anim = AnimEntry {}
+    let vm_blends: u64 = 0
+    let vm_blend_frames: u64 = 0
 
     while running && !frame_done(presented, opts.frames) {
         let frame_t0 = std.perf.now_ns()
@@ -1527,6 +1664,24 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
             if opts.debug_powerups.len() > 0 {
                 apply_debug_powerups(mut snap, opts.debug_powerups)
             }
+            if opts.debug_flashes.len() > 0 {
+                apply_debug_flashes(mut snap, opts.debug_flashes)
+            }
+            // Alias frame blend state for this snapshot + the viewmodel.
+            anim.advance(snap.entities.view_of(), dt)
+            match snap.viewmodel {
+                .Some(vm) => {
+                    let old_vm = vm_anim
+                    vm_anim = anim_step(old_vm, vm.model, vm.frame, dt)
+                    if vm_anim.cur != old_vm.cur && vm_anim.prev != vm_anim.cur {
+                        vm_blends += 1
+                    }
+                    if vm_anim.prev != vm_anim.cur && vm_anim.t < 1.0 {
+                        vm_blend_frames += 1
+                    }
+                }
+                .None => {}
+            }
             if opts.say_test.len() > 0 && !say_test_done && presented >= 20 {
                 say_test_done = true
                 let cp = opts.say_test.clone()
@@ -1569,6 +1724,11 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
             // values changed (~10 Hz for flickering styles).
             if scene.lightmaps.update(game.srv.lightstyles.view_of(), snap.time) {
                 lm_last_change_time = snap.time
+            }
+            // Standalone BSP pickup models share the lightstyle animation: each
+            // model's small atlas rebuilds only when a style value changed.
+            for m in mut pr.bsp_lms {
+                m.update(game.srv.lightstyles.view_of(), snap.time)
             }
 
             // FX: debug demo pushes one TempEnt of every effect + a host
@@ -1625,6 +1785,9 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
                     }
                     let geom2 = load_play_geometry(opts.target, next_file)?
                     scene = geom2.0
+                    bsp = geom2.3
+                    anim.reset()
+                    vm_anim = AnimEntry {}
                     level = next_level.clone()
                     game = bqgame.load_game_skill_parms(opts.target, next_level, cur_skill, parms)?
                     snap = Snapshot.empty()
@@ -1658,14 +1821,19 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
         begin_frame_3d(camera, screen_w, screen_h)
         Gl.clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
         draw_world_scene(scene, camera, snap.time)
-        draw_snapshot_entities(mut pr, game.srv.models, scene.brush_meshes.view_of(), snap.entities.view_of(), camera)
+        draw_snapshot_entities(mut pr, game.srv.models, scene.brush_meshes.view_of(), snap.entities.view_of(), camera, bsp, scene.lightmaps.styles, scene.lightmaps.style_changes, anim)
         draw_fx(fx, pr.palette, camera)
-        draw_viewmodel(mut pr, game.srv.models, snap.view, snap.viewmodel, bob)
+        // Viewmodel: hidden while invisible or dead (R_DrawViewModel,
+        // gl_rmain.c:667-676), lit at the eye origin with the min-24 floor.
+        if !snap.invis && snap.health > 0.0 {
+            let vml = alias_light(bsp, snap.view.origin, scene.lightmaps.styles, true)
+            draw_viewmodel(mut pr, game.srv.models, snap.view, snap.viewmodel, bob, vml.1, vm_anim)
+        }
         // Powerup / god-mode tint (R_PolyBlend): full-screen alpha quad before
         // the HUD so the status bar + labels stay crisp; play mode only.
         let pf = snapshot_powerups(snap)
         if screen == SCREEN_GAME && !console.open {
-            let tn = powerup_tint_pulsed(pf, snap.time)
+            let tn = tint_blend(pf, snap.damage_flash, snap.bonus_flash, snap.armor, snap.waterlevel, snap.watertype, snap.time)
             draw_tint(tn.0, tn.1, tn.2, tn.3)
         }
         if screen == SCREEN_GAME || screen == MENU_PAUSE {
@@ -1806,6 +1974,12 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
     out.push_str("sound: events=${mixer.events} started=${mixer.started} voices_active=${mixer.voices_active} decoded=${mixer.decoded_ok} failed=${mixer.decoded_fail} decoded_bytes=${mixer.decoded_bytes} mixed_frames=${mixer.mixed_frames} queued_bytes=$queued_bytes audio=$audio_label\n")
     out.push_str("console: commands=${console.commands} history=${console.history.len()} lines=${console.lines.len()} open=${bool_text(console.open)}\n")
     out.push_str("messages: received=${messages.received} center=${messages.center_count} sprint=${messages.line_count} center_open=${bool_text(messages.center_active)} lines=${messages.lines.len()}\n")
+    out.push_str("anim: blends=${anim.blends} blend_frames=${anim.blend_frames} vm_blends=$vm_blends vm_blend_frames=$vm_blend_frames\n")
+    // Entity-light sanity: R_LightPoint raw value at the final view origin and
+    // the R_DrawAliasModel (ambient, shadelight/200) result.
+    let view_raw = light_at(bsp, snap.view.origin, scene.lightmaps.styles)
+    let view_al = alias_light_values(view_raw, false)
+    out.push_str("light sample: view_origin raw=$view_raw ambient=${view_al.0} shade_norm=${view_al.1}\n")
     let final_saved = save_settings(settings)
     out.push_str("settings end: ${settings_line(settings)} (saved=${bool_text(final_saved)})\n")
 
@@ -1937,6 +2111,24 @@ test "play_look_parse" {
     assert b is .Some(v) && v.0 == 55.0 && v.1 == 90.0
     assert parse_play_look("garbage") is .None
     assert parse_play_look("10") is .None
+}
+
+test "debug_flashes_override" {
+    let s = Snapshot.empty()
+    assert s.damage_flash == 0.0 && s.bonus_flash == 0.0 && s.waterlevel == 0 && s.watertype == 0
+    apply_debug_flashes(mut s, "damage=0.6,bonus=0.2,water=slime")
+    assert s.damage_flash > 0.59 && s.damage_flash < 0.61
+    assert s.bonus_flash > 0.19 && s.bonus_flash < 0.21
+    assert s.watertype == -4 && s.waterlevel == 3
+    let s2 = Snapshot.empty()
+    apply_debug_flashes(mut s2, "water=water")
+    assert s2.watertype == -3 && s2.waterlevel == 3
+    apply_debug_flashes(mut s2, "water=lava,waterlevel=2")
+    assert s2.watertype == -5 && s2.waterlevel == 2
+    // Bad entries are ignored, no trap.
+    let s3 = Snapshot.empty()
+    apply_debug_flashes(mut s3, "damage=abc,bogus,water=goo,waterlevel=x")
+    assert s3.damage_flash == 0.0 && s3.waterlevel == 0 && s3.watertype == 0
 }
 
 test "debug_powerups_override" {

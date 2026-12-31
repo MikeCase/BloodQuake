@@ -74,22 +74,10 @@ priv fn tint_mix(r: f32, g: f32, b: f32, a: f32, dr: f32, dg: f32, db: f32, pct:
     (r * (1.0 - w) + dr * w, g * (1.0 - w) + dg * w, b * (1.0 - w) + db * w, an)
 }
 
-/// Combined tint (r,g,b in 0..1, alpha 0..TINT_MAX_ALPHA) for the active
-/// powerup flags and god mode; alpha is the un-pulsed GL overlay strength.
-/// Returns alpha 0 when nothing is active.
-pub fn powerup_tint(f: PowerupFlags) -> (f32, f32, f32, f32) {
-    let r: f32 = 0.0
-    let g: f32 = 0.0
-    let b: f32 = 0.0
-    let a: f32 = 0.0
-    if f.god {
-        let t = tint_mix(r, g, b, a, 255.0 / 255.0, 220.0 / 255.0, 0.0, TINT_GOD_PERCENT)
-        r = t.0
-        g = t.1
-        b = t.2
-        a = t.3
-    }
-    // V_CalcPowerupCshift's else-if chain: quad > suit > invis > invuln.
+/// Accumulate the V_CalcPowerupCshift choice (view.c:442-476) onto
+/// (r,g,b,a): else-if chain quad (0,0,255) 30 > biosuit (0,255,0) 20 >
+/// invis (100,100,100) 100 > invuln (255,255,0) 30.
+priv fn powerup_mix(r: f32, g: f32, b: f32, a: f32, f: PowerupFlags) -> (f32, f32, f32, f32) {
     let dr: f32 = 0.0
     let dg: f32 = 0.0
     let db: f32 = 0.0
@@ -110,8 +98,120 @@ pub fn powerup_tint(f: PowerupFlags) -> (f32, f32, f32, f32) {
         dg = 1.0
         pct = 30.0
     }
-    if pct > 0.0 {
-        let t = tint_mix(r, g, b, a, dr, dg, db, pct)
+    if pct <= 0.0 {
+        return (r, g, b, a)
+    }
+    tint_mix(r, g, b, a, dr, dg, db, pct)
+}
+
+/// One steady-state cshift combination: god (255,220,0) at percent 30 then
+/// the powerup choice; raw (r,g,b,a) before the overlay gain/clamp.
+priv fn powerup_raw(f: PowerupFlags) -> (f32, f32, f32, f32) {
+    let r: f32 = 0.0
+    let g: f32 = 0.0
+    let b: f32 = 0.0
+    let a: f32 = 0.0
+    if f.god {
+        let t = tint_mix(r, g, b, a, 255.0 / 255.0, 220.0 / 255.0, 0.0, TINT_GOD_PERCENT)
+        r = t.0
+        g = t.1
+        b = t.2
+        a = t.3
+    }
+    powerup_mix(r, g, b, a, f)
+}
+
+/// Combined tint (r,g,b in 0..1, alpha 0..TINT_MAX_ALPHA) for the active
+/// powerup flags and god mode; alpha is the un-pulsed GL overlay strength.
+/// Returns alpha 0 when nothing is active.
+pub fn powerup_tint(f: PowerupFlags) -> (f32, f32, f32, f32) {
+    let t = powerup_raw(f)
+    if t.3 <= 0.0 {
+        return (0.0, 0.0, 0.0, 0.0)
+    }
+    let alpha = std.f32.clamp(t.3 * TINT_GAIN, 0.0, TINT_MAX_ALPHA)
+    (t.0, t.1, t.2, alpha)
+}
+
+/// Pulsed tint for display at snapshot `time`: alpha * (0.85 + 0.15*sin(5t)).
+pub fn powerup_tint_pulsed(f: PowerupFlags, time: f32) -> (f32, f32, f32, f32) {
+    tint_blend(f, 0.0, 0.0, 0.0, 0, 0, time)
+}
+
+/// Contents cshift (V_SetContentsColor view.c:418-435 with `cshift_water` /
+/// `cshift_slime` / `cshift_lava` view.c:255-257): (colour, percent) —
+/// water (130,80,50) 128, slime (0,25,5) 150, lava (255,80,0) 150. watertype
+/// codes are CONTENTS_WATER -3, CONTENTS_SLIME -4, CONTENTS_LAVA -5. Applied
+/// only when the eye is under the surface: `waterlevel >= 3` (C keys the
+/// shift off the view leaf's contents, which for deep liquid is the same
+/// situation; shallow feet/waist wading does not shift in this engine).
+pub fn contents_cshift(waterlevel: u8, watertype: i32) -> (f32, f32, f32, f32) {
+    if waterlevel < 3 {
+        return (0.0, 0.0, 0.0, 0.0)
+    }
+    if watertype == -5 {
+        (1.0, 80.0 / 255.0, 0.0, 150.0)
+    } else if watertype == -4 {
+        (0.0, 25.0 / 255.0, 5.0 / 255.0, 150.0)
+    } else if watertype == -3 {
+        (130.0 / 255.0, 80.0 / 255.0, 50.0 / 255.0, 128.0)
+    } else {
+        (0.0, 0.0, 0.0, 0.0)
+    }
+}
+
+/// Full per-frame cshift blend in V_CalcBlend order (view.c:480-527,
+/// NUM_CSHIFTS = 4: CSHIFT_CONTENTS, CSHIFT_DAMAGE, CSHIFT_BONUS,
+/// CSHIFT_POWERUP; god mode is layered just before the powerup shift):
+///   contents: see `contents_cshift` (waterlevel >= 3)
+///   damage: percent = clamp(damage_flash,0,1)*255; colour (255,0,0) with no
+///     armor, (220,50,50) when armor > 0 — V_ParseDamage (view.c:343-360) uses
+///     (200,100,100) for armor > blood and (220,50,50) for armor <= blood;
+///     the snapshot only carries `armor`, so armor > 0 approximates it with
+///     (220,50,50).
+///   bonus: (215,186,69) percent = clamp(bonus_flash,0,1)*255 (V_BonusFlash_f
+///     view.c:405-408).
+///   god: (255,220,0) 30.
+///   powerup: V_CalcPowerupCshift chain.
+/// Overlay alpha = clamp(a*TINT_GAIN, 0, TINT_MAX_ALPHA); the gentle pulse
+/// (x0.85..1.0) applies only when no transient shift (damage/bonus/contents)
+/// is active, so flashes hold steady and powerup states breathe.
+pub fn tint_blend(f: PowerupFlags, damage: f32, bonus: f32, armor: f32, waterlevel: u8, watertype: i32, time: f32) -> (f32, f32, f32, f32) {
+    let r: f32 = 0.0
+    let g: f32 = 0.0
+    let b: f32 = 0.0
+    let a: f32 = 0.0
+    let c = contents_cshift(waterlevel, watertype)
+    if c.3 > 0.0 {
+        let t = tint_mix(r, g, b, a, c.0, c.1, c.2, c.3)
+        r = t.0
+        g = t.1
+        b = t.2
+        a = t.3
+    }
+    let dpct = std.f32.clamp(damage, 0.0, 1.0) * 255.0
+    if dpct > 0.0 {
+        let t = if armor > 0.0 {
+            tint_mix(r, g, b, a, 220.0 / 255.0, 50.0 / 255.0, 50.0 / 255.0, dpct)
+        } else {
+            tint_mix(r, g, b, a, 1.0, 0.0, 0.0, dpct)
+        }
+        r = t.0
+        g = t.1
+        b = t.2
+        a = t.3
+    }
+    let bpct = std.f32.clamp(bonus, 0.0, 1.0) * 255.0
+    if bpct > 0.0 {
+        let t = tint_mix(r, g, b, a, 215.0 / 255.0, 186.0 / 255.0, 69.0 / 255.0, bpct)
+        r = t.0
+        g = t.1
+        b = t.2
+        a = t.3
+    }
+    let pu = powerup_raw(f)
+    if pu.3 > 0.0 {
+        let t = tint_mix(r, g, b, a, pu.0, pu.1, pu.2, pu.3 * 255.0)
         r = t.0
         g = t.1
         b = t.2
@@ -120,19 +220,14 @@ pub fn powerup_tint(f: PowerupFlags) -> (f32, f32, f32, f32) {
     if a <= 0.0 {
         return (0.0, 0.0, 0.0, 0.0)
     }
-    let alpha = std.f32.clamp(a * TINT_GAIN, 0.0, TINT_MAX_ALPHA)
-    (r, g, b, alpha)
-}
-
-/// Pulsed tint for display at snapshot `time`: alpha * (0.85 + 0.15*sin(5t)).
-pub fn powerup_tint_pulsed(f: PowerupFlags, time: f32) -> (f32, f32, f32, f32) {
-    let t = powerup_tint(f)
-    if t.3 <= 0.0 {
-        return t
+    let alpha0 = std.f32.clamp(a * TINT_GAIN, 0.0, TINT_MAX_ALPHA)
+    let transient = dpct > 0.0 || bpct > 0.0 || c.3 > 0.0
+    if transient {
+        return (r, g, b, alpha0)
     }
     let (sn, _) = std.f32.sin_cos(time * TINT_PULSE_RATE)
     let pulse = TINT_PULSE_BASE + TINT_PULSE_AMP * sn
-    (t.0, t.1, t.2, t.3 * pulse)
+    (r, g, b, alpha0 * pulse)
 }
 
 /// Draw the full-screen tint quad (GLQuake R_PolyBlend equivalent). Call after
@@ -275,6 +370,60 @@ test "powerup_tint_math" {
     assert tint_near(p1.3, q.3)
     // Pulse of an inactive tint stays zero.
     assert powerup_tint_pulsed(PowerupFlags {}, 1.0).3 == 0.0
+}
+
+test "tint_cshift_blend" {
+    let none = PowerupFlags {}
+    // Damage without armor: red (255,0,0), percent 25 -> a 0.098, *1.6 = 0.157
+    // (below the 0.32 clamp), no pulse (transient).
+    let d = tint_blend(none, 0.1, 0.0, 0.0, 0, 0, 0.0)
+    assert tint_near(d.0, 1.0) && tint_near(d.1, 0.0) && tint_near(d.2, 0.0)
+    assert tint_near(d.3, 0.1 * TINT_GAIN)
+    let d2 = tint_blend(none, 0.1, 0.0, 0.0, 0, 0, 3.14159265 / 10.0)
+    assert tint_near(d2.3, d.3) // no pulse on a flash
+    // With armor: (220,50,50).
+    let da = tint_blend(none, 0.1, 0.0, 50.0, 0, 0, 0.0)
+    assert tint_near(da.0, 220.0 / 255.0) && tint_near(da.1, 50.0 / 255.0) && tint_near(da.2, 50.0 / 255.0)
+    assert tint_near(da.3, 0.1 * TINT_GAIN)
+    // Bonus: (215,186,69) percent 51 (0.2*255) -> a 0.2, *1.6 = 0.32 (clamped).
+    let b = tint_blend(none, 0.0, 0.2, 0.0, 0, 0, 0.0)
+    assert tint_near(b.0, 215.0 / 255.0) && tint_near(b.1, 186.0 / 255.0) && tint_near(b.2, 69.0 / 255.0)
+    assert tint_near(b.3, TINT_MAX_ALPHA)
+    // Weak bonus stays below the clamp and doesn't pulse.
+    let bw = tint_blend(none, 0.0, 0.05, 0.0, 0, 0, 0.0)
+    assert tint_near(bw.3, 0.05 * TINT_GAIN)
+    // Contents: only when the eye is under (waterlevel >= 3).
+    let dry = tint_blend(none, 0.0, 0.0, 0.0, 2, -3, 0.0)
+    assert dry.3 == 0.0
+    let w = tint_blend(none, 0.0, 0.0, 0.0, 3, -3, 0.0)
+    assert tint_near(w.0, 130.0 / 255.0) && tint_near(w.1, 80.0 / 255.0) && tint_near(w.2, 50.0 / 255.0)
+    assert tint_near(w.3, TINT_MAX_ALPHA) // a 0.502*1.6 = 0.80 -> clamp
+    let sl = tint_blend(none, 0.0, 0.0, 0.0, 3, -4, 0.0)
+    assert tint_near(sl.0, 0.0) && tint_near(sl.1, 25.0 / 255.0) && tint_near(sl.2, 5.0 / 255.0)
+    let lv = tint_blend(none, 0.0, 0.0, 0.0, 3, -5, 0.0)
+    assert tint_near(lv.0, 1.0) && tint_near(lv.1, 80.0 / 255.0) && tint_near(lv.2, 0.0)
+    // Unknown watertype with waterlevel 3 -> no contents tint (contents_cshift
+    // returns 0 percent; C would default to water for other contents, but the
+    // snapshot only sends -3/-4/-5 or 0 = dry).
+    assert tint_blend(none, 0.0, 0.0, 0.0, 3, 0, 0.0).3 == 0.0
+    // Accumulation order: contents then damage -> a = 0.502 + 0.098*0.498 =
+    // 0.5508; w = 0.098/0.5508 = 0.178 -> colour mixes 82% water + 18% red.
+    let wd = tint_blend(none, 0.1, 0.0, 0.0, 3, -3, 0.0)
+    assert tint_near(wd.0, (130.0 / 255.0) * 0.822 + 1.0 * 0.178)
+    assert tint_near(wd.3, TINT_MAX_ALPHA)
+    // God + quad + damage: steady pulse suppressed by the flash.
+    let pf = PowerupFlags { god: true, quad: true }
+    let blend_a = tint_blend(pf, 0.05, 0.0, 0.0, 0, 0, 0.0)
+    let blend_b = tint_blend(pf, 0.05, 0.0, 0.0, 0, 0, 3.14159265 / 10.0)
+    assert tint_near(blend_a.3, blend_b.3)
+    // Steady god+quad keeps the pulse (matches powerup_tint_pulsed).
+    let p = powerup_tint_pulsed(pf, 0.0)
+    assert p.3 < TINT_MAX_ALPHA && p.3 > 0.2
+    // Dual cshifts (contents slime + bonus 0.02): a = 0.588 + 0.02*0.412 =
+    // 0.596; w = 0.02/0.596 = 0.0335 -> mostly slime colour.
+    let sb = tint_blend(none, 0.0, 0.02, 0.0, 3, -4, 0.0)
+    assert tint_near(sb.0, (215.0 / 255.0) * 0.0335)
+    assert tint_near(sb.3, TINT_MAX_ALPHA)
 }
 
 test "powerup_status_labels" {
