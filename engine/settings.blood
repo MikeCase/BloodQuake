@@ -59,6 +59,10 @@ pub const RES_PRESETS: [(u32, u32); 12] = [
     pub height: u32 = 768
     /// Display mode (windowed / borderless desktop / exclusive).
     pub window_mode: WindowMode = .Windowed
+    /// Vertical sync (SDL_GL_SetSwapInterval 1 = on, 0 = off). Persisted as
+    /// `vsync=1|0`; the CLI `--novsync` / `--vsync` override it for one session
+    /// only (see effective_settings).
+    pub vsync: bool = true
 }
 
 /// Clamp a dimension to DIM_MIN..DIM_MAX.
@@ -259,6 +263,28 @@ pub fn fmt_sens(v: f32) -> str {
     s
 }
 
+/// Parse a boolean cfg/console token: 1/true/on/yes -> Some(true),
+/// 0/false/off/no -> Some(false), anything else -> None. Case-insensitive.
+pub fn parse_bool_token(s: str) -> Option<bool> {
+    let t = lower_ascii(s.trim())
+    if t == "1" || t == "true" || t == "on" || t == "yes" {
+        .Some(true)
+    } else if t == "0" || t == "false" || t == "off" || t == "no" {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+/// "on"/"off" for logs (cfg tokens and the console `vsync = off` line).
+pub fn on_off_text(b: bool) -> str {
+    if b {
+        "on"
+    } else {
+        "off"
+    }
+}
+
 /// "true"/"false" for logs.
 pub fn bool_text(b: bool) -> str {
     if b {
@@ -291,7 +317,7 @@ pub fn look_delta(s: Settings, dx: f32, dy: f32) -> (f32, f32) {
 }
 
 /// Serialize settings to the `bloodquake.cfg` text: sensitivity=,
-/// invertmouse=, width=, height=, windowmode= (one per line).
+/// invertmouse=, width=, height=, windowmode=, vsync= (one per line).
 pub fn settings_text(s: Settings) -> str {
     let t = "sensitivity="
     t.push(fmt_sens(s.sens))
@@ -307,13 +333,20 @@ pub fn settings_text(s: Settings) -> str {
     t.push(std.text.show(clamp_dim(s.height).to_u64()))
     t.push("\nwindowmode=")
     t.push(window_mode_text(s.window_mode))
+    t.push("\nvsync=")
+    if s.vsync {
+        t.push("1")
+    } else {
+        t.push("0")
+    }
     t.push("\n")
     t
 }
 
 /// Parse `bloodquake.cfg` text. Unknown keys and malformed values are ignored;
-/// missing keys keep the defaults. Accepts `sensitivity`/`m_sensitivity` and
-/// `invertmouse`/`invert` with 1/0/true/false/on/off.
+/// missing keys keep the defaults. Accepts `sensitivity`/`m_sensitivity`,
+/// `invertmouse`/`invert` and `vsync` with 1/0/true/false/on/off/yes/no
+/// (a cfg without `vsync=` -> true), width/height, windowmode.
 pub fn parse_settings(text: str) -> Settings {
     let s = Settings {}
     let lines = text.lines()
@@ -337,10 +370,18 @@ pub fn parse_settings(text: str) -> Settings {
                         .None => {}
                     }
                 } else if key == "invertmouse" || key == "invert" {
-                    if val == "1" || val == "true" || val == "on" || val == "yes" {
-                        s.invert = true
-                    } else if val == "0" || val == "false" || val == "off" || val == "no" {
-                        s.invert = false
+                    match parse_bool_token(val) {
+                        .Some(v) => {
+                            s.invert = v
+                        }
+                        .None => {}
+                    }
+                } else if key == "vsync" {
+                    match parse_bool_token(val) {
+                        .Some(v) => {
+                            s.vsync = v
+                        }
+                        .None => {}
                     }
                 } else if key == "width" || key == "height" {
                     // 0/garbage is rejected (keeps the default); out-of-range clamps.
@@ -400,8 +441,8 @@ pub fn save_settings(s: Settings) -> bool needs { std.sys.Fs } {
     ok
 }
 
-/// "sensitivity=1.00 invertmouse=false size=1024x768 mode=windowed" one-line
-/// description for logs.
+/// "sensitivity=1.00 invertmouse=false size=1024x768 mode=windowed vsync=on"
+/// one-line description for logs.
 pub fn settings_line(s: Settings) -> str {
     let t = "sensitivity="
     t.push(fmt_sens(s.sens))
@@ -411,24 +452,34 @@ pub fn settings_line(s: Settings) -> str {
     t.push(resolution_text(clamp_dim(s.width), clamp_dim(s.height)))
     t.push(" mode=")
     t.push(window_mode_text(s.window_mode))
+    t.push(" vsync=")
+    t.push(on_off_text(s.vsync))
     t
 }
 
 test "settings_parse_format" {
     let d = Settings {}
-    assert d.sens == 1.0 && !d.invert
+    assert d.sens == 1.0 && !d.invert && d.vsync
     assert d.width == 1024 && d.height == 768 && d.window_mode == .Windowed
     // Round trip.
-    let s0 = Settings { sens: 1.35, invert: true, width: 1280, height: 720, window_mode: .Exclusive }
+    let s0 = Settings { sens: 1.35, invert: true, width: 1280, height: 720, window_mode: .Exclusive, vsync: false }
     let txt = settings_text(s0)
-    assert txt == "sensitivity=1.35\ninvertmouse=1\nwidth=1280\nheight=720\nwindowmode=exclusive\n"
+    assert txt == "sensitivity=1.35\ninvertmouse=1\nwidth=1280\nheight=720\nwindowmode=exclusive\nvsync=0\n"
     let p = parse_settings(txt)
-    assert p.sens == 1.35 && p.invert
+    assert p.sens == 1.35 && p.invert && !p.vsync
     assert p.width == 1280 && p.height == 720 && p.window_mode == .Exclusive
-    // Old cfg with only the mouse keys -> display defaults.
+    // vsync: default true, 1/0/true/false/on/off/yes/no (case-insensitive),
+    // garbage keeps the default.
+    assert parse_settings("vsync=1\n").vsync && parse_settings("vsync=0\n").vsync == false
+    assert parse_settings("vsync=true\n").vsync && parse_settings("vsync=false\n").vsync == false
+    assert parse_settings("vsync=on\n").vsync && parse_settings("vsync=off\n").vsync == false
+    assert parse_settings("vsync=YES\n").vsync && parse_settings("vsync= Off \n").vsync == false
+    assert parse_settings("vsync=garbage\n").vsync && parse_settings("vsync=\n").vsync
+    assert parse_settings("vsync=0\nvsync=1\n").vsync
+    // Old cfg with only the mouse keys -> display + vsync defaults (true).
     let old = "sensitivity=0.8\ninvertmouse=1\n"
     let po = parse_settings(old)
-    assert po.sens == 0.8 && po.invert && po.width == 1024 && po.height == 768 && po.window_mode == .Windowed
+    assert po.sens == 0.8 && po.invert && po.width == 1024 && po.height == 768 && po.window_mode == .Windowed && po.vsync
     // Display keys: invalid/0 rejected, out of range clamped, aliases accepted.
     let pd = parse_settings("width=0\nheight=abc\nwindowmode=garbage\n")
     assert pd.width == 1024 && pd.height == 768 && pd.window_mode == .Windowed
@@ -450,8 +501,15 @@ test "settings_parse_format" {
     assert fmt_sens(1.0) == "1.00" && fmt_sens(0.05) == "0.05" && fmt_sens(1.35) == "1.35" && fmt_sens(2.0) == "2.00"
     // clamp_sens rounds to hundredths.
     assert clamp_sens(1.234) == 1.23 && clamp_sens(1.236) == 1.24 && clamp_sens(0.0) == 0.05
-    assert settings_line(Settings { sens: 0.5, invert: true, width: 800, height: 600, window_mode: .Borderless }) == "sensitivity=0.50 invertmouse=true size=800x600 mode=borderless"
+    assert settings_line(Settings { sens: 0.5, invert: true, width: 800, height: 600, window_mode: .Borderless }) == "sensitivity=0.50 invertmouse=true size=800x600 mode=borderless vsync=on"
+    assert settings_line(Settings { sens: 1.0, invert: false, width: 1024, height: 768, window_mode: .Windowed, vsync: false }) == "sensitivity=1.00 invertmouse=false size=1024x768 mode=windowed vsync=off"
     assert invert_label(true) == "On" && invert_label(false) == "Off"
+    // Bool token + log text helpers.
+    assert parse_bool_token("1") is .Some(v) && v
+    assert parse_bool_token("false") is .Some(v) && !v
+    assert parse_bool_token(" ON ") is .Some(v) && v
+    assert parse_bool_token("maybe").is_none() && parse_bool_token("").is_none()
+    assert on_off_text(true) == "on" && on_off_text(false) == "off"
 }
 
 test "window_mode_helpers" {

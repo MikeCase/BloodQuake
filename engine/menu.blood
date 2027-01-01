@@ -31,15 +31,15 @@ pub const SKILL_COUNT: u64 = 4
 
 /// Number of items in menu `kind`: pause 8 (Resume, Save Game, Load Game,
 /// Restart Map, Options, Fullscreen, Main Menu, Quit), main 4 (New Game,
-/// Options, Fullscreen, Quit), options 5 (Mouse Sensitivity, Invert Mouse Y,
-/// Display Mode, Resolution, Back), skill 4.
+/// Options, Fullscreen, Quit), options 6 (Mouse Sensitivity, Invert Mouse Y,
+/// Display Mode, Resolution, VSync, Back), skill 4.
 pub fn menu_count(kind: u8) -> u64 {
     if kind == MENU_PAUSE {
         8
     } else if kind == MENU_MAIN {
         4
     } else if kind == MENU_OPTIONS {
-        5
+        6
     } else {
         SKILL_COUNT
     }
@@ -89,6 +89,8 @@ pub fn menu_label(kind: u8, i: u64) -> str {
         } else if i == 3 {
             "Resolution"
         } else if i == 4 {
+            "VSync"
+        } else if i == 5 {
             "Back"
         } else {
             ""
@@ -108,18 +110,37 @@ pub fn menu_label(kind: u8, i: u64) -> str {
     }
 }
 
+/// Options-menu state shown by `options_value` / `menu_row_label` /
+/// `draw_menu` (one Copy struct instead of loose scalars and two bool flags).
+@derive(Copy) pub struct OptionsView {
+    pub sens: f32 = 1.0
+    pub invert: bool = false
+    pub mode: WindowMode = .Windowed
+    pub width: u32 = 1024
+    pub height: u32 = 768
+    pub vsync: bool = true
+}
+
+/// OptionsView for a Settings value.
+pub fn options_view(s: Settings) -> OptionsView {
+    OptionsView { sens: s.sens, invert: s.invert, mode: s.window_mode, width: s.width, height: s.height, vsync: s.vsync }
+}
+
 /// Current value text shown after an Options item label ("" for plain items):
 /// "1.00" for Mouse Sensitivity, "On"/"Off" for Invert Mouse Y, the mode label
-/// ("Windowed"/"Borderless"/"Exclusive") for Display Mode, "WxH" for Resolution.
-pub fn options_value(i: u64, sens: f32, invert: bool, mode: WindowMode, w: u32, h: u32) -> str {
+/// ("Windowed"/"Borderless"/"Exclusive") for Display Mode, "WxH" for
+/// Resolution, "On"/"Off" for VSync (R14).
+pub fn options_value(i: u64, v: OptionsView) -> str {
     if i == 0 {
-        fmt_sens(sens)
+        fmt_sens(v.sens)
     } else if i == 1 {
-        invert_label(invert)
+        invert_label(v.invert)
     } else if i == 2 {
-        window_mode_label(mode)
+        window_mode_label(v.mode)
     } else if i == 3 {
-        resolution_text(w, h)
+        resolution_text(v.width, v.height)
+    } else if i == 4 {
+        invert_label(v.vsync)
     } else {
         ""
     }
@@ -127,14 +148,14 @@ pub fn options_value(i: u64, sens: f32, invert: bool, mode: WindowMode, w: u32, 
 
 /// Label of menu `kind` item `i`, with the live value appended for Options
 /// rows ("Mouse Sensitivity: 1.00", "Invert Mouse Y: Off", "Display Mode:
-/// Windowed", "Resolution: 1024x768").
-pub fn menu_row_label(kind: u8, i: u64, sens: f32, invert: bool, mode: WindowMode, w: u32, h: u32) -> str {
+/// Windowed", "Resolution: 1024x768", "VSync: On").
+pub fn menu_row_label(kind: u8, i: u64, v: OptionsView) -> str {
     let l = menu_label(kind, i)
     if kind == MENU_OPTIONS {
-        let v = options_value(i, sens, invert, mode, w, h)
-        if v.len() > 0 {
+        let ov = options_value(i, v)
+        if ov.len() > 0 {
             l.push(": ")
-            l.push(v)
+            l.push(ov)
         }
     }
     l
@@ -291,7 +312,7 @@ pub fn draw_cursor(mx: f32, my: f32, sw: f32, sh: f32) needs { Gl } {
 /// "BloodQuake" title, subtitle, items, controls hints). `font_tex` is the
 /// conchars RGBA texture (0 -> bars only); `screen_w/h` is the GL drawable
 /// size; `mesh` is a caller-owned scratch buffer.
-pub fn draw_menu(font_tex: u32, kind: u8, selected: u64, screen_w: i32, screen_h: i32, sens: f32, invert: bool, mode: WindowMode, w: u32, h: u32, mut mesh: Vec<f32>) needs { Gl } {
+pub fn draw_menu(font_tex: u32, kind: u8, selected: u64, screen_w: i32, screen_h: i32, ov: OptionsView, mut mesh: Vec<f32>) needs { Gl } {
     let sw = screen_w.to_f32()
     let sh = screen_h.to_f32()
     let cx = sw * 0.5
@@ -319,7 +340,7 @@ pub fn draw_menu(font_tex: u32, kind: u8, selected: u64, screen_w: i32, screen_h
         append_text_centered(mut mesh, menu_subtitle(kind), cx, title_y + title_scale * 8.0 + 16.0, hint_scale, sw, sh)
         for i in 0..count {
             let y = items_y0 + i.to_f32() * item_step
-            append_text_centered(mut mesh, menu_row_label(kind, i, sens, invert, mode, w, h), cx, y, item_scale, sw, sh)
+            append_text_centered(mut mesh, menu_row_label(kind, i, ov), cx, y, item_scale, sw, sh)
         }
         if kind == MENU_PAUSE {
             append_text_centered(mut mesh, "WASD move   Mouse look   Space jump   LMB fire   Shift run", cx, sh - 100.0, hint_scale, sw, sh)
@@ -337,7 +358,7 @@ pub fn draw_menu(font_tex: u32, kind: u8, selected: u64, screen_w: i32, screen_h
 }
 
 test "menu_math" {
-    assert menu_count(MENU_PAUSE) == 8 && menu_count(MENU_MAIN) == 4 && menu_count(MENU_OPTIONS) == 5 && menu_count(MENU_SKILL) == 4
+    assert menu_count(MENU_PAUSE) == 8 && menu_count(MENU_MAIN) == 4 && menu_count(MENU_OPTIONS) == 6 && menu_count(MENU_SKILL) == 4
     assert menu_label(MENU_PAUSE, 0).eq("Resume") && menu_label(MENU_PAUSE, 1).eq("Save Game") && menu_label(MENU_PAUSE, 2).eq("Load Game")
     assert menu_label(MENU_PAUSE, 3).eq("Restart Map") && menu_label(MENU_PAUSE, 4).eq("Options") && menu_label(MENU_PAUSE, 5).eq("Fullscreen")
     assert menu_label(MENU_PAUSE, 6).eq("Main Menu") && menu_label(MENU_PAUSE, 7).eq("Quit")
@@ -345,21 +366,25 @@ test "menu_math" {
     assert menu_label(MENU_MAIN, 3).eq("Quit")
     assert menu_label(MENU_OPTIONS, 0).eq("Mouse Sensitivity") && menu_label(MENU_OPTIONS, 1).eq("Invert Mouse Y")
     assert menu_label(MENU_OPTIONS, 2).eq("Display Mode") && menu_label(MENU_OPTIONS, 3).eq("Resolution")
-    assert menu_label(MENU_OPTIONS, 4).eq("Back")
+    assert menu_label(MENU_OPTIONS, 4).eq("VSync") && menu_label(MENU_OPTIONS, 5).eq("Back")
+    assert menu_label(MENU_OPTIONS, 6).eq("")
     assert menu_label(MENU_SKILL, 0).eq("Easy") && menu_label(MENU_SKILL, 3).eq("Nightmare")
     assert menu_subtitle(MENU_SKILL).eq("Select Skill") && menu_subtitle(MENU_OPTIONS).eq("Options")
-    assert options_value(0, 1.0, false, .Windowed, 1024, 768).eq("1.00")
-    assert options_value(1, 1.0, true, .Windowed, 1024, 768).eq("On") && options_value(1, 1.0, false, .Windowed, 1024, 768).eq("Off")
-    assert options_value(2, 1.0, true, .Borderless, 1024, 768).eq("Borderless")
-    assert options_value(2, 1.0, true, .Exclusive, 1024, 768).eq("Exclusive")
-    assert options_value(3, 1.0, true, .Windowed, 1280, 720).eq("1280x720")
-    assert options_value(4, 1.0, true, .Windowed, 1024, 768).eq("")
-    assert menu_row_label(MENU_OPTIONS, 0, 0.5, false, .Windowed, 1024, 768).eq("Mouse Sensitivity: 0.50")
-    assert menu_row_label(MENU_OPTIONS, 1, 0.5, true, .Windowed, 1024, 768).eq("Invert Mouse Y: On")
-    assert menu_row_label(MENU_OPTIONS, 2, 0.5, true, .Exclusive, 1280, 720).eq("Display Mode: Exclusive")
-    assert menu_row_label(MENU_OPTIONS, 3, 0.5, true, .Exclusive, 1280, 720).eq("Resolution: 1280x720")
-    assert menu_row_label(MENU_OPTIONS, 4, 0.5, true, .Windowed, 1024, 768).eq("Back")
-    assert menu_row_label(MENU_MAIN, 1, 0.5, true, .Windowed, 1024, 768).eq("Options")
+    assert options_value(0, OptionsView { sens: 1.0, invert: false, mode: .Windowed, width: 1024, height: 768, vsync: true }).eq("1.00")
+    assert options_value(1, OptionsView { sens: 1.0, invert: true, mode: .Windowed, width: 1024, height: 768, vsync: true }).eq("On") && options_value(1, OptionsView { sens: 1.0, invert: false, mode: .Windowed, width: 1024, height: 768, vsync: true }).eq("Off")
+    assert options_value(2, OptionsView { sens: 1.0, invert: true, mode: .Borderless, width: 1024, height: 768, vsync: true }).eq("Borderless")
+    assert options_value(2, OptionsView { sens: 1.0, invert: true, mode: .Exclusive, width: 1024, height: 768, vsync: true }).eq("Exclusive")
+    assert options_value(3, OptionsView { sens: 1.0, invert: true, mode: .Windowed, width: 1280, height: 720, vsync: true }).eq("1280x720")
+    assert options_value(4, OptionsView { sens: 1.0, invert: true, mode: .Windowed, width: 1024, height: 768, vsync: true }).eq("On") && options_value(4, OptionsView { sens: 1.0, invert: true, mode: .Windowed, width: 1024, height: 768, vsync: false }).eq("Off")
+    assert options_value(5, OptionsView { sens: 1.0, invert: true, mode: .Windowed, width: 1024, height: 768, vsync: true }).eq("")
+    assert menu_row_label(MENU_OPTIONS, 0, OptionsView { sens: 0.5, invert: false, mode: .Windowed, width: 1024, height: 768, vsync: true }).eq("Mouse Sensitivity: 0.50")
+    assert menu_row_label(MENU_OPTIONS, 1, OptionsView { sens: 0.5, invert: true, mode: .Windowed, width: 1024, height: 768, vsync: true }).eq("Invert Mouse Y: On")
+    assert menu_row_label(MENU_OPTIONS, 2, OptionsView { sens: 0.5, invert: true, mode: .Exclusive, width: 1280, height: 720, vsync: true }).eq("Display Mode: Exclusive")
+    assert menu_row_label(MENU_OPTIONS, 3, OptionsView { sens: 0.5, invert: true, mode: .Exclusive, width: 1280, height: 720, vsync: true }).eq("Resolution: 1280x720")
+    assert menu_row_label(MENU_OPTIONS, 4, OptionsView { sens: 0.5, invert: true, mode: .Windowed, width: 1024, height: 768, vsync: true }).eq("VSync: On")
+    assert menu_row_label(MENU_OPTIONS, 4, OptionsView { sens: 0.5, invert: true, mode: .Windowed, width: 1024, height: 768, vsync: false }).eq("VSync: Off")
+    assert menu_row_label(MENU_OPTIONS, 5, OptionsView { sens: 0.5, invert: true, mode: .Windowed, width: 1024, height: 768, vsync: true }).eq("Back")
+    assert menu_row_label(MENU_MAIN, 1, OptionsView { sens: 0.5, invert: true, mode: .Windowed, width: 1024, height: 768, vsync: true }).eq("Options")
     assert menu_move(0, -1, 8) == 7 && menu_move(7, 1, 8) == 0 && menu_move(1, 1, 8) == 2
     assert menu_move(0, -1, 4) == 3 && menu_move(3, 1, 4) == 0
     // Mouse hit-testing shares the draw layout: rows at sh*0.38 + i*42 px,
@@ -376,8 +401,13 @@ test "menu_math" {
     // Last pause item (7) and the options rows hit correctly.
     assert menu_hit_item(MENU_PAUSE, sw, sh, 512.0, y0 + 7.0 * 42.0 + 10.0) is .Some(7)
     assert menu_hit_item(MENU_PAUSE, sw, sh, 512.0, y0 + 8.0 * 42.0 + 10.0).is_none()
+    assert menu_hit_item(MENU_OPTIONS, sw, sh, 512.0, y0 + 3.0 * 42.0 + 10.0) is .Some(3)
     assert menu_hit_item(MENU_OPTIONS, sw, sh, 512.0, y0 + 4.0 * 42.0 + 10.0) is .Some(4)
-    assert menu_hit_item(MENU_OPTIONS, sw, sh, 512.0, y0 + 5.0 * 42.0 + 10.0).is_none()
+    assert menu_hit_item(MENU_OPTIONS, sw, sh, 512.0, y0 + 5.0 * 42.0 + 10.0) is .Some(5)
+    assert menu_hit_item(MENU_OPTIONS, sw, sh, 512.0, y0 + 6.0 * 42.0 + 10.0).is_none()
+    // 6 options rows at 42 px still fit above the hint line (sh - 80).
+    let last_bottom = y0 + 5.0 * 42.0 + 24.0
+    assert last_bottom < sh - 80.0
     // Left/right half for the sensitivity/display-mode/resolution rows.
     assert menu_click_left(200.0, sw) && !menu_click_left(800.0, sw) && !menu_click_left(512.0, sw)
     assert text_width("AB", 3.0) == 48.0

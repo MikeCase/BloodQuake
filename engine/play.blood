@@ -50,6 +50,7 @@ priv const ACT_OPT_BACK: u8 = 12
 priv const ACT_OPT_DEC: u8 = 13
 priv const ACT_OPT_INC: u8 = 14
 priv const ACT_OPT_INVERT: u8 = 15
+priv const ACT_OPT_VSYNC: u8 = 16
 
 // SDL scancodes (SDL_scancode.h): Backspace 42, Grave 53, F5 62, F9 66,
 // Right 79, Left 80 (Up 81 / Down 82 / Return 40 / Escape 41 / KP_Enter 88 are
@@ -74,7 +75,7 @@ priv const SCREEN_GAME: u8 = 4
 /// Main: 0 New Game, 1 Options, 2 Fullscreen, 3 Quit.
 /// Options: 0 Mouse Sensitivity (no-op on Enter; Left/Right adjust),
 /// 1 Invert Mouse Y (toggle), 2 Display Mode (Enter/Right cycles forward),
-/// 3 Resolution (Enter/Right cycles presets), 4 Back.
+/// 3 Resolution (Enter/Right cycles presets), 4 VSync (toggle), 5 Back.
 /// Skill: the selected skill starts a new game.
 pub fn menu_enter(kind: u8, sel: u64) -> u8 {
     if kind == MENU_PAUSE {
@@ -111,6 +112,8 @@ pub fn menu_enter(kind: u8, sel: u64) -> u8 {
         } else if sel == 2 || sel == 3 {
             ACT_OPT_INC
         } else if sel == 4 {
+            ACT_OPT_VSYNC
+        } else if sel == 5 {
             ACT_OPT_BACK
         } else {
             ACT_NONE
@@ -1011,14 +1014,42 @@ priv fn console_out(mut c: Console, mut out: std.bytes.Bytes, text: str) {
     out.push_byte('\n')
 }
 
-/// Persist settings after a change and log `settings: <line> (saved=ok|fail)`.
-priv fn settings_changed(s: Settings, mut out: std.bytes.Bytes) needs { std.sys.Fs } {
-    let ok = save_settings(s)
+/// What gets written to bloodquake.cfg: live mouse settings; display fields
+/// and vsync only when the user changed them in-game (`display_dirty` /
+/// `vsync_dirty`), else the cfg's own values — so CLI overrides (--width,
+/// --height, --window-mode, --fullscreen, --novsync, --vsync) stay session-only.
+priv fn persist_settings(s: Settings, cfg: Settings, display_dirty: bool, vsync_dirty: bool) -> Settings {
+    Settings {
+        sens: s.sens
+        invert: s.invert
+        width: if display_dirty { s.width } else { cfg.width }
+        height: if display_dirty { s.height } else { cfg.height }
+        window_mode: if display_dirty { s.window_mode } else { cfg.window_mode }
+        vsync: if vsync_dirty { s.vsync } else { cfg.vsync }
+    }
+}
+
+/// Persist settings after a change (see `persist_settings`) and log
+/// `settings: <line> (saved=ok|fail)` with the live/effective values.
+priv fn settings_changed(s: Settings, cfg: Settings, display_dirty: bool, vsync_dirty: bool, mut out: std.bytes.Bytes) needs { std.sys.Fs } {
+    let ok = save_settings(persist_settings(s, cfg, display_dirty, vsync_dirty))
     out.push_str("settings: ")
     out.push_str(settings_line(s))
     out.push_str(" (saved=")
     out.push_str(bool_text(ok))
     out.push_str(")\n")
+}
+
+/// Apply `settings.vsync` to the GL swap interval right away
+/// (SDL_GL_SetSwapInterval 1 = on / 0 = off), persist the settings and log the
+/// `settings:` line (+ a `vsync: swap interval N (rc=..)` line). Used by the
+/// Options VSync row (Enter / Left / Right / click) and the console `vsync`
+/// command; the value is user-chosen so it IS written to bloodquake.cfg.
+priv fn apply_vsync(s: Settings, cfg: Settings, display_dirty: bool, vsync_dirty: bool, mut out: std.bytes.Bytes) needs { Sdl, std.sys.Fs } {
+    let iv: i32 = if s.vsync { 1 } else { 0 }
+    let rc = Sdl.gl_set_swap_interval(iv)
+    out.push_str("vsync: swap interval ${iv} (rc=$rc)\n")
+    settings_changed(s, cfg, display_dirty, vsync_dirty, mut out)
 }
 
 /// Read `quicksave.bqs` and rebuild the game with `bqgame.load_game_saved`.
@@ -1121,6 +1152,305 @@ pub fn parms_summary(p: [f32; 16]) -> str {
 /// events -> render world/entities/viewmodel/HUD; a pending changelevel (or
 /// the `--changelevel-after/--changelevel-to` debug hook) reloads geometry +
 /// game at the new map.
+/// Mutable loop state the console-script dispatcher may change. run_play
+/// copies its per-frame locals into `CmdFlags`, runs the dispatcher and copies
+/// the results back out (the loop body keeps plain locals).
+@derive(Copy) struct CmdFlags {
+    pending: u8 = ACT_NONE
+    display_dirty: bool = false
+    vsync_dirty: bool = false
+    first_frame: bool = false
+    disp_report_in: u64 = 0
+    console_want_close: bool = false
+    shot_pending: bool = false
+}
+
+/// One console command (a statement after `;` splitting): engine commands
+/// first, then `game.console_command(stmt)` as the fallback. R14: this is the
+/// single command path shared by typed console input, --console-cmd, exec
+/// files, autoexec.cfg, alias expansion and `wait` (run_text runs statements).
+priv fn execute_command(mut console: Console, mut cf: CmdFlags, mut settings: Settings, cfg: Settings, mut game: bqgame.Game, window: SdlWindow, level: str, mut out: std.bytes.Bytes, mut script: ScriptState, stmt: str) needs { Sdl, std.sys.Fs } {
+    let (head, rest) = split_command(stmt)
+    console.commands += 1
+    out.push_str("console: > $stmt\n")
+    if head == "map" {
+        if rest.len() > 0 {
+            let nl = bqgame.level_name_for(rest)
+            game.srv.pending_changelevel = .Some(nl.clone())
+            console_out(mut console, mut out, "changing map to $nl")
+            if console.open {
+                cf.console_want_close = true
+            }
+        } else {
+            console_out(mut console, mut out, "usage: map <name>   e.g. map e1m2")
+        }
+    } else if head == "restart" {
+        game.srv.pending_changelevel = .Some(level.clone())
+        console_out(mut console, mut out, "restarting $level")
+        if console.open {
+            cf.console_want_close = true
+        }
+    } else if head == "quit" || head == "exit" {
+        cf.pending = ACT_QUIT
+    } else if head == "fullscreen" {
+        cf.pending = ACT_FULLSCREEN
+    } else if head == "save" {
+        cf.pending = ACT_SAVE
+    } else if head == "load" {
+        cf.pending = ACT_LOAD
+    } else if head == "resolution" || head == "res" {
+        if rest.len() == 0 {
+            console_out(mut console, mut out, "resolution = ${resolution_text(settings.width, settings.height)}   usage: resolution <W>x<H>")
+        } else {
+            match parse_resolution(rest) {
+                .Some(r) => {
+                    settings.width = r.0
+                    settings.height = r.1
+                    cf.display_dirty = true
+                    apply_window_mode(window, settings, mut out)
+                    cf.disp_report_in = 12
+                    cf.first_frame = true
+                    settings_changed(settings, cfg, cf.display_dirty, cf.vsync_dirty, mut out)
+                    console_out(mut console, mut out, "resolution = ${resolution_text(settings.width, settings.height)}")
+                }
+                .None => {
+                    console_out(mut console, mut out, "usage: resolution <W>x<H>   e.g. resolution 1280x720")
+                }
+            }
+        }
+    } else if head == "windowmode" || head == "window_mode" {
+        if rest.len() == 0 {
+            console_out(mut console, mut out, "windowmode = ${window_mode_text(settings.window_mode)}   usage: windowmode <windowed|borderless|exclusive>")
+        } else {
+            match parse_window_mode(rest) {
+                .Some(m) => {
+                    settings.window_mode = m
+                    cf.display_dirty = true
+                    apply_window_mode(window, settings, mut out)
+                    cf.disp_report_in = 12
+                    cf.first_frame = true
+                    settings_changed(settings, cfg, cf.display_dirty, cf.vsync_dirty, mut out)
+                    console_out(mut console, mut out, "windowmode = ${window_mode_text(settings.window_mode)}")
+                }
+                .None => {
+                    console_out(mut console, mut out, "usage: windowmode <windowed|borderless|exclusive>")
+                }
+            }
+        }
+    } else if head == "sensitivity" || head == "m_sensitivity" {
+        if rest.len() == 0 {
+            console_out(mut console, mut out, "sensitivity = ${fmt_sens(settings.sens)}   usage: sensitivity <0.05..2.0>")
+        } else {
+            let v_opt: Option<f32> = try {
+                .Some(std.num.parse_f64(rest)?.to_f32())
+            } catch {
+                std.Malformed { .. } => .None
+            }
+            match v_opt {
+                .Some(v) => {
+                    settings.sens = clamp_sens(v)
+                    settings_changed(settings, cfg, cf.display_dirty, cf.vsync_dirty, mut out)
+                    console_out(mut console, mut out, "sensitivity = ${fmt_sens(settings.sens)}")
+                }
+                .None => {
+                    console_out(mut console, mut out, "usage: sensitivity <0.05..2.0>")
+                }
+            }
+        }
+    } else if head == "invertmouse" || head == "invert" {
+        settings.invert = !settings.invert
+        settings_changed(settings, cfg, cf.display_dirty, cf.vsync_dirty, mut out)
+        console_out(mut console, mut out, "invertmouse = ${invert_label(settings.invert)}")
+    } else if head == "vsync" {
+        // vsync [on|off|0|1|true|false]; no argument = toggle.
+        if rest.len() == 0 {
+            settings.vsync = !settings.vsync
+            cf.vsync_dirty = true
+            apply_vsync(settings, cfg, cf.display_dirty, cf.vsync_dirty, mut out)
+            console_out(mut console, mut out, "vsync = ${on_off_text(settings.vsync)}")
+        } else {
+            match parse_bool_token(rest) {
+                .Some(v) => {
+                    settings.vsync = v
+                    cf.vsync_dirty = true
+                    apply_vsync(settings, cfg, cf.display_dirty, cf.vsync_dirty, mut out)
+                    console_out(mut console, mut out, "vsync = ${on_off_text(settings.vsync)}")
+                }
+                .None => {
+                    console_out(mut console, mut out, "usage: vsync [on|off]   (no argument = toggle)")
+                }
+            }
+        }
+    } else if head == "exec" {
+        // exec <file>: run a script through this same dispatcher (nested exec
+        // allowed up to EXEC_MAX_DEPTH); missing/unreadable file = error line.
+        let toks = tokenize_args(rest)
+        if toks.len() == 0 {
+            console_out(mut console, mut out, "usage: exec <file>   e.g. exec test.cfg")
+        } else {
+            let fname = toks[0]
+            if script.exec_depth >= EXEC_MAX_DEPTH {
+                console_out(mut console, mut out, "exec: too many nested execs ($fname) — depth limit $EXEC_MAX_DEPTH")
+            } else {
+                let txt_opt: Option<str> = try {
+                    .Some(std.sys.Fs.read_text(fname)?)
+                } catch {
+                    std.sys.IoError { .. } => .None
+                    std.Malformed { .. } => .None
+                }
+                match txt_opt {
+                    .Some(txt) => {
+                        console_out(mut console, mut out, "execing $fname")
+                        script.exec_depth += 1
+                        run_text(mut console, mut cf, mut settings, cfg, mut game, window, level, mut out, mut script, txt)
+                        script.exec_depth -= 1
+                    }
+                    .None => {
+                        console_out(mut console, mut out, "couldn't exec $fname")
+                    }
+                }
+            }
+        }
+    } else if head == "alias" {
+        // alias            -> list the count (and names)
+        // alias <name>     -> show its value
+        // alias <name> <v> -> define/replace (quoted values keep their spaces)
+        let toks = tokenize_args(rest)
+        if toks.len() == 0 {
+            let names = ""
+            for k in 0..script.aliases.entries.len() {
+                if k > 0 {
+                    names.push(", ")
+                }
+                names.push(script.aliases.entries[k].name)
+            }
+            if names.len() > 0 {
+                console_out(mut console, mut out, "alias: ${script.aliases.entries.len()} defined ($names)")
+            } else {
+                console_out(mut console, mut out, "alias: 0 defined")
+            }
+        } else if toks.len() == 1 {
+            let aname = lower_ascii(toks[0])
+            match script.aliases.find(aname) {
+                .Some(aval) => {
+                    let m = "alias "
+                    m.push(aname)
+                    m.push(" = ")
+                    m.push(aval)
+                    console_out(mut console, mut out, m)
+                }
+                .None => {
+                    let m = "alias: "
+                    m.push(aname)
+                    m.push(" not defined")
+                    console_out(mut console, mut out, m)
+                }
+            }
+        } else {
+            let aval = ""
+            for k in 1..toks.len() {
+                if k > 1 {
+                    aval.push(" ")
+                }
+                aval.push(toks[k])
+            }
+            let aname = lower_ascii(toks[0])
+            script.aliases.set(aname, aval)
+            let m = "alias "
+            m.push(aname)
+            m.push(" = ")
+            m.push(aval)
+            console_out(mut console, mut out, m)
+        }
+    } else if head == "unalias" {
+        let toks = tokenize_args(rest)
+        if toks.len() == 0 {
+            console_out(mut console, mut out, "usage: unalias <name>")
+        } else {
+            let aname = lower_ascii(toks[0])
+            if script.aliases.remove(aname) {
+                let m = "unalias "
+                m.push(aname)
+                console_out(mut console, mut out, m)
+            } else {
+                let m = "unalias: "
+                m.push(aname)
+                m.push(" not defined")
+                console_out(mut console, mut out, m)
+            }
+        }
+    } else if head == "echo" {
+        console_out(mut console, mut out, rest)
+    } else if head == "screenshot" {
+        // Captured after this frame's console overlay is drawn (F12 also
+        // works); the "screenshot: saved ..." line goes to the console.
+        cf.shot_pending = true
+    } else if head == "clear" {
+        console.clear_lines()
+    } else if head == "help" || head == "cmdlist" {
+        console_out(mut console, mut out, "engine: map <name>, restart, save, load, quit, fullscreen")
+        console_out(mut console, mut out, "        resolution <W>x<H>, windowmode <mode>")
+        console_out(mut console, mut out, "        sensitivity <v>, invertmouse, vsync [on|off], clear")
+        console_out(mut console, mut out, "        screenshot (or F12 / PrintScreen)")
+        console_out(mut console, mut out, "script: exec <file>, echo <text>, wait")
+        console_out(mut console, mut out, "        alias [name] [value], unalias <name>")
+        console_out(mut console, mut out, "        (autoexec.cfg runs at startup; ; splits, // comment)")
+        console_out(mut console, mut out, "game: god, notarget, noclip, kill, give <item>, impulse <n>")
+    } else if head.len() > 0 {
+        let msg = game.console_command(stmt)
+        if msg.len() > 0 {
+            console_out(mut console, mut out, msg)
+        } else {
+            out.push_str("console: <no output>\n")
+        }
+    }
+}
+
+/// Run console script text through the single dispatcher: split into
+/// statements (`split_script`: lines, then `;` outside double quotes, `//`
+/// comments to end of line), then per statement:
+///   - `wait`  -> push the remaining statements of this list as ONE deferred
+///     entry (run_play runs one deferred entry per frame) and stop here;
+///   - alias   -> if the first token names an alias, run its value with
+///     `$1..$9` / `$*` substituted in place of the statement (the value may
+///     contain `;`; nested expansion up to ALIAS_MAX_DEPTH);
+///   - otherwise `execute_command`.
+priv fn run_text(mut console: Console, mut cf: CmdFlags, mut settings: Settings, cfg: Settings, mut game: bqgame.Game, window: SdlWindow, level: str, mut out: std.bytes.Bytes, mut script: ScriptState, text: str) needs { Sdl, std.sys.Fs } {
+    let stmts = split_script(text)
+    let i: u64 = 0
+    while i < stmts.len() {
+        let stmt = stmts[i]
+        i += 1
+        let toks = tokenize_args(stmt)
+        if toks.len() == 0 {
+            continue
+        }
+        if lower_ascii(toks[0]) == "wait" {
+            let rem = join_statements(stmts.view_of(), i)
+            if rem.len() > 0 {
+                script.deferred.push(rem)
+            }
+            return
+        }
+        match alias_step(script.aliases, script.alias_depth, stmt) {
+            .NotAlias => {
+                execute_command(mut console, mut cf, mut settings, cfg, mut game, window, level, mut out, mut script, stmt)
+            }
+            .Expanded { text: ex } => {
+                script.alias_depth += 1
+                run_text(mut console, mut cf, mut settings, cfg, mut game, window, level, mut out, mut script, ex)
+                script.alias_depth -= 1
+            }
+            .TooDeep => {
+                let m = "alias: too many nested aliases ("
+                m.push(toks[0])
+                m.push(")")
+                console_out(mut console, mut out, m)
+            }
+        }
+    }
+}
+
 pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> LoopStats needs { Sdl, Gl, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { q1fs.FsError, q1fs.HunkError, q1fs.BspError, q1fs.PaletteError, q1fs.WadError, q1qc.ProgsError, q1qc.VmError, std.sys.IoError, bqgame.FieldsError, bqgame.LoadError, SceneError } {
     let level = bqgame.level_name_for(opts.map)
     let map_file = bqgame.map_file_for(level)
@@ -1323,6 +1653,10 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
     let cfg_settings = load_settings()
     let settings = effective_settings(opts, cfg_settings)
     let display_dirty = false
+    // R14: vsync toggled in-game (Options/console) -> settings.vsync is the
+    // user's choice and is persisted; a CLI --novsync/--vsync override alone
+    // never sets this, so the exit save keeps the cfg value.
+    let vsync_dirty = false
     let disp_report_in: u64 = 12
     let cfg_src = if had_cfg { "bloodquake.cfg" } else { "defaults" }
     out.push_str("settings: ${settings_line(settings)} ($cfg_src)\n")
@@ -1387,6 +1721,51 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
     let last_ms = Sdl.get_ticks64()
     let running = true
     let first_frame = true
+    // R14 console scripting state: alias table, deferred `wait` queue, exec
+    // depth, and the CmdFlags scratch the dispatcher writes through.
+    let cscript = ScriptState.new()
+    let cf = CmdFlags {}
+    // autoexec.cfg in the cwd runs once at startup through the same script
+    // dispatcher (exec/alias/echo/vsync/settings/god/... commands), after the
+    // settings are loaded and before the loop starts. `wait` remainders it
+    // leaves run from frame 1. Silent when the file is missing; a `quit` in it
+    // skips the loop.
+    if std.sys.Fs.exists("autoexec.cfg") ?? false {
+        let atxt: Option<str> = try {
+            .Some(std.sys.Fs.read_text("autoexec.cfg")?)
+        } catch {
+            std.sys.IoError { .. } => .None
+            std.Malformed { .. } => .None
+        }
+        match atxt {
+            .Some(t) => {
+                out.push_str("console: autoexec.cfg (${count_statements(t)} commands)\n")
+                cf.pending = ACT_NONE
+                cf.display_dirty = false
+                cf.vsync_dirty = false
+                cf.first_frame = false
+                cf.disp_report_in = disp_report_in
+                cf.console_want_close = false
+                cf.shot_pending = false
+                run_text(mut console, mut cf, mut settings, cfg_settings, mut game, window, level, mut out, mut cscript, t)
+                if cf.pending == ACT_QUIT {
+                    running = false
+                }
+                if cf.display_dirty {
+                    display_dirty = true
+                }
+                if cf.vsync_dirty {
+                    vsync_dirty = true
+                }
+                if cf.first_frame {
+                    first_frame = true
+                }
+                disp_report_in = cf.disp_report_in
+                cf.pending = ACT_NONE
+            }
+            .None => {}
+        }
+    }
 
     let fs_toggled = false
     let fs_before_w: i32 = 0
@@ -1621,8 +2000,9 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
                                     } else {
                                         pending = ACT_OPT_INC
                                     }
-                                } else if screen == MENU_OPTIONS && item == 1 {
-                                    pending = ACT_OPT_INVERT
+                                } else if screen == MENU_OPTIONS && (item == 1 || item == 4) {
+                                    // Invert (1) and VSync (4) toggle on click/Enter.
+                                    pending = menu_enter(screen, item)
                                 } else {
                                     pending = menu_enter(screen, item)
                                 }
@@ -1660,8 +2040,18 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
 
         tm.events += std.perf.now_ns() - t_ev0
 
-        // `--console-cmd`: run one queued command per frame from frame 2.
-        if console_pos < console_queue.len() && screen == SCREEN_GAME && presented >= 2 && !console.open {
+        // A deferred `wait` remainder runs at most one entry per frame; it has
+        // priority over the --console-cmd queue so `wait` lands on the next
+        // frame. Otherwise `--console-cmd` runs one queued command per frame
+        // from frame 2.
+        if cscript.deferred.len() > 0 && screen == SCREEN_GAME && !console.open {
+            match cscript.take_deferred() {
+                .Some(dq) => {
+                    console_exec = dq
+                }
+                .None => {}
+            }
+        } else if console_pos < console_queue.len() && screen == SCREEN_GAME && presented >= 2 && !console.open {
             let cq = console_queue[console_pos]
             console_exec = cq.clone()
             console_pos += 1
@@ -1680,122 +2070,29 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
             pending = ACT_LOAD
         }
 
-        // Console command execution: interactive console Enter or --console-cmd.
-        // Engine commands first, everything else goes to bqgame.Game.console_command.
+        // Console command execution: interactive console Enter, --console-cmd
+        // or a deferred `wait` remainder. All of them go through the single
+        // script dispatcher (run_text: `;` statements, alias expansion, exec,
+        // wait, echo, engine commands, game.console_command fallback).
         if console_exec.len() > 0 {
             let cline = console_exec.clone()
             console_exec = ""
-            let (head, rest) = split_command(cline)
-            console.commands += 1
-            out.push_str("console: > $cline\n")
-            if head == "map" {
-                if rest.len() > 0 {
-                    let nl = bqgame.level_name_for(rest)
-                    game.srv.pending_changelevel = .Some(nl.clone())
-                    console_out(mut console, mut out, "changing map to $nl")
-                    if console.open {
-                        console_want_close = true
-                    }
-                } else {
-                    console_out(mut console, mut out, "usage: map <name>   e.g. map e1m2")
-                }
-            } else if head == "restart" {
-                game.srv.pending_changelevel = .Some(level.clone())
-                console_out(mut console, mut out, "restarting $level")
-                if console.open {
-                    console_want_close = true
-                }
-            } else if head == "quit" || head == "exit" {
-                pending = ACT_QUIT
-            } else if head == "fullscreen" {
-                pending = ACT_FULLSCREEN
-            } else if head == "save" {
-                pending = ACT_SAVE
-            } else if head == "load" {
-                pending = ACT_LOAD
-            } else if head == "resolution" || head == "res" {
-                if rest.len() == 0 {
-                    console_out(mut console, mut out, "resolution = ${resolution_text(settings.width, settings.height)}   usage: resolution <W>x<H>")
-                } else {
-                    match parse_resolution(rest) {
-                        .Some(r) => {
-                            settings.width = r.0
-                            settings.height = r.1
-                            display_dirty = true
-                            apply_window_mode(window, settings, mut out)
-                            disp_report_in = 12
-                            first_frame = true
-                            settings_changed(settings, mut out)
-                            console_out(mut console, mut out, "resolution = ${resolution_text(settings.width, settings.height)}")
-                        }
-                        .None => {
-                            console_out(mut console, mut out, "usage: resolution <W>x<H>   e.g. resolution 1280x720")
-                        }
-                    }
-                }
-            } else if head == "windowmode" || head == "window_mode" {
-                if rest.len() == 0 {
-                    console_out(mut console, mut out, "windowmode = ${window_mode_text(settings.window_mode)}   usage: windowmode <windowed|borderless|exclusive>")
-                } else {
-                    match parse_window_mode(rest) {
-                        .Some(m) => {
-                            settings.window_mode = m
-                            display_dirty = true
-                            apply_window_mode(window, settings, mut out)
-                            disp_report_in = 12
-                            first_frame = true
-                            settings_changed(settings, mut out)
-                            console_out(mut console, mut out, "windowmode = ${window_mode_text(settings.window_mode)}")
-                        }
-                        .None => {
-                            console_out(mut console, mut out, "usage: windowmode <windowed|borderless|exclusive>")
-                        }
-                    }
-                }
-            } else if head == "sensitivity" || head == "m_sensitivity" {
-                if rest.len() == 0 {
-                    console_out(mut console, mut out, "sensitivity = ${fmt_sens(settings.sens)}   usage: sensitivity <0.05..2.0>")
-                } else {
-                    let v_opt: Option<f32> = try {
-                        .Some(std.num.parse_f64(rest)?.to_f32())
-                    } catch {
-                        std.Malformed { .. } => .None
-                    }
-                    match v_opt {
-                        .Some(v) => {
-                            settings.sens = clamp_sens(v)
-                            settings_changed(settings, mut out)
-                            console_out(mut console, mut out, "sensitivity = ${fmt_sens(settings.sens)}")
-                        }
-                        .None => {
-                            console_out(mut console, mut out, "usage: sensitivity <0.05..2.0>")
-                        }
-                    }
-                }
-            } else if head == "invertmouse" || head == "invert" {
-                settings.invert = !settings.invert
-                settings_changed(settings, mut out)
-                console_out(mut console, mut out, "invertmouse = ${invert_label(settings.invert)}")
-            } else if head == "screenshot" {
-                // Captured after this frame's console overlay is drawn (F12 also
-                // works); the "screenshot: saved ..." line goes to the console.
-                shot_pending = true
-            } else if head == "clear" {
-                console.clear_lines()
-            } else if head == "help" || head == "cmdlist" {
-                console_out(mut console, mut out, "engine: map <name>, restart, save, load, quit, fullscreen")
-                console_out(mut console, mut out, "        resolution <W>x<H>, windowmode <mode>")
-                console_out(mut console, mut out, "        sensitivity <v>, invertmouse, clear")
-                console_out(mut console, mut out, "        screenshot (or F12 / PrintScreen)")
-                console_out(mut console, mut out, "game: god, notarget, noclip, kill, give <item>, impulse <n>")
-            } else if head.len() > 0 {
-                let msg = game.console_command(cline)
-                if msg.len() > 0 {
-                    console_out(mut console, mut out, msg)
-                } else {
-                    out.push_str("console: <no output>\n")
-                }
-            }
+            cf.pending = pending
+            cf.display_dirty = display_dirty
+            cf.vsync_dirty = vsync_dirty
+            cf.first_frame = first_frame
+            cf.disp_report_in = disp_report_in
+            cf.console_want_close = console_want_close
+            cf.shot_pending = shot_pending
+            run_text(mut console, mut cf, mut settings, cfg_settings, mut game, window, level, mut out, mut cscript, cline)
+            pending = cf.pending
+            display_dirty = cf.display_dirty
+            vsync_dirty = cf.vsync_dirty
+            first_frame = cf.first_frame
+            disp_report_in = cf.disp_report_in
+            console_want_close = cf.console_want_close
+            shot_pending = cf.shot_pending
+            cf.pending = ACT_NONE
         }
 
         // Close the console (grave/Esc, or a map/restart command): re-capture
@@ -1917,17 +2214,17 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
             let opt_dir: i64 = if pending == ACT_OPT_INC { 1 } else { -1 }
             if menu_sel == 0 {
                 settings.sens = clamp_sens(settings.sens + sens_delta)
-                settings_changed(settings, mut out)
+                settings_changed(settings, cfg_settings, display_dirty, vsync_dirty, mut out)
             } else if menu_sel == 1 {
                 settings.invert = !settings.invert
-                settings_changed(settings, mut out)
+                settings_changed(settings, cfg_settings, display_dirty, vsync_dirty, mut out)
             } else if menu_sel == 2 {
                 settings.window_mode = cycle_window_mode(settings.window_mode, opt_dir)
                 display_dirty = true
                 apply_window_mode(window, settings, mut out)
                 disp_report_in = 12
                 first_frame = true
-                settings_changed(settings, mut out)
+                settings_changed(settings, cfg_settings, display_dirty, vsync_dirty, mut out)
             } else if menu_sel == 3 {
                 let (nw, nh) = cycle_resolution(settings.width, settings.height, opt_dir)
                 settings.width = nw
@@ -1936,11 +2233,20 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
                 apply_window_mode(window, settings, mut out)
                 disp_report_in = 12
                 first_frame = true
-                settings_changed(settings, mut out)
+                settings_changed(settings, cfg_settings, display_dirty, vsync_dirty, mut out)
+            } else if menu_sel == 4 {
+                // VSync row: Left/Right toggle it like Enter/click.
+                settings.vsync = !settings.vsync
+                vsync_dirty = true
+                apply_vsync(settings, cfg_settings, display_dirty, vsync_dirty, mut out)
             }
         } else if pending == ACT_OPT_INVERT {
             settings.invert = !settings.invert
-            settings_changed(settings, mut out)
+            settings_changed(settings, cfg_settings, display_dirty, vsync_dirty, mut out)
+        } else if pending == ACT_OPT_VSYNC {
+            settings.vsync = !settings.vsync
+            vsync_dirty = true
+            apply_vsync(settings, cfg_settings, display_dirty, vsync_dirty, mut out)
         } else if pending == ACT_RESTART {
             clear_play_textures(mut pr)
             game = bqgame.load_game_skill(opts.target, level, cur_skill)?
@@ -1980,7 +2286,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
             apply_window_mode(window, settings, mut out)
             disp_report_in = 12
             first_frame = true
-            settings_changed(settings, mut out)
+            settings_changed(settings, cfg_settings, display_dirty, vsync_dirty, mut out)
         } else if pending == ACT_QUIT {
             running = false
         }
@@ -2327,7 +2633,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
         tm.hud += std.perf.now_ns() - t_hud0
         let t_m0 = std.perf.now_ns()
         if screen != SCREEN_GAME {
-            draw_menu(hud.font_tex, screen, menu_sel, screen_w, screen_h, settings.sens, settings.invert, settings.window_mode, settings.width, settings.height, mut menu_mesh)
+            draw_menu(hud.font_tex, screen, menu_sel, screen_w, screen_h, options_view(settings), mut menu_mesh)
         }
         if console.open {
             draw_console(hud.font_tex, console, screen_w, screen_h, mut menu_mesh)
@@ -2358,7 +2664,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
                 draw_us: perf.draw_us
                 swap_us: perf.swap_us
                 other_us: perf.other_us
-                vsync: opts.vsync
+                vsync: settings.vsync
                 drawable_w: screen_w
                 drawable_h: screen_h
                 fullscreen: window_is_fullscreen(window)
@@ -2539,11 +2845,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
     out.push_str("light sample: view_origin raw=$view_raw ambient=${view_al.0} shade_norm=${view_al.1}\n")
     // Persist: runtime settings, except that CLI display overrides are not
     // written to bloodquake.cfg unless the user changed a display setting.
-    let to_save = if display_dirty {
-        settings
-    } else {
-        Settings { sens: settings.sens, invert: settings.invert, width: cfg_settings.width, height: cfg_settings.height, window_mode: cfg_settings.window_mode }
-    }
+    let to_save = persist_settings(settings, cfg_settings, display_dirty, vsync_dirty)
     let final_saved = save_settings(to_save)
     out.push_str("settings end: ${settings_line(settings)} (saved=${bool_text(final_saved)})\n")
 
@@ -2716,8 +3018,9 @@ test "options_menu_enter" {
     assert menu_enter(MENU_OPTIONS, 1) == ACT_OPT_INVERT
     assert menu_enter(MENU_OPTIONS, 2) == ACT_OPT_INC
     assert menu_enter(MENU_OPTIONS, 3) == ACT_OPT_INC
-    assert menu_enter(MENU_OPTIONS, 4) == ACT_OPT_BACK
-    assert menu_enter(MENU_OPTIONS, 5) == ACT_NONE
+    assert menu_enter(MENU_OPTIONS, 4) == ACT_OPT_VSYNC
+    assert menu_enter(MENU_OPTIONS, 5) == ACT_OPT_BACK
+    assert menu_enter(MENU_OPTIONS, 6) == ACT_NONE
     // Main menu: 1 Options, 2 Fullscreen (borderless toggle), 3 Quit.
     assert menu_enter(MENU_MAIN, 1) == ACT_OPEN_OPTIONS
     assert menu_enter(MENU_MAIN, 2) == ACT_FULLSCREEN

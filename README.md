@@ -39,7 +39,7 @@ and the QuakeC VM doesn't know anything about Quake.
 | `game/` (`bqgame`) | Server: entity spawn from BSP entities, `SV_ClientThink`/`SV_Physics`, touch/think/pusher/toss/step, entity AABB clipping + hitscan/damage, movers, save/load, changelevel parms, snapshot, console commands |
 | `engine/` (`bqengine`) | SDL2 + OpenGL binary: input, world/brush/alias/sprite/viewmodel renderer, per-pixel lightmaps + 64 lightstyles, dlights + occlusion + flashblend, anisotropic filtering, fixed-function GL, HUD, messages, menus, console, debug overlay, F12 screenshots, audio mixer |
 
-About 41k lines of Blood including tests, 234 tests, `blood check` and `blood lint` clean.
+About 41k lines of Blood including tests, 241 tests, `blood check` and `blood lint` clean.
 
 ## Build and run
 
@@ -54,9 +54,10 @@ blood build
 ./bqengine /path/to/Quake/id1
 ```
 
-It drops you at the main menu. New Game, pick a skill, e1m1. Window size and mode go in
-`bloodquake.cfg` or on the command line (`--fullscreen`, `--width`, `--height`,
-`--window-mode windowed|borderless|exclusive`, `--window-pos x,y` to pick a monitor).
+It drops you at the main menu. New Game, pick a skill, e1m1. Window size, mode, mouse sensitivity,
+invert and VSync go in `bloodquake.cfg` or on the command line (`--fullscreen`, `--width`,
+`--height`, `--window-mode windowed|borderless|exclusive`, `--window-pos x,y` to pick a monitor,
+`--novsync` for one session).
 
 ### Controls
 
@@ -139,7 +140,10 @@ The goal is to behave like id's GPL engine, not to reinvent it.
 - Front end: HUD sbar (face, health, armor, ammo, red low-ammo/health), crosshair, centerprint and
   sprint/bprint text, temp-entity particles and beams, SDL audio mixer (spatial falloff/pan, 24
   voices, ambient loops), pause/main/skill/options menus with keyboard + mouse, save/load,
-  screenshots, debug overlay, resolution and window modes.
+  screenshots, debug overlay, resolution/window modes and a persisted VSync toggle.
+- Console scripting: `;` multi-command lines, `//` comments, `exec <file>`, `autoexec.cfg` at
+  startup, `alias`/`unalias` with `$1`..`$9`/`$*` arguments, `wait` (defers the rest of the line to
+  the next frame), `echo`. Every console command works from scripts.
 - Fixed along the way: the `EF_MUZZLEFLASH` latch (WinQuake's `SV_CleanupEnts`), deferred `setmodel`
   bounds stomping a later `setsize`, lightmap bytes treated as palette indices, and missing
   entity clipping.
@@ -154,7 +158,6 @@ The goal is to behave like id's GPL engine, not to reinvent it.
 | Dlight shadows on models | World, brush and pickup lightmap texels are occluded by world-hull and brush traces, and alias/viewmodel dlight tints fire a per-entity origin ray. BBOX monsters don't cast shadows, and alias lighting is per-vertex because this is fixed-function GL, not per-pixel. |
 | Interpolation limits | Origins and angles interpolate for alias, sprite, pickup and brush entities (snaps above 128 units / 90°). Brush doors trail their collision position by about 0.1 s while moving. The viewmodel follows the camera every frame. |
 | Save format | `quicksave.bqs` is my own compact VM/server dump, not WinQuake `.sav`, and it's same-map only. |
-| Console scripting | No `exec`, autoconfig or aliases. The command set covers gameplay and debug needs and that's it. |
 | PNG size | Screenshots are uncompressed PNGs (2.3 MB at 1024×768). |
 | Blood language caveats | Blood is 0.x pre-alpha (built and tested on 0.0.23 and 0.0.30): no `let mut`, one shared namespace per package, strict `needs`/`fails` ordering. Plenty of WinQuake quirks had to be kept on purpose: sky/turb mapping, lightstyle math, `anorm_dots`, `SetChangeParms`, and so on. |
 

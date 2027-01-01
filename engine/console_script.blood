@@ -1,0 +1,478 @@
+// Copyright (C) 1996-1997 Id Software, Inc.
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License
+// as published by the Free Software Foundation; either version 2
+// of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+//
+// See the GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program; if not, write to the Free Software
+// Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+//
+// R14 console scripting (Quake-style, pure parts): statement/argument
+// tokenizing (`;` outside quotes, `//` comments, quoted arguments, CRLF),
+// the alias table with `$1`..`$9` / `$*` substitution, the deferred-command
+// state (`wait`) and the exec depth counter. The command dispatcher itself
+// (which mutates the game/settings/loop state) lives in play.blood and every
+// console entry point — typed input, --console-cmd, exec files, autoexec.cfg,
+// alias expansion and `wait` — goes through it.
+
+namespace bqengine
+
+/// Max nested `exec` depth (exec inside exec ...); deeper gives an error line.
+pub const EXEC_MAX_DEPTH: u64 = 8
+/// Max nested alias expansions per statement (self-referential aliases stop).
+pub const ALIAS_MAX_DEPTH: u64 = 8
+
+/// Split a command line into statements: `;` separates statements only
+/// outside double quotes; `//` outside quotes starts a comment to the end of
+/// the line; `\r`/`\n`/tabs are whitespace; each statement is trimmed and
+/// empty ones are dropped. Quotes stay in the statements (tokenize_args strips
+/// them later).
+pub fn split_statements(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur: Vec<u8> = Vec.with_capacity(line.len())
+    let in_quote = false
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == 34 {
+            // '"' toggles quoting (kept in the statement)
+            in_quote = !in_quote
+            cur.push(b)
+            i += 1
+            continue
+        }
+        if !in_quote && b == 47 && i + 1 < line.len() && line.byte(i + 1) == 47 {
+            // "//" comment to the end of the line
+            break
+        }
+        if !in_quote && b == 59 {
+            // ';' outside quotes ends the statement
+            push_trimmed(mut out, cur)
+            cur = Vec.with_capacity(line.len())
+            i += 1
+            continue
+        }
+        cur.push(b)
+        i += 1
+    }
+    push_trimmed(mut out, cur)
+    out
+}
+
+priv fn push_trimmed(mut out: Vec<str>, bytes: Vec<u8>) {
+    let raw: Option<str> = try {
+        .Some(std.text.from_utf8(bytes)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    match raw {
+        .Some(s) => {
+            let t = s.trim()
+            if t.len() > 0 {
+                out.push(t.clone())
+            }
+        }
+        .None => {}
+    }
+}
+
+/// Join statements `from..end` back into one `; `-separated line (the `wait`
+/// remainder).
+pub fn join_statements(stmts: [str], from: u64) -> str {
+    let rem = ""
+    let k = from
+    while k < stmts.len() {
+        if rem.len() > 0 {
+            rem.push("; ")
+        }
+        rem.push(stmts[k])
+        k += 1
+    }
+    rem
+}
+
+/// All statements of a multi-line script text (exec files, autoexec.cfg):
+/// `split_statements` per line (comments run to the end of their line), CRLF
+/// tolerated, statements of all lines flattened in order.
+pub fn split_script(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let part = split_statements(lines[i])
+        for k in 0..part.len() {
+            out.push(part[k].clone())
+        }
+    }
+    out
+}
+
+/// Number of statements in a script text (autoexec.cfg "(N commands)" count):
+/// every statement across the text's lines, blanks/comments dropped.
+pub fn count_statements(text: str) -> u64 {
+    split_script(text).len()
+}
+
+/// Split one statement into argument tokens: whitespace-separated; a
+/// double-quoted run keeps its spaces and loses its quotes; `""` yields an
+/// empty token (so `alias x ""` can define an empty value). No backslash
+/// escapes: a quote always toggles quoting.
+pub fn tokenize_args(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur: Vec<u8> = Vec.with_capacity(s.len())
+    let have = false
+    let in_quote = false
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 34 {
+            in_quote = !in_quote
+            have = true
+            i += 1
+            continue
+        }
+        if !in_quote && (b == 32 || b == 9 || b == 10 || b == 13) {
+            if have {
+                push_token(mut out, cur)
+                cur = Vec.with_capacity(s.len())
+                have = false
+            }
+            i += 1
+            continue
+        }
+        cur.push(b)
+        have = true
+        i += 1
+    }
+    if have {
+        push_token(mut out, cur)
+    }
+    out
+}
+
+priv fn push_token(mut out: Vec<str>, bytes: Vec<u8>) {
+    let raw: Option<str> = try {
+        .Some(std.text.from_utf8(bytes)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    match raw {
+        .Some(s) => {
+            out.push(s)
+        }
+        .None => {}
+    }
+}
+
+/// One alias: lowercase name + replacement text (may contain `;`, quotes and
+/// `$1`..`$9` / `$*` placeholders).
+pub struct AliasEntry {
+    pub name: str = ""
+    pub value: str = ""
+}
+
+/// Session alias table (not persisted; autoexec.cfg can recreate them).
+pub struct AliasTable {
+    pub entries: Vec<AliasEntry> = Vec.new<AliasEntry>()
+}
+
+/// Define or replace alias `name` (lowercased, trimmed); empty names ignored.
+pub fn AliasTable.set(mut t: AliasTable, name: str, value: str) {
+    let key = lower_ascii(name.trim())
+    if key.len() == 0 {
+        return
+    }
+    for i in 0..t.entries.len() {
+        if t.entries[i].name == key {
+            t.entries[i].value = value.clone()
+            return
+        }
+    }
+    t.entries.push(AliasEntry { name: key, value: value.clone() })
+}
+
+/// Value of alias `name` (case-insensitive), or .None.
+pub fn AliasTable.find(t: AliasTable, name: str) -> Option<str> {
+    let key = lower_ascii(name.trim())
+    for i in 0..t.entries.len() {
+        if t.entries[i].name == key {
+            return .Some(t.entries[i].value.clone())
+        }
+    }
+    .None
+}
+
+/// Remove alias `name`; true when it existed.
+pub fn AliasTable.remove(mut t: AliasTable, name: str) -> bool {
+    let key = lower_ascii(name.trim())
+    for i in 0..t.entries.len() {
+        if t.entries[i].name == key {
+            let k = i
+            while k + 1 < t.entries.len() {
+                t.entries[k] = t.entries[k + 1].clone()
+                k += 1
+            }
+            let dummy = AliasEntry {}
+            let _ = t.entries.pop() ?? dummy
+            return true
+        }
+    }
+    false
+}
+
+/// `$1`..`$9` (the Nth extra token, "" when missing) and `$*` (all extra
+/// tokens joined by one space) substitution in an alias value. `$$` gives a
+/// literal `$`; any other `$x` is left as-is; a trailing `$` stays.
+pub fn alias_substitute(value: str, args: [str]) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < value.len() {
+        let b = value.byte(i)
+        if b == 36 && i + 1 < value.len() {
+            let c = value.byte(i + 1)
+            if c == 42 {
+                // $* : all args joined with single spaces
+                for k in 0..args.len() {
+                    if k > 0 {
+                        out.push(" ")
+                    }
+                    out.push(args[k])
+                }
+                i += 2
+                continue
+            } else if c == 36 {
+                out.push("$")
+                i += 2
+                continue
+            } else if c >= 49 && c <= 57 {
+                let k = (c - 49).to_u64()
+                if k < args.len() {
+                    out.push(args[k])
+                }
+                i += 2
+                continue
+            }
+        }
+        out.push(value[i..i + 1].clone())
+        i += 1
+    }
+    out
+}
+
+/// Result of resolving a leading alias in a statement.
+pub enum AliasStep {
+    /// The first token is not an alias: run the statement as-is.
+    NotAlias
+    /// The first token is an alias: run `text` in its place (may contain `;`).
+    Expanded { text: str }
+    /// More than ALIAS_MAX_DEPTH nested aliases: report and stop.
+    TooDeep
+}
+
+/// Expand a leading alias of `statement` once: the first token is looked up
+/// (case-insensitive) in `t`; when found and `depth < ALIAS_MAX_DEPTH`, the
+/// alias value with `$1..$9` / `$*` substituted from the remaining tokens is
+/// returned (the caller runs it through the same dispatcher, which expands
+/// further aliases and splits on `;`, incrementing `depth`).
+pub fn alias_step(t: AliasTable, depth: u64, statement: str) -> AliasStep {
+    let toks = tokenize_args(statement)
+    if toks.len() == 0 {
+        return .NotAlias
+    }
+    let .Some(val) = t.find(toks[0]) else {
+        return .NotAlias
+    }
+    if depth >= ALIAS_MAX_DEPTH {
+        return .TooDeep
+    }
+    let extra: Vec<str> = Vec.with_capacity(toks.len())
+    for k in 1..toks.len() {
+        extra.push(toks[k].clone())
+    }
+    .Expanded { text: alias_substitute(val, extra.view_of()) }
+}
+
+/// Console-script state: the session alias table, the deferred-command queue
+/// (`wait`: one entry run per frame) and the recursion counters.
+pub struct ScriptState {
+    pub aliases: AliasTable = AliasTable {}
+    pub deferred: Vec<str> = Vec.new<str>()
+    /// Current nested alias expansion depth.
+    pub alias_depth: u64 = 0
+    /// Current nested exec depth.
+    pub exec_depth: u64 = 0
+}
+
+pub fn ScriptState.new() -> ScriptState {
+    ScriptState {}
+}
+
+/// Pop the oldest deferred `wait` remainder, or .None when the queue is empty.
+pub fn ScriptState.take_deferred(mut s: ScriptState) -> Option<str> {
+    if s.deferred.len() == 0 {
+        return .None
+    }
+    let next = s.deferred[0].clone()
+    let k: u64 = 0
+    while k + 1 < s.deferred.len() {
+        s.deferred[k] = s.deferred[k + 1].clone()
+        k += 1
+    }
+    let e: str = ""
+    let _ = s.deferred.pop() ?? e
+    .Some(next)
+}
+
+test "console_tokenizer" {
+    // ';' splits, quotes keep it together, // comments to end of line.
+    let a = split_statements("echo hello; god")
+    assert a.len() == 2 && a[0] == "echo hello" && a[1] == "god"
+    let b = split_statements("alias heal \"give health; give shells 10\"; heal")
+    assert b.len() == 2 && b[0] == "alias heal \"give health; give shells 10\"" && b[1] == "heal"
+    let c = split_statements("god // comment; ignored")
+    assert c.len() == 1 && c[0] == "god"
+    // '//' inside quotes is not a comment; ';' inside quotes is not a split.
+    let d = split_statements("echo \"a // b; c\"")
+    assert d.len() == 1 && d[0] == "echo \"a // b; c\""
+    // Empty / blank / comment-only statements are dropped.
+    assert split_statements("").len() == 0 && split_statements("  ;; ; ").len() == 0
+    assert split_statements("// only a comment\n  ;  ").len() == 0
+    // CRLF line endings and surrounding whitespace.
+    let e = split_statements("  god  ;  give shells 10\r\n")
+    assert e.len() == 2 && e[0] == "god" && e[1] == "give shells 10"
+    // Statement join (wait remainder).
+    let st: Vec<str> = ["a", "b", "c"]
+    let j = join_statements(st.view_of(), 1)
+    assert j == "b; c"
+    assert join_statements(st.view_of(), 3) == ""
+    // count_statements across lines.
+    assert count_statements("echo a; god\r\n// c\n\nfoo\n") == 3
+    assert count_statements("") == 0
+    // split_script flattens lines; a // comment only eats its own line.
+    let sc = split_script("// header\necho hello; god\r\nalias heal \"give health; give shells\"\nheal // tail\nwait\necho after\n")
+    assert sc.len() == 6
+    assert sc[0] == "echo hello" && sc[1] == "god"
+    assert sc[2] == "alias heal \"give health; give shells\""
+    assert sc[3] == "heal" && sc[4] == "wait" && sc[5] == "echo after"
+    assert split_script("").len() == 0 && split_script("// only\n\n").len() == 0
+
+    // Argument tokenizer: quoted runs keep spaces and lose their quotes.
+    let t1 = tokenize_args("alias heal \"give health; give shells 10\"")
+    assert t1.len() == 3 && t1[0] == "alias" && t1[1] == "heal" && t1[2] == "give health; give shells 10"
+    let t2 = tokenize_args("give shells 10")
+    assert t2.len() == 3 && t2[1] == "shells" && t2[2] == "10"
+    let t3 = tokenize_args("  ")
+    assert t3.len() == 0
+    let t4 = tokenize_args("echo \"\"")
+    assert t4.len() == 2 && t4[0] == "echo" && t4[1] == ""
+    let t5 = tokenize_args("echo \"two words\" tail")
+    assert t5.len() == 3 && t5[1] == "two words" && t5[2] == "tail"
+    let t6 = tokenize_args("god\r\n")
+    assert t6.len() == 1 && t6[0] == "god"
+}
+
+test "console_alias_math" {
+    // Table: set / replace / find (case-insensitive) / remove.
+    let t = AliasTable {}
+    t.set("Heal", "give health")
+    assert t.entries.len() == 1 && t.entries[0].name == "heal"
+    assert t.find("HEAL") is .Some(v) && v == "give health"
+    t.set("heal", "give health; give shells 10")
+    assert t.entries.len() == 1 && t.find("heal") is .Some(v) && v == "give health; give shells 10"
+    t.set("", "ignored")
+    assert t.entries.len() == 1
+    t.set("x", "echo 1")
+    t.set("y", "echo 2")
+    assert t.entries.len() == 3
+    assert t.remove("X") && !t.remove("x") && t.entries.len() == 2
+    assert t.find("x").is_none() && t.find("HEAL") is .Some(v) && v == "give health; give shells 10"
+    // Order preserved after removal.
+    t.set("z", "echo 3")
+    assert t.entries.len() == 3 && t.entries[0].name == "heal" && t.entries[1].name == "y" && t.entries[2].name == "z"
+
+    // Substitution: $1..$9, $*, $$, unknown/trailing $, missing args -> "".
+    // (Blood string literals interpolate `$`, so a literal dollar is `$$`.)
+    let args: Vec<str> = ["e1m2", "god", "third"]
+    assert alias_substitute("map $$1", args.view_of()) == "map e1m2"
+    assert alias_substitute("$$1 $$2 $$3", args.view_of()) == "e1m2 god third"
+    assert alias_substitute("all: $$*", args.view_of()) == "all: e1m2 god third"
+    assert alias_substitute("[$$4][$$9]", args.view_of()) == "[][]"
+    assert alias_substitute("cost $$$$5", args.view_of()) == "cost $$5"
+    assert alias_substitute("$$x stays, 5$$ too", args.view_of()) == "$$x stays, 5$$ too"
+    assert alias_substitute("no args $$*", []) == "no args "
+    assert alias_substitute("plain text", args.view_of()) == "plain text"
+
+    // alias_step: NotAlias / Expanded / TooDeep, + $1/$* at call time.
+    let t2 = AliasTable {}
+    t2.set("heal", "give health; give $$2")
+    t2.set("loop", "loop")
+    t2.set("a", "b")
+    t2.set("b", "echo reached")
+    let s1 = alias_step(t2, 0, "god")
+    assert s1 is .NotAlias
+    let s2 = alias_step(t2, 0, "heal shells 99")
+    let s2t = match s2 {
+        .Expanded { text } => text.clone()
+        .TooDeep => "TOODEEP"
+        .NotAlias => "NOTALIAS"
+    }
+    // $2 = the second extra token ("99"); $1 ("shells") is unused here.
+    assert s2t == "give health; give 99"
+    let s3 = alias_step(t2, 0, "HEAL x")
+    let s3t = match s3 {
+        .Expanded { text } => text.clone()
+        .TooDeep => "TOODEEP"
+        .NotAlias => "NOTALIAS"
+    }
+    assert s3t == "give health; give "
+    assert alias_step(t2, 8, "heal") is .TooDeep
+    let s4 = alias_step(t2, 7, "heal")
+    let s4t = match s4 {
+        .Expanded { text } => text.clone()
+        .TooDeep => "TOODEEP"
+        .NotAlias => "NOTALIAS"
+    }
+    assert s4t == "give health; give "
+    // Chained aliases: a -> b -> echo reached, and a cycle hits TooDeep.
+    let c1 = alias_step(t2, 0, "a")
+    let c1t = match c1 {
+        .Expanded { text } => text.clone()
+        .TooDeep => "TOODEEP"
+        .NotAlias => "NOTALIAS"
+    }
+    assert c1t == "b"
+    let c2 = alias_step(t2, 1, c1t)
+    let c2t = match c2 {
+        .Expanded { text } => text.clone()
+        .TooDeep => "TOODEEP"
+        .NotAlias => "NOTALIAS"
+    }
+    assert c2t == "echo reached"
+    assert alias_step(t2, 2, c2t) is .NotAlias
+    let loop0 = alias_step(t2, 0, "loop")
+    let loop0t = match loop0 {
+        .Expanded { text } => text.clone()
+        .TooDeep => "TOODEEP"
+        .NotAlias => "NOTALIAS"
+    }
+    assert loop0t == "loop"
+    assert alias_step(t2, 8, loop0t) is .TooDeep
+
+    // Deferred queue (wait): FIFO, take_deferred returns .None when empty.
+    let st = ScriptState.new()
+    assert st.take_deferred().is_none() && st.alias_depth == 0 && st.exec_depth == 0
+    st.deferred.push("echo one")
+    st.deferred.push("echo two; echo three")
+    let d1 = st.take_deferred()
+    assert d1 is .Some(v) && v == "echo one" && st.deferred.len() == 1
+    let d2 = st.take_deferred()
+    assert d2 is .Some(v) && v == "echo two; echo three" && st.deferred.len() == 0
+    assert st.take_deferred().is_none()
+}

@@ -1382,3 +1382,139 @@ Run `blood check` and `blood test` after edits (both auto-sync disk).
   writing a sibling field (`LenderKilled`) — index directly; a fixed-array literal `[0; 32]` is
   all zeros (not "none"); `std.num.parse_f64` needs the `try { .Some(..?) } catch { std.Malformed {
   .. } => .None }` pattern; `run_3d_loop(..., mut scene)` at call sites when the callee mutates.
+
+## Scars (blood 0.0.30, R14: VSync option + cfg persistence, console scripting: exec/autoexec/alias/unalias/wait/echo)
+
+- FILES: `settings.blood` (`Settings.vsync`, `parse_bool_token`, `on_off_text`, `settings_text`
+  `vsync=1|0`, `parse_settings` `vsync=` key, `settings_line` ` vsync=on|off`, tests);
+  `window.blood` (`Options.vsync: Option<bool>` — `.None` default, `--novsync` `.Some(false)`, new
+  `--vsync` `.Some(true)`; `effective_settings` applies it; `run()` swap interval from
+  `disp_settings.vsync`; USAGE; tests); `menu.blood` (`OptionsView` Copy struct
+  `{sens,invert,mode,width,height,vsync}` + `options_view(settings)`; `options_value(i, ov)`,
+  `menu_row_label(kind, i, ov)`, `draw_menu(..., ov, mesh)`; Options = 6 rows: 0 Mouse Sensitivity,
+  1 Invert Mouse Y, 2 Display Mode, 3 Resolution, 4 VSync, 5 Back; `menu_math`); `play.blood`
+  (`ACT_OPT_VSYNC = 16`, `apply_vsync`, `persist_settings`, `settings_changed(s, cfg,
+  display_dirty, vsync_dirty, out)`, `vsync_dirty`, console `vsync`, `DebugInfo.vsync =
+  settings.vsync`, `draw_menu(..., options_view(settings), ...)`; plus the scripting refactor
+  below); `console_script.blood` (new: `split_statements`, `split_script`, `join_statements`,
+  `count_statements`, `tokenize_args`, `AliasEntry`, `AliasTable`, `alias_substitute`,
+  `AliasStep`/`alias_step`, `ScriptState`/`take_deferred`, `EXEC_MAX_DEPTH`,
+  `ALIAS_MAX_DEPTH`, tests `console_tokenizer`, `console_alias_math`).
+- VSYNC: persisted as `vsync=1|0` in bloodquake.cfg (`parse_bool_token` accepts
+  1/0/true/false/on/off/yes/no case-insensitively; missing/garbage -> true, old cfg tolerant).
+  Precedence: cfg value loaded, CLI `--novsync` / `--vsync` override for the session only.
+  `persist_settings(s, cfg, display_dirty, vsync_dirty)` is what gets written to the cfg: live
+  sens/invert, cfg display fields unless `display_dirty`, cfg vsync unless `vsync_dirty` — so
+  CLI overrides are never written back (also fixes the older wrinkle where any in-game settings
+  change with `--width`/`--novsync` active wrote the CLI value into the cfg). All saves
+  (`settings_changed` on every user change, exit `to_save`) go through it; `vsync_dirty` is set
+  only by user toggles (Options row / console). Overlay `vsync=true|false` now shows
+  `settings.vsync` (effective), not `opts.vsync`.
+  Options row 4 "VSync: On|Off": Enter / click / Left / Right toggle; `menu_enter(MENU_OPTIONS, 4)
+  = ACT_OPT_VSYNC`, 5 = ACT_OPT_BACK, >5 = ACT_NONE; click branch treats rows 1 and 4 via
+  `menu_enter`; Left/Right (ACT_OPT_DEC/INC) on `menu_sel == 4` toggle. Console
+  `vsync [on|off|0|1|true|false]` (no argument = toggle; bad token = usage line). Every toggle
+  calls `apply_vsync` = `Sdl.gl_set_swap_interval(1|0)` immediately + log
+  `vsync: swap interval N (rc=..)` + `settings_changed` (`settings: ... vsync=on|off (saved=true)`).
+  `--help`/USAGE lists `--novsync`, `--vsync`, the VSync row and console `vsync`.
+  Verified on Xvfb :99 (rc=-1 = SDL has no swap-interval control there, harmless; the call still
+  logs): `--console-cmd "vsync off"` -> `vsync: swap interval 0 (rc=-1)`, `settings: sensitivity=1.00
+  ... vsync=off (saved=true)`, cfg gets `vsync=0`; restart without CLI -> `swap interval: 0` +
+  `settings: ... vsync=off (bloodquake.cfg)`; cfg `vsync=1` + `--novsync` -> `swap interval: 0`,
+  cfg stays `vsync=1`; cfg `vsync=0` + `--vsync` -> `swap interval: 1`, cfg stays `vsync=0`; bare
+  `vsync` toggles (`vsync = on`, cfg `vsync=1`); interactive console via XTest (grave, type
+  `vsync off`, Return) -> same log lines + cfg `vsync=0`; XTest menu drive Esc -> Down x4 -> Return
+  (Options) -> Down x4 -> Return (VSync) -> `vsync: swap interval 0`, `settings: ... vsync=off
+  (saved=true)`, cfg `vsync=0`; screenshot `/tmp/opencode/bq_r14_options_after.png` shows the 6
+  rows with `VSync: Off` highlighted and `Back` below it (rows still fit above the hint line:
+  last row bottom 525 < 688).
+- CONSOLE SCRIPTING — ONE COMMAND PATH: the old inline `if console_exec.len() > 0 { ... }` chain in
+  run_play became `execute_command(mut console, mut cf: CmdFlags, mut settings, cfg, mut game,
+  window, level, mut out, mut script: ScriptState, stmt)` (engine commands + `game.console_command(
+  stmt)` fallback) and `run_text(...)` (split_script -> per statement). Typed console Enter,
+  `--console-cmd`, deferred `wait` entries, `exec <file>`, `autoexec.cfg` and alias expansions all
+  call `run_text` — there is no second dispatch path. `CmdFlags` (@derive(Copy)) carries the
+  loop-local state the dispatcher may change (`pending`, `display_dirty`, `vsync_dirty`,
+  `first_frame`, `disp_report_in`, `console_want_close`, `shot_pending`); run_play copies its
+  locals into `cf` before a dispatch and back after (the loop body keeps plain locals). The
+  scripting state local is called `cscript` in run_play (`script` is already the `PlayScript`).
+  `console.commands` now counts executed STATEMENTS (each expanded alias statement too), not
+  dispatched lines.
+- LINE PARSING (`console_script.blood`, pure): `split_statements(line)` splits on `;` outside
+  double quotes, `//` outside quotes starts a comment to the end of that line, trims, drops empty
+  statements, tolerates CRLF; `split_script(text)` = per-line `split_statements` flattened (a `//`
+  comment only eats its own line — the first exec run failed because the multi-line file was fed to
+  the single-line splitter and the header comment swallowed everything!); `tokenize_args(s)`:
+  whitespace-separated, double quotes group a token (quotes stripped, `""` -> empty token), no
+  backslash escapes; `join_statements(stmts, from)` rebuilds a `; `-joined remainder;
+  `count_statements(text)` = split_script length.
+- `exec <file>`: reads the text with `std.sys.Fs.read_text(fname)` (relative to the engine cwd or
+  absolute), prints `execing <file>`, runs it through `run_text` with `script.exec_depth + 1`;
+  missing/unreadable -> `couldn't exec <file>`; `script.exec_depth >= EXEC_MAX_DEPTH (8)` ->
+  `exec: too many nested execs (<file>) — depth limit 8` (that level's remaining commands still
+  run as the recursion unwinds). Nested exec works (a.cfg `exec b.cfg` -> b runs, then a
+  continues).
+- `autoexec.cfg`: at startup in run_play right after the settings/console setup and before the
+  loop (`std.sys.Fs.exists("autoexec.cfg")`), logs `console: autoexec.cfg (N commands)` (N =
+  statements) and runs through `run_text`; silent when missing; `wait` remainders it pushes run
+  from frame 1; a `quit`/`exit` in it sets `running = false` (loop skipped); display/vsync/first
+  frame flags are copied back like a normal dispatch. Verified: autoexec with `echo autoexec-ran`,
+  `alias heal ...`, `sensitivity 0.9` -> those log lines + `settings: sensitivity=0.90 ...
+  (saved=true)`.
+- ALIASES (`AliasTable` in `ScriptState.aliases`, session only, NOT persisted): `alias <name>
+  <value...>` defines/replaces (name lowercased; value = the remaining argument tokens joined by
+  one space, so quotes are stripped: `alias heal "give health; give shells 10"` -> value `give
+  health; give shells 10`); `alias <name>` shows `alias <name> = <value>` (or `alias: <name> not
+  defined`); `alias` alone -> `alias: N defined (name1, name2)`; `unalias <name>` -> `unalias
+  <name>` / `unalias: <name> not defined`. Expansion happens in `run_text` via `alias_step(t,
+  depth, stmt)`: if the first token names an alias, the value is substituted and run through
+  `run_text` recursively (so its `;` split into statements and further aliases expand), depth+1
+  up to `ALIAS_MAX_DEPTH (8)` -> `alias: too many nested aliases (<name>)`. Substitution
+  (`alias_substitute`): `$1`..`$9` = the extra TOKENS after the alias name (missing -> empty), `$*`
+  = all extra tokens joined by one space, `$$` = literal `$`, any other `$x`/trailing `$` kept
+  verbatim; values are inserted verbatim and then re-tokenized (quotes in the invocation do not
+  survive into the substituted text — same as Quake's Cmd_Args).
+- `wait`: handled in `run_text`; pushes the remaining statements of the current list (joined with
+  `; `) as ONE deferred entry into `ScriptState.deferred` and stops the current list. run_play
+  takes at most one deferred entry per frame and runs it through `run_text` (a `wait` inside
+  exec/alias text defers that text's remainder). Priority: deferred entries run ahead of the
+  `--console-cmd` queue, only while in-game and the console is closed (a deferred `map e1m2` etc.
+  would wait for the console to close like normal commands). Verified: `--console-cmd "echo
+  before; wait; echo after"` with `--frames 3` logs only `echo before`, with `--frames 6` logs
+  `echo after` too.
+- `echo <text>`: prints the rest as a console line (`console: <text>`).
+- `help`/`cmdlist` now lists `script: exec <file>, echo <text>, wait` / `alias [name] [value],
+  unalias <name>` / `(autoexec.cfg runs at startup; ; splits, // comment)` (all lines <= 63 chars
+  at scale 2.0); USAGE has a `scripting:` paragraph.
+- RUNTIME VERIFICATION (Xvfb :99, scratch cwd /tmp/opencode/r14-run, all glGetError 0): test.cfg =
+  `// header`, `echo hello; god`, `alias heal "give health; give shells 10"`, `heal`, `wait`,
+  `echo after-wait`, `map e1m2` run via `--console-cmd "exec test.cfg" --frames 70`: log shows
+  `console: > exec test.cfg`, `console: execing test.cfg`, `console: > echo hello`, `console:
+  hello`, `console: > god`, `console: godmode ON`, `console: > alias heal ...`, `console: alias
+  heal = give health; give shells 10`, `console: > give health`, `console: > give shells 10`,
+  `console: > echo after-wait`, `console: after-wait`, `console: > map e1m2`, `play: changelevel
+  -> e1m2`, `console: commands=8`, 70/70 frames, glGetError 0. Missing exec: `couldn't exec
+  nope.cfg`. Self-recursive exec: error line once, 25 commands (8 levels + unwinds' `echo never`).
+  Alias show/listing/unalias/`$1`/`$*`/`$2`/`alias loop "loop"` -> `alias: too many nested
+  aliases (loop)`. `--console-cmd` still splits its own argument on commas (pre-existing quirk:
+  quoting commas inside it is not supported — use exec/alias for anything with commas).
+  Interactive console via XTest (grave / type `vsync off` / Return) works through the new path.
+  300-frame smoke (`walk=60,jump=8,fire=20`, muted): `console: commands=0`, 300/300, glGetError 0;
+  `--fx-demo` glGetError 0.
+- GATES: workspace `blood check` ok, `blood lint` 0, `blood test` 241/241 (engine 69/69
+  `--engine native`), engine `blood build` ok. Only engine files touched (`menu.blood`,
+  `play.blood`, `settings.blood`, `window.blood`, `console_script.blood` new); test cfgs were
+  written only in the scratch cwd; no git-commit.
+- Friction: (1) Blood string literals interpolate `$x` — a literal dollar is `$$` in ANY string
+  literal, including test expectations (`"$x stays"` is a compile error `unbound_name x`; write
+  `"$$x stays"` and the expected `== "$$x stays"` means the runtime string `$x stays`). (2) Two
+  `script` locals: the console scripting state is `cscript` in run_play. (3) `CmdFlags` (all-value
+  struct) needs `@derive(Copy)` for the lint; adding a second bool parameter to Options helpers
+  tripped `bool_param_flag` -> grouped into the Copy `OptionsView` struct (also cleans up
+  `draw_menu`'s 12-arg signature). (4) The old inline console block already logged `console: >
+  line` and incremented `console.commands`; keeping that in the new `execute_command` header while
+  the extracted body still had those two lines produced a double echo + commands=2 — check the
+  seam when extracting code textually. (5) `split_statements` is line-oriented (`//` to end of
+  line); multi-line scripts MUST go through `split_script` (or a header comment eats the file).
+  (6) `exec` output ordering: `console: > stmt` lines are logged as statements run, so an alias
+  invocation shows only its expanded statements, not the invocation itself.
