@@ -23,59 +23,65 @@
 // (no GLSL symbols, compile/link error, GL error) it returns ok = false with a
 // reason string and world_scene.blood falls back to the vertex-warp path.
 //
-// R15b visual upgrade (still GLSL 1.20, same triangle/VBO path):
-//   - two warp components: the Quake wave (`w1`, exact continuous form below)
-//     plus a slower cross-direction second harmonic (`w2`), and a gentle
-//     texture flow (`scroll` uv/s) so the surface churns instead of sliding;
-//   - per-liquid colour grading + lighting uniforms (tint / glow / alpha /
-//     emissive / spec) picked by texture name; water and teleport are
-//     translucent (drawn in a blended pass with depth write off), slime and
-//     lava opaque;
-//   - a pseudo-normal from the wave slopes (world up assumed +Z, turb faces
-//     are floors), a fixed world light direction and the camera origin give
-//     Blinn specular glints + a Fresnel rim.
+// R15c look (the R15b upgrade was rejected: neon flat tint, white specular
+// blobs in a grid, grazing-angle smears, opaque-looking water):
+//   - MOTION is the R15 single ripple only: the exact continuous Quake warp
+//     `w = uv + amp*(sin(uv.y*freq + t*speed), sin(uv.x*freq + t*speed*0.85))`.
+//     No second warp harmonic and no texture scroll (those beat into a visible
+//     grid and stretched into smears at grazing angles).
+//   - COLOUR is `texture * tint` (a multiply, no additive/mix brightening and
+//     no Fresnel/specular term), so the base texture keeps its detail and its
+//     luminance stays at or below the R15 level; the liquids read as Quake's
+//     textures with a light cast, not as a neon field.
+//   - TRANSLUCENCY is real: water alpha 0.50 and teleport 0.55 are drawn in
+//     the blended pass (SRC_ALPHA/ONE_MINUS_SRC_ALPHA, depth test on, depth
+//     writes off) after the opaque world/sky, so the pool floor and anything
+//     under the surface show through; slime 0.90 and lava 0.95 stay opaque.
+//   - GLOW: only lava (restrained pulsing orange crest glow) and teleport (a
+//     faint cyan band) add anything: a slow, low-frequency wave
+//     `q = (uv.y + uv.x*0.4)*glow_freq + time*glow_speed` gives `crest =
+//     0.5 + 0.5*sin(q)` and `col += glow * emissive * pow(crest, glow_power) *
+//     (0.75 + 0.25*sin(time*2.2))`. It is deliberately not the ripple phase,
+//     so glow never lands in the ripple's grid. Water and slime have emissive
+//     0 (no additive term at all).
+//   - Per-liquid params (same uniform-driven `LiquidParams` struct): wave
+//     amp/freq/speed, tint rgb, glow rgb, glow_freq/speed/power, alpha,
+//     emissive. See `liquid_params`.
 //
 // Shader math (GLSL 1.20 compatibility built-ins: gl_Vertex, gl_Color,
 // gl_MultiTexCoord0 fed by the legacy client arrays / VBO offsets under a
-// bound program, gl_ModelViewProjectionMatrix; `v_world = gl_Vertex.xyz`
-// assumes the turb pass has the world-space camera modelview, which it does:
-// draw_world_scene calls draw_turb with the plain camera view):
+// bound program, gl_ModelViewProjectionMatrix):
 //     uv  = gl_TexCoord[0].st           (base uv, see turb_fast_uv below)
-//     w.x = uv.x + amp *sin(uv.y *freq + time*speed)
-//               + amp2*sin((uv.y - uv.x*0.6)*freq2 + time*speed2)
-//     w.y = uv.y + amp *sin(uv.x *freq + time*speed*0.85)
-//               + amp2*sin((uv.x + uv.y*0.5)*freq2 + time*speed2*1.3)
-//     tex = texture2D(tex, w + scroll*time*vec2(1, 0.55))
-// With water wave-1 params (amp 0.125, freq 8, speed 1) the first component
-// alone is the continuous form of the fixed-function warp: `s = (os +
-// 8*sin(2*pi*(((int)((ot*0.125+t) * TURBSCALE)) & 255)/256))/64` with
-// TURBSCALE = 256/(2*pi) = os/64 + 0.125*sin(ot*0.125 + t) = u0 +
-// 0.125*sin(v0*8 + t) (ot = v0*64). The table version only quantizes phase to
-// 256 steps and time to 1/40.74 s steps; the shader is smooth. `turb_warp_uv`
-// below is the wave-1 function (parity test `liquid_params_math`), the full
-// pipeline lives in the fragment shader and `turb_warp2_offset` mirrors wave 2.
+//     w.x = uv.x + amp * sin(uv.y * freq + time * speed)
+//     w.y = uv.y + amp * sin(uv.x * freq + time * speed * 0.85)
+//     base = texture2D(tex, w).rgb * gl_Color.rgb
+//     col  = base * tint + glow * emissive * pow(crest, glow_power) * pulse
+//     out  = vec4(clamp(col, 0, 1), alpha)
+// With water params (amp 0.125, freq 8, speed 1) this is the continuous form of
+// the fixed-function warp: `s = (os + 8*sin(2*pi*(((int)((ot*0.125+t) *
+// TURBSCALE)) & 255)/256))/64` with TURBSCALE = 256/(2*pi) = os/64 +
+// 0.125*sin(ot*0.125 + t) = u0 + 0.125*sin(v0*8 + t) (ot = v0*64); the table
+// version only quantizes phase to 256 steps and time to 1/40.74 s steps.
 
 namespace bqengine
 
 /// GLSL 1.20 vertex shader: legacy fixed-function transform + pass the base
-/// texture coordinate, vertex colour (white for turb meshes) and the world
-/// position (for the view vector).
+/// texture coordinate and vertex colour (white for turb meshes) to the
+/// fragment stage. Same as R15.
 pub const LIQUID_VS: std.ffi.CStr = c"#version 120
-varying vec3 v_world;
 void main (void) {
-    v_world = gl_Vertex.xyz;
     gl_Position = gl_ModelViewProjectionMatrix * gl_Vertex;
     gl_FrontColor = gl_Color;
     gl_TexCoord[0] = gl_MultiTexCoord0;
 }
 "
 
-/// GLSL 1.20 fragment shader: liquid warp + grading + glints (see the module
-/// comment). Uniforms: `tex` (unit 0), `time` (seconds, realtime), `w1`/`w2`
-/// (amp, freq, speed of the two wave components), `tint` (rgb grading),
-/// `glow` (emissive rgb), `look` (alpha, emissive strength, spec strength),
-/// `scroll` (texture flow uv/s), `campos` (camera world origin). No `$`
-/// characters (Blood string rules); plain identifiers only.
+/// GLSL 1.20 fragment shader: single Quake ripple + multiply tint + optional
+/// slow crest glow (see the module comment). Uniforms: `tex` (unit 0), `time`
+/// (seconds, realtime), `w1` (amp, freq, speed of the ripple), `w2`
+/// (glow_freq, glow_speed, glow_power), `tint` (multiply rgb), `glow`
+/// (emissive rgb), `alpha`, `emissive`. No `$` characters (Blood string
+/// rules); plain identifiers only.
 pub const LIQUID_FS: std.ffi.CStr = c"#version 120
 uniform sampler2D tex;
 uniform float time;
@@ -83,43 +89,18 @@ uniform vec3 w1;
 uniform vec3 w2;
 uniform vec3 tint;
 uniform vec3 glow;
-uniform vec3 look;
-uniform float scroll;
-uniform vec3 campos;
-varying vec3 v_world;
+uniform float alpha;
+uniform float emissive;
 void main (void) {
     vec2 uv = gl_TexCoord[0].st;
     float p1 = uv.y * w1.y + time * w1.z;
     float p2 = uv.x * w1.y + time * w1.z * 0.85;
-    float q1 = (uv.y - uv.x * 0.6) * w2.y + time * w2.z;
-    float q2 = (uv.x + uv.y * 0.5) * w2.y + time * w2.z * 1.3;
-    vec2 w = uv + w1.x * vec2(sin(p1), sin(p2)) + w2.x * vec2(sin(q1), sin(q2));
-    vec2 fuv = w + vec2(scroll * time, scroll * time * 0.55);
-    vec3 base = texture2D(tex, fuv).rgb * gl_Color.rgb;
-
-    // Combined wave height -> crest factor 0..1 (drives the emissive glow).
-    float h = 0.5 + 0.25 * (sin(p1) + sin(p2)) + 0.25 * (sin(q1) + sin(q2));
-    float crest = clamp(h, 0.0, 1.0);
-
-    // Pseudo-normal from the wave slopes (world up assumed +Z).
-    float sx = w1.x * w1.y * cos(p2) + w2.x * w2.y * cos(q2);
-    float sy = w1.x * w1.y * cos(p1) + w2.x * w2.y * cos(q1);
-    vec3 n = normalize(vec3(-sx * 1.6, -sy * 1.6, 1.0));
-
-    vec3 V = normalize(campos - v_world);
-    vec3 L = normalize(vec3(0.35, 0.55, 0.75));
-    vec3 H = normalize(L + V);
-    float ndv = max(dot(n, V), 0.0);
-    float fres = pow(1.0 - ndv, 3.0);
-    float sp = pow(max(dot(n, H), 0.0), 24.0);
-
-    // Tint grading: multiply keeps the texture detail, the mix adds the cast.
-    vec3 col = base * tint * 1.3;
-    col = mix(col, tint, 0.25);
-    col *= 0.82 + 0.18 * fres;
-    col += glow * look.y * (crest * crest) * (0.7 + 0.3 * sin(time * 2.2));
-    col += (vec3(1.0, 1.0, 1.0) * sp + tint * fres * 0.6) * look.z;
-    gl_FragColor = vec4(clamp(col, 0.0, 1.0), look.x);
+    vec2 w = uv + w1.x * vec2(sin(p1), sin(p2));
+    vec3 col = texture2D(tex, w).rgb * gl_Color.rgb * tint;
+    float q = (uv.y + uv.x * 0.4) * w2.x + time * w2.y;
+    float crest = 0.5 + 0.5 * sin(q);
+    col += glow * emissive * pow(crest, w2.z) * (0.75 + 0.25 * sin(time * 2.2));
+    gl_FragColor = vec4(clamp(col, 0.0, 1.0), alpha);
 }
 "
 
@@ -137,80 +118,79 @@ pub const LIQUID_TELEPORT: u8 = 3
 pub const LIQUID_OTHER: u8 = 4
 
 /// Alpha at or above which a liquid is drawn in the opaque (depth-writing)
-/// pass: slime (0.85) and lava (0.95). Below it (water 0.70, teleport 0.60)
+/// pass: slime (0.90) and lava (0.95). Below it (water 0.50, teleport 0.55)
 /// the shader pass enables SRC_ALPHA/ONE_MINUS_SRC_ALPHA blending with depth
-/// writes off, so floors/pillars under the surface show through.
+/// writes off, so floors/objects under the surface show through.
 pub const LIQUID_ALPHA_SOLID: f32 = 0.8
 
-/// Fixed tint-grading constants (mirrored in `liquid_grade` for tests).
-pub const LIQUID_TINT_GAIN: f32 = 1.3
-pub const LIQUID_TINT_MIX: f32 = 0.25
-pub const LIQUID_BODY_DARK: f32 = 0.82
+/// Rec. 709 relative luminance of an rgb triple (tests: the multiply tint may
+/// not raise a liquid's luminance above the R15 texture level).
+pub fn liquid_luma(r: f32, g: f32, b: f32) -> f32 {
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
 
 /// Shader parameters for one liquid (all values documented in `liquid_params`).
-///  - wave 1 (the Quake warp, exact continuous form): amp/freq/speed;
-///  - wave 2 (slower cross-direction churn): amp2/freq2/speed2;
-///  - scroll: base texture flow in uv/s (`fuv = w + scroll*time*(1, 0.55)`);
-///  - tint: rgb colour grading of the base texture;
-///  - glow: emissive colour added on wave crests (pulsed with time);
-///  - alpha: output alpha; emissive: crest glow strength; spec: glint strength.
-/// 16 floats = 64 bytes; a value type (Copy).
+///  - amp/freq/speed: the R15 ripple (amp in uv units, freq per uv, time mul);
+///  - tint: multiply grading rgb (luminance <= 1, so the body never brightens);
+///  - glow/emissive/glow_freq/glow_speed/glow_power: slow crest glow (water
+///    and slime have emissive 0, so no additive term at all);
+///  - alpha: output alpha (< LIQUID_ALPHA_SOLID = blended translucent pass).
+/// 14 floats = 56 bytes, a value type (Copy).
 @derive(Copy) pub struct LiquidParams {
     pub amp: f32 = 0.125
     pub freq: f32 = 8.0
     pub speed: f32 = 1.0
-    pub amp2: f32 = 0.035
-    pub freq2: f32 = 4.2
-    pub speed2: f32 = -0.7
-    pub scroll: f32 = 0.02
-    pub tint: [f32; 3] = [0.32, 0.72, 0.95]
-    pub glow: [f32; 3] = [0.55, 0.85, 1.00]
-    pub alpha: f32 = 0.70
-    pub emissive: f32 = 0.07
-    pub spec: f32 = 0.40
+    pub glow_freq: f32 = 1.7
+    pub glow_speed: f32 = 0.5
+    pub glow_power: f32 = 2.0
+    pub tint: [f32; 3] = [0.84, 0.96, 1.00]
+    pub glow: [f32; 3] = [0.0, 0.0, 0.0]
+    pub alpha: f32 = 0.45
+    pub emissive: f32 = 0.0
 }
 
-/// Per-liquid parameter sets. `water` keeps the fixed-function wave exactly as
-/// wave 1 (amp 8/64, freq 8 per uv, speed 1) and adds a slow cross churn, a
-/// gentle flow, a cool blue-teal tint (multiply + 30% mix), semi-transparency
-/// 0.70, weak crest glow and strong glints. The others change the wave1
-/// rhythm (slime slower + thicker, lava faster shimmer, teleport fast reverse),
-/// wave 2 and the look:
-///   water    tint (0.32,0.72,0.95) alpha 0.70 emissive 0.07 spec 0.40
-///   slime    tint (0.66,0.90,0.26) alpha 0.85 emissive 0.14 spec 0.22
-///   lava     tint (0.55,0.22,0.16) alpha 0.95 emissive 0.62 spec 0.15
-///   teleport tint (0.66,0.42,1.00) alpha 0.60 emissive 0.50 spec 0.35
-///   other = the water set. Colours are chosen for the Quake textures (e1m1
-/// mean rgb: *water0 0.17,0.22,0.26 dark teal; *slime0 0.29,0.38,0.39 grey
-/// green; *teleport 0.66,0.50,0.35 tan): see `liquid_grade` test.
+/// Per-liquid parameter sets (R15c look).
+///   water    wave 0.125/8/1.0 (the R15 ripple), multiply tint (0.84,0.96,1.00)
+///            = light cool cast that keeps the texture detail and lowers
+///            luminance (0.94x), alpha 0.45 (genuinely see-through), no glow.
+///   slime    wave 0.15/6/0.55 (R15, slower/thicker), tint (0.80,1.00,0.50) =
+///            toxic yellow-green (0.92x luminance), alpha 0.90 (opaque),
+///            no glow — close to R15.
+///   lava     wave 0.115/10/1.6 (R15 fast shimmer), tint (0.85,0.78,0.72) =
+///            dark rock-red (0.65x luminance), alpha 0.95, restrained pulsing
+///            orange crest glow (glow 1.0,0.42,0.10 emissive 0.22, glow wave
+///            1.8 per uv at 0.55/s, crest^2 -> at most +0.22 red on crests).
+///   teleport wave 0.13/8/-1.4 (R15 reverse), tint (0.72,0.60,1.00) = violet
+///            (0.65x luminance), alpha 0.55 (translucent), faint cyan band
+///            (glow 0.35,0.65,1.00 emissive 0.10, glow wave 1.6 at 1.1/s).
+///   other = the water set.
+/// The tint is a pure multiply of the base texture (no additive/mix body
+/// brightening): water over the real textures stays at or below R15 luminance
+/// and the pool floor shows through the 45% water / 55% scene blend.
 pub fn liquid_params(kind: u8) -> LiquidParams {
     if kind == LIQUID_SLIME {
         LiquidParams {
             amp: 0.15, freq: 6.0, speed: 0.55,
-            amp2: 0.045, freq2: 3.0, speed2: 0.45, scroll: 0.008,
-            tint: [0.66, 0.90, 0.26], glow: [0.62, 1.0, 0.3],
-            alpha: 0.85, emissive: 0.14, spec: 0.22,
+            tint: [0.80, 1.00, 0.50], alpha: 0.90, emissive: 0.0,
         }
     } else if kind == LIQUID_LAVA {
         LiquidParams {
             amp: 0.115, freq: 10.0, speed: 1.6,
-            amp2: 0.04, freq2: 5.5, speed2: 1.1, scroll: 0.025,
-            tint: [0.55, 0.22, 0.16], glow: [1.0, 0.55, 0.12],
-            alpha: 0.95, emissive: 0.62, spec: 0.15,
+            glow_freq: 1.8, glow_speed: 0.55, glow_power: 2.0,
+            tint: [0.85, 0.78, 0.72], glow: [1.00, 0.42, 0.10],
+            alpha: 0.95, emissive: 0.22,
         }
     } else if kind == LIQUID_TELEPORT {
         LiquidParams {
             amp: 0.13, freq: 8.0, speed: -1.4,
-            amp2: 0.05, freq2: 6.0, speed2: 2.2, scroll: 0.03,
-            tint: [0.66, 0.42, 1.0], glow: [0.45, 0.82, 1.0],
-            alpha: 0.60, emissive: 0.50, spec: 0.35,
+            glow_freq: 1.6, glow_speed: 1.1, glow_power: 2.0,
+            tint: [0.72, 0.60, 1.00], glow: [0.35, 0.65, 1.00],
+            alpha: 0.55, emissive: 0.10,
         }
     } else {
         LiquidParams {
             amp: 0.125, freq: 8.0, speed: 1.0,
-            amp2: 0.035, freq2: 4.2, speed2: -0.7, scroll: 0.02,
-            tint: [0.32, 0.72, 0.95], glow: [0.55, 0.85, 1.00],
-            alpha: 0.70, emissive: 0.07, spec: 0.40,
+            tint: [0.84, 0.96, 1.00], alpha: 0.45, emissive: 0.0,
         }
     }
 }
@@ -252,34 +232,24 @@ pub fn liquid_kind_text(kind: u8) -> str {
     }
 }
 
-/// Continuous wave-1 warp (the shader's first component in Blood): the
-/// per-vertex GLQuake formula un-quantized. Returns the warped uv.
+/// Continuous ripple warp (the shader's only warp): the per-vertex GLQuake
+/// formula un-quantized. Returns the warped uv.
 pub fn turb_warp_uv(u: f32, v: f32, p: LiquidParams, time: f32) -> (f32, f32) {
     let ph = time * p.speed
     let (sx, _) = std.f32.sin_cos(v * p.freq + ph)
-    let (sy, _) = std.f32.sin_cos(u * p.freq + ph)
+    let (sy, _) = std.f32.sin_cos(u * p.freq + ph * 0.85)
     (u + p.amp * sx, v + p.amp * sy)
 }
 
-/// Wave-2 (cross churn) uv offset, the shader's second component:
-/// `(amp2*sin((v - u*0.6)*freq2 + time*speed2),
-///   amp2*sin((u + v*0.5)*freq2 + time*speed2*1.3))`.
-pub fn turb_warp2_offset(u: f32, v: f32, p: LiquidParams, time: f32) -> (f32, f32) {
-    let (s1, _) = std.f32.sin_cos((v - u * 0.6) * p.freq2 + time * p.speed2)
-    let (s2, _) = std.f32.sin_cos((u + v * 0.5) * p.freq2 + time * p.speed2 * 1.3)
-    (p.amp2 * s1, p.amp2 * s2)
+/// Slow glow crest wave (0..1), the shader's `0.5 + 0.5*sin(q)`.
+pub fn liquid_glow_crest(u: f32, v: f32, p: LiquidParams, time: f32) -> f32 {
+    let (sv, _) = std.f32.sin_cos((v + u * 0.4) * p.glow_freq + time * p.glow_speed)
+    0.5 + 0.5 * sv
 }
 
-/// The shader's tint grading in Blood (pure, for tests): multiply the base by
-/// `tint*1.3`, mix `LIQUID_TINT_MIX` toward the tint, then the body darkening
-/// `LIQUID_BODY_DARK` (the shader adds the Fresnel/fresnel term on top).
+/// The shader's body grading in Blood (pure, for tests): `base * tint`.
 pub fn liquid_grade(p: LiquidParams, r: f32, g: f32, b: f32) -> (f32, f32, f32) {
-    let k = LIQUID_TINT_GAIN
-    let m = LIQUID_TINT_MIX
-    let cr = (r * p.tint[0] * k * (1.0 - m) + p.tint[0] * m) * LIQUID_BODY_DARK
-    let cg = (g * p.tint[1] * k * (1.0 - m) + p.tint[1] * m) * LIQUID_BODY_DARK
-    let cb = (b * p.tint[2] * k * (1.0 - m) + p.tint[2] * m) * LIQUID_BODY_DARK
-    (cr, cg, cb)
+    (r * p.tint[0], g * p.tint[1], b * p.tint[2])
 }
 
 /// uv scale of the shader (fast, un-subdivided) turb mesh: base texture
@@ -301,9 +271,8 @@ pub struct LiquidShader {
     pub u_w2: i32 = -1
     pub u_tint: i32 = -1
     pub u_glow: i32 = -1
-    pub u_look: i32 = -1
-    pub u_scroll: i32 = -1
-    pub u_campos: i32 = -1
+    pub u_alpha: i32 = -1
+    pub u_emissive: i32 = -1
     pub reason: str = ""
 }
 
@@ -461,9 +430,8 @@ pub fn liquid_shader_init() -> LiquidShader needs { Gl } {
     let u_w2 = Gl.get_uniform_location(prog, c"w2")
     let u_tint = Gl.get_uniform_location(prog, c"tint")
     let u_glow = Gl.get_uniform_location(prog, c"glow")
-    let u_look = Gl.get_uniform_location(prog, c"look")
-    let u_scroll = Gl.get_uniform_location(prog, c"scroll")
-    let u_campos = Gl.get_uniform_location(prog, c"campos")
+    let u_alpha = Gl.get_uniform_location(prog, c"alpha")
+    let u_emissive = Gl.get_uniform_location(prog, c"emissive")
     let err = Gl.get_error()
     if err != 0 {
         Gl.delete_program(prog)
@@ -471,7 +439,7 @@ pub fn liquid_shader_init() -> LiquidShader needs { Gl } {
         r.push(std.text.show(err.to_u64()))
         return LiquidShader { ok: false, reason: r }
     }
-    LiquidShader { ok: true, program: prog, u_tex, u_time, u_w1, u_w2, u_tint, u_glow, u_look, u_scroll, u_campos, reason: "" }
+    LiquidShader { ok: true, program: prog, u_tex, u_time, u_w1, u_w2, u_tint, u_glow, u_alpha, u_emissive, reason: "" }
 }
 
 /// Free the program (no-op for the disabled/fallback state).
@@ -499,67 +467,105 @@ test "liquid_params_math" {
     assert liquid_kind_text(LIQUID_LAVA) == "lava" && liquid_kind_text(LIQUID_TELEPORT) == "teleport"
     assert liquid_kind_text(LIQUID_OTHER) == "other"
 
-    // Water wave 1 = the fixed-function wave: amp 8/64, freq 8 per uv, speed 1.
+    // Water ripple = the R15/fixed-function wave: amp 8/64, freq 8 per uv, speed 1.
     let w = liquid_params(LIQUID_WATER)
     assert w.amp == 0.125 && w.freq == 8.0 && w.speed == 1.0
-    assert liquid_params(LIQUID_OTHER).amp == 0.125 && liquid_params(LIQUID_OTHER).speed == 1.0
-    // The other families keep the ripple scale class but vary speed/wavelength.
     let sl = liquid_params(LIQUID_SLIME)
     let lv = liquid_params(LIQUID_LAVA)
     let tp = liquid_params(LIQUID_TELEPORT)
-    assert sl.amp > 0.08 && sl.amp < 0.2 && sl.freq > 3.0 && sl.freq < 10.0 && sl.speed > 0.2 && sl.speed < 1.0
-    assert lv.amp > 0.08 && lv.amp < 0.2 && lv.freq > 8.0 && lv.speed > 1.0
-    assert tp.speed < 0.0 && tp.amp > 0.08 && tp.amp < 0.2
+    assert liquid_params(LIQUID_OTHER).amp == 0.125 && liquid_params(LIQUID_OTHER).speed == 1.0
+    // Slime stays the R15 slower/thicker ripple; lava faster; teleport reverse.
+    assert sl.amp == 0.15 && sl.freq == 6.0 && sl.speed == 0.55
+    assert lv.amp == 0.115 && lv.freq == 10.0 && lv.speed == 1.6
+    assert tp.amp == 0.13 && tp.freq == 8.0 && tp.speed == -1.4
 
-    // Second wave component: every liquid churns (nonzero, small amplitude,
-    // different frequency/speed from wave 1 so it does not just slide).
-    assert w.amp2 > 0.0 && w.amp2 < w.amp && w.freq2 > 0.0 && w.freq2 != w.freq && w.speed2 != w.speed
-    assert sl.freq2 < sl.freq && sl.speed2 > 0.0 && sl.speed2 < sl.speed
-    assert lv.freq2 < lv.freq && lv.speed2 > 0.0
-    assert tp.freq2 > 0.0 && tp.speed2 > 0.0 && tp.speed < 0.0
-    // Scroll/flow is present but gentle (uv/s, a fraction of one tile per second).
-    assert w.scroll > 0.0 && w.scroll < 0.1 && sl.scroll > 0.0 && lv.scroll > 0.0 && tp.scroll > 0.0
-
-    // Look table: alpha classes (water/teleport translucent, slime/lava solid).
+    // Translucency: water/teleport in the 0.45..0.60 range and blended;
+    // slime/lava near-opaque (solid pass).
     assert !liquid_alpha_solid(w) && !liquid_alpha_solid(tp)
     assert liquid_alpha_solid(sl) && liquid_alpha_solid(lv)
     assert liquid_alpha_solid(liquid_params(LIQUID_OTHER)) == liquid_alpha_solid(w)
-    assert w.alpha >= 0.65 && w.alpha <= 0.75
-    assert tp.alpha >= 0.55 && tp.alpha <= 0.65
-    assert sl.alpha >= 0.8 && sl.alpha <= 0.9
-    assert lv.alpha >= 0.9 && lv.alpha <= 1.0
-    // Emissive: lava glows strongest, teleport bright bands, water faint.
-    assert lv.emissive > tp.emissive && tp.emissive > sl.emissive && sl.emissive > w.emissive
-    // Specular: water gets the strongest glints, slime a soft sheen, lava least.
-    assert w.spec > tp.spec && tp.spec > sl.spec && sl.spec > lv.spec
+    assert w.alpha >= 0.45 && w.alpha <= 0.60
+    assert tp.alpha >= 0.45 && tp.alpha <= 0.60
+    assert sl.alpha >= 0.85 && sl.alpha <= 0.95
+    assert lv.alpha >= 0.90 && lv.alpha <= 1.0
 
-    // Tint grading of the real Quake texture means (e1m1 BSP miptex):
-    //   *water0 (0.17, 0.22, 0.26) -> cool blue-teal (b > g > r)
-    let (wr, wg, wb) = liquid_grade(w, 0.17, 0.22, 0.26)
-    assert wb > wg && wg > wr && wb - wr > 0.2
-    //   *slime0 (0.29, 0.38, 0.39) -> toxic yellow-green (g > r > b)
-    let (sr, sg, sb) = liquid_grade(sl, 0.29, 0.38, 0.39)
-    assert sg > sr && sr > sb && sr - sb > 0.15
-    //   *teleport (0.66, 0.50, 0.35) -> violet (r and b well above g)
-    let (tr, tg, tb) = liquid_grade(tp, 0.66, 0.50, 0.35)
-    assert tb > tg + 0.2 && tr > tg + 0.2
-    //   lava base (rock red) -> dark rock-red (r >> g > b)
-    let (lr, lg, lb) = liquid_grade(lv, 0.50, 0.25, 0.12)
-    assert lr > lg * 2.5 && lg > lb && lr < 0.6
-    // Tints are clearly distinct hues (no two liquids share a dominant channel pair).
-    assert w.tint[2] > w.tint[1] && sl.tint[1] > sl.tint[0] && sl.tint[1] > sl.tint[2]
-    assert lv.tint[0] > lv.tint[1] && tp.tint[2] > tp.tint[0] && tp.tint[0] > tp.tint[1]
+    // No brightening: the multiply tint has luminance factor <= 1 for every
+    // liquid (the R15c rule: body luminance at or below the R15 texture).
+    let kinds: [u8; 5] = [LIQUID_WATER, LIQUID_SLIME, LIQUID_LAVA, LIQUID_TELEPORT, LIQUID_OTHER]
+    for i in 0..5u64 {
+        let p = liquid_params(kinds[i])
+        let f = liquid_luma(p.tint[0], p.tint[1], p.tint[2])
+        assert f <= 1.0001 && f > 0.5
+    }
+    // No white specular blobs: no additive term for water/slime, and the
+    // glow colours are not white (max channel well above the others) and
+    // stay restrained (emissive <= 0.3).
+    assert w.emissive == 0.0 && sl.emissive == 0.0
+    assert w.glow[0] == 0.0 && w.glow[1] == 0.0 && w.glow[2] == 0.0
+    assert lv.emissive > 0.0 && lv.emissive <= 0.3
+    assert tp.emissive > 0.0 && tp.emissive <= 0.15
+    assert lv.emissive > tp.emissive
+
+    // Grading of the real Quake texture means (e1m1 BSP miptex):
+    //   *water0 (0.17, 0.22, 0.26) -> cool dark teal, luminance <= base
+    let wb = liquid_luma(0.17, 0.22, 0.26)
+    let (wr, wg, wb2) = liquid_grade(w, 0.17, 0.22, 0.26)
+    assert wb2 > wg && wg > wr && wb2 - wr > 0.1
+    assert liquid_luma(wr, wg, wb2) <= wb
+    //   *04water1 (0.24, 0.18, 0.15) brownish -> darker and cooler (b/r up), <= base
+    let w1b = liquid_luma(0.24, 0.18, 0.15)
+    let (w1r, w1g, w1b2) = liquid_grade(w, 0.24, 0.18, 0.15)
+    assert liquid_luma(w1r, w1g, w1b2) <= w1b
+    assert w1b2 / w1r > (0.15 / 0.24) * 1.15 && w1g / w1r > (0.18 / 0.24) * 1.1 && w1b2 > 0.7 * w1r
+    //   *slime0 (0.29, 0.38, 0.39) -> toxic yellow-green, <= base luminance
+    let sb = liquid_luma(0.29, 0.38, 0.39)
+    let (sr, sg, sb2) = liquid_grade(sl, 0.29, 0.38, 0.39)
+    assert sg > sr && sr > sb2 && sr - sb2 > 0.03
+    assert liquid_luma(sr, sg, sb2) <= sb
+    //   *teleport (0.66, 0.50, 0.35) -> violet (r,b above g), <= base luminance
+    let tb = liquid_luma(0.66, 0.50, 0.35)
+    let (tr, tg, tb2) = liquid_grade(tp, 0.66, 0.50, 0.35)
+    assert tb2 > tg + 0.02 && tr > tg + 0.02
+    assert liquid_luma(tr, tg, tb2) <= tb
+    //   *lava1 rendered mean (0.45, 0.10, 0.03) -> dark rock-red, <= base
+    let lb = liquid_luma(0.45, 0.10, 0.03)
+    let (lr, lg, lb2) = liquid_grade(lv, 0.45, 0.10, 0.03)
+    assert lr > lg * 3.0 && lg > lb2 && lr < 0.45
+    assert liquid_luma(lr, lg, lb2) <= lb
+
+    // Glow crest wave is a slow 0..1 wave independent of the ripple phase
+    // (so glow can never line up in the ripple's grid): it spans 0..1 and
+    // moves slowly relative to the ripple.
+    let c_lo = liquid_glow_crest(0.0, 0.0, lv, 0.0)
+    let c_min = 2.0f32
+    let c_max = -1.0f32
+    for i in 0..64u64 {
+        let c = liquid_glow_crest(0.3, 0.7, lv, i.to_f32() * 0.25)
+        if c < c_min {
+            c_min = c
+        }
+        if c > c_max {
+            c_max = c
+        }
+    }
+    assert c_lo >= 0.0 && c_lo <= 1.0
+    assert c_min < 0.15 && c_max > 0.85
+    // glow wave frequency is far below the ripple frequency (broad bands,
+    // not spots): lava 1.8 vs 10 per uv.
+    assert lv.glow_freq < lv.freq * 0.5 && tp.glow_freq < tp.freq * 0.5
 
     // uv scale of the fast mesh: at 64-wide textures it is the plain uv; at
     // 128 it doubles (the fixed-function warp divides texel coords by 64).
     assert turb_fast_uv(0.5, 64.0) == 0.5 && turb_fast_uv(0.5, 128.0) == 1.0
     assert turb_fast_uv(0.25, 64.0) == 0.25
 
-    // Parity: wave 1 equals the R13 fixed-function vertex warp up to its phase
-    // quantization (sin table 256 steps, time 1/40.74 s steps).
-    // Legacy: s = (os + 8*sin(2*pi*((int)((ot*0.125+t)*TURBSCALE) & 255)/256))/64
-    // with os = u0*64, ot = v0*64.
-    let max_d = 0.0f32
+    // Parity: x follows the R13 fixed-function vertex warp up to its phase
+    // quantization (sin table 256 steps, time 1/40.74 s steps):
+    //   legacy s = (os + 8*sin(2*pi*((int)((ot*0.125+t)*TURBSCALE) & 255)/256))/64
+    // with os = u0*64, ot = v0*64 (only the x phase is compared here; the y
+    // phase uses speed*0.85 like the R15 shader).
+    let max_dx = 0.0f32
+    let max_dy = 0.0f32
     let times: [f32; 5] = [0.0, 0.123, 0.5, 1.7, 3.25]
     let uvs: [f32; 5] = [0.0, 0.13, 0.5, 0.77, 1.0]
     for ti in 0..5u64 {
@@ -571,25 +577,26 @@ test "liquid_params_math" {
                 let os = u0 * 64.0
                 let ot = v0 * 64.0
                 let is = ((ot * 0.125 + t) * TURB_SCALE).to_i64()
-                let it = ((os * 0.125 + t) * TURB_SCALE).to_i64()
                 let (s1, _) = std.f32.sin_cos(6.283185307 * (is & 255).to_f32() / 256.0)
-                let (s2, _) = std.f32.sin_cos(6.283185307 * (it & 255).to_f32() / 256.0)
                 let lu = (os + s1 * 8.0) / 64.0
-                let lv2 = (ot + s2 * 8.0) / 64.0
                 let (cu, cv) = turb_warp_uv(u0, v0, w, t)
                 let du = if cu > lu { cu - lu } else { lu - cu }
-                let dv = if cv > lv2 { cv - lv2 } else { lv2 - cv }
-                if du > max_d {
-                    max_d = du
+                if du > max_dx {
+                    max_dx = du
                 }
-                if dv > max_d {
-                    max_d = dv
+                // y phase is continuous: v + amp * sin(u*freq + 0.85*t*speed)
+                let (sy, _) = std.f32.sin_cos(u0 * w.freq + t * w.speed * 0.85)
+                let ref_v = v0 + w.amp * sy
+                let dv = if cv > ref_v { cv - ref_v } else { ref_v - cv }
+                if dv > max_dy {
+                    max_dy = dv
                 }
             }
         }
     }
     // Bound: amp * max sin error from 256-step phase + time quantization.
-    assert max_d < 0.01
+    assert max_dx < 0.01
+    assert max_dy < 0.00001
     // At the origin with t = 0 both are exact (phase index 0 -> sin 0).
     let (cu0, cv0) = turb_warp_uv(0.0, 0.0, w, 0.0)
     assert cu0 == 0.0 && cv0 == 0.0
@@ -597,15 +604,6 @@ test "liquid_params_math" {
     let (cu1, _) = turb_warp_uv(0.0, 0.25, w, 0.0)
     // sin(0.25*8) = sin(2) = 0.9093 -> u = 0.125*0.9093 = 0.1137
     assert cu1 > 0.113 && cu1 < 0.114
-
-    // Wave 2: nonzero, bounded by amp2*sqrt(2), and moves in time (churn,
-    // not a static offset) with the opposite-ish rhythm of wave 1.
-    let (a2x, a2y) = turb_warp2_offset(0.3, 0.6, w, 0.0)
-    assert a2x != 0.0 || a2y != 0.0
-    let lim = w.amp2 * 1.4143
-    assert a2x <= lim && a2x >= -lim && a2y <= lim && a2y >= -lim
-    let (b2x, b2y) = turb_warp2_offset(0.3, 0.6, w, 0.5)
-    assert b2x != a2x || b2y != a2y
 
     // Fallback text.
     let off = liquid_shader_off("--no-shader-liquid")

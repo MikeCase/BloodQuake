@@ -1639,117 +1639,130 @@ Run `blood check` and `blood test` after edits (both auto-sync disk).
   the loop and pass it (params borrow). (6) In `turb_draw_shader` iterate with `batches[bi]`
   (a slice param is already `[TurbBatch]`; `.view_of()` on it does not exist).
 
-## Scars (blood 0.0.30, R15b: liquid look upgrade — two-wave churn + per-liquid grading/lighting/translucency)
+## Scars (blood 0.0.30, R15c: liquid look rework after the R15b rejection — single ripple, multiply tint, real translucency, no blobs)
 
-- FILES: `liquid_shader.blood` (rewritten `LIQUID_VS`/`LIQUID_FS`, `LiquidParams` now 16 floats
-  `@derive(Copy)` with wave 2 + scroll + tint/glow/alpha/emissive/spec, `liquid_params` table,
-  `LIQUID_ALPHA_SOLID=0.8`, `LIQUID_TINT_GAIN=1.3`, `LIQUID_TINT_MIX=0.25`,
-  `LIQUID_BODY_DARK=0.82`, `liquid_alpha_solid`, `turb_warp2_offset`, `liquid_grade`,
-  `LiquidShader` uniform locations `u_w1/u_w2/u_tint/u_glow/u_look/u_scroll/u_campos`,
-  test `liquid_params_math` extended); `render.blood` (`Gl.uniform_3f`); `gl_loader_win.c`
-  (`glUniform3f` lazy wrapper); `world_scene.blood` (`draw_turb(..., camera)` `turb_draw_shader`
-  two sub-passes + new uniforms, `turb_batch_centroid`); `play.blood` (per-batch debug lines
-  `turb batch N: <kind> fast_verts=M centroid=x y z` after `turb centroid:`).
-- NEW GL ENTRY POINT: only `glUniform3f(location, v0, v1, v2)` (Linux libGL exports it directly —
-  `nm -D` confirmed `T glUniform3f`; Windows shim: `bq_gl_uniform_3f_fn` + NULL-safe wrapper,
-  `clang --target=x86_64-pc-windows-msvc -fsyntax-only -Wall -Wextra -Werror gl_loader_win.c`
-  clean). Everything else (1f/1i, get_uniform_location, program use) was already in R15.
-- SHADER (GLSL 1.20, no new extensions/attributes):
-  - VS: adds `varying vec3 v_world; v_world = gl_Vertex.xyz;` — valid because the turb pass runs
-    under the plain camera modelview (draw_world_scene -> draw_turb); campos is a uniform.
-  - FS uniforms: `tex`(0), `time`, `w1`(amp,freq,speed), `w2`(amp2,freq2,speed2), `tint`,
-    `glow`, `look`(alpha,emissive,spec), `scroll`, `campos`.
-  - WARP (two components + flow):
-    `p1 = uv.y*w1.y + time*w1.z; p2 = uv.x*w1.y + time*w1.z*0.85;`
-    `q1 = (uv.y - uv.x*0.6)*w2.y + time*w2.z; q2 = (uv.x + uv.y*0.5)*w2.y + time*w2.z*1.3;`
-    `w = uv + w1.x*vec2(sin(p1),sin(p2)) + w2.x*vec2(sin(q1),sin(q2));`
-    `fuv = w + vec2(scroll*time, scroll*time*0.55); base = texture2D(tex,fuv).rgb * gl_Color.rgb;`
-    Wave 1 is still the exact continuous Quake formula (parity test unchanged); wave 2 crosses
-    direction with its own freq/speed (all nonzero, amp2 < amp, freq2/speed2 different from wave 1)
-    and scroll drifts the base texture (uv wraps by GL_REPEAT; 0.008-0.03 uv/s). All periods are
-    incommensurate-ish so it loops visually without a visible snap.
-  - CREST + PSEUDO-NORMAL + LIGHT: `h = 0.5 + 0.25*(sin p1 + sin p2) + 0.25*(sin q1 + sin q2)`,
-    `crest = clamp(h,0,1)`; slopes `sx = w1.x*w1.y*cos(p2) + w2.x*w2.y*cos(q2)`,
-    `sy = w1.x*w1.y*cos(p1) + w2.x*w2.y*cos(q1)`, `n = normalize(vec3(-sx*1.6, -sy*1.6, 1.0))`
-    (world up assumed +Z: turb faces are floors), `V = normalize(campos - v_world)`,
-    `L = normalize(vec3(0.35,0.55,0.75))` fixed world light, `H = normalize(L+V)`,
-    `fres = pow(1 - max(dot(n,V),0), 3)`, `sp = pow(max(dot(n,H),0), 24)`.
-  - GRADE: `col = base*tint*1.3; col = mix(col, tint, 0.25); col *= 0.82 + 0.18*fres;`
-    `col += glow*look.y*crest*crest*(0.7 + 0.3*sin(time*2.2));`
-    `col += (vec3(1)*sp + tint*fres*0.6) * look.z; gl_FragColor = vec4(clamp(col,0,1), look.x);`
-    (a bound program still bypasses GL_TEXTURE_ENV, hence the explicit `* gl_Color.rgb`.)
-- PARAMS TABLE (`liquid_params(kind)`; all values chosen against the real e1m1 BSP miptex means:
-  *water0 0.17,0.22,0.26; *slime0 0.29,0.38,0.39; *teleport 0.66,0.50,0.35):
-  | kind     | amp   freq speed | amp2  freq2 speed2 | scroll | tint            | glow            | alpha | emissive | spec |
-  | water    | 0.125 8.0  1.0   | 0.035 4.2   -0.7   | 0.020  | 0.32,0.72,0.95  | 0.55,0.85,1.00  | 0.70  | 0.07     | 0.40 |
-  | slime    | 0.15  6.0  0.55  | 0.045 3.0   0.45   | 0.008  | 0.66,0.90,0.26  | 0.62,1.00,0.30  | 0.85  | 0.14     | 0.22 |
-  | lava     | 0.115 10.0 1.6   | 0.040 5.5   1.1    | 0.025  | 0.55,0.22,0.16  | 1.00,0.55,0.12  | 0.95  | 0.62     | 0.15 |
-  | teleport | 0.13  8.0  -1.4  | 0.050 6.0   2.2    | 0.030  | 0.66,0.42,1.00  | 0.45,0.82,1.00  | 0.60  | 0.50     | 0.35 |
-  | other    | water set                                                                                        |
-  Resulting graded colours (test `liquid_params_math`, `liquid_grade`): water of *water0 ->
-  0.14,0.35,0.47 blue-teal (b>g>r); slime of *slime0 -> 0.28,0.45,0.13 toxic yellow-green (g>r>b);
-  teleport of *teleport -> 0.54,0.28,0.55 violet (b,r >> g); lava base -> 0.37,0.10,0.06 dark
-  rock-red (r > 2.5g). Emissive order lava > teleport > slime > water; spec order water > teleport
-  > slime > lava; alpha classes: water/teleport translucent, slime/lava solid.
-  Tuning note: first try (gain 1.5 / mix 0.3, water spec 0.55, slime emissive 0.18) read as neon
-  cyan/lime; dialed to the table above and lava emissive 0.85 -> 0.62 so dark rock shows.
-- TRANSLUCENCY / DRAW PASSES (`turb_draw_shader`, `draw_turb(mut batches, realtime, fr, liquid,
-  camera)`): two sub-passes over the frustum-culled batches: pass 0 = opaque
-  (`liquid_alpha_solid`: slime, lava) with the world's normal state; pass 1 = translucent
-  (water, teleport): `Gl.enable(GL_BLEND)`, `blend_func(SRC_ALPHA, ONE_MINUS_SRC_ALPHA)`,
-  `Gl.depth_mask(0)` (depth TEST stays on, depth writes off), then restored: `depth_mask(1)`,
-  `disable(GL_BLEND)`; after both: client arrays off, ARRAY_BUFFER 0, `use_program(0)`. Draw order
-  verified: lit world -> sky -> turb, so translucent turb is drawn after all opaque world/sky and
-  before entities/fx/viewmodel/HUD (e1m1 play frame 120 where no liquid is on screen: shader vs
-  `--no-shader-liquid` = 0 px). Per batch uniforms via the 3f calls; `time` and `campos` once.
-  Proof the blend actually blends: overriding `look.x` -> 1.0 in the FS (temporary patch) changed
-  4,463 px (max 16) in the e1m2 pool region and 76,413 px (max 18) in the e1m1 water view. Inside-
-  liquid view (freefly below the e1m1 water surface at 538,960,-330,90) renders fine, glGetError 0.
-  No depth-based refraction/FBO (skipped as allowed).
-- VERIFICATION (Xvfb :99 llvmpipe, `--fixed-dt 16.6667 --mute`, frame 30 unless noted; all
-  glGetError 0, `liquid: shader (glsl 1.20)`; fixed = `--no-shader-liquid`):
-  - Screenshots (before = R15 `/tmp/opencode/bq_liquid_shader.png` dark olive slime; after =
-    `/tmp/opencode/bq_liquid_new_*.png`, jpgs alongside): slime e1m1 (`--freefly --spawn
-    1002,1960,-380,90`): `bq_liquid_new_slime.png` (toxic green, glowing crests + soft sheen),
-    `_slime_t90.png` (frame 90), `_slime_fixed.png`; water e1m1 (`--freefly --spawn
-    538,950,-260,90`): `bq_liquid_new_water.png` (blue-teal + white racing glints),
-    `_water_t90.png`, `_water_fixed.png` (dark grey-brown vertex-warp look unchanged); lava e1m7
-    (`--map e1m7 --freefly --spawn 415,30,10,90` — e1m1/e1m2 have no lava; e1m7 has *lava1):
-    `bq_liquid_new_lava.png` (rock-red with pulsing orange glow crests), `_lava_t90.png`,
-    `_lava_fixed.png`; e1m2 play spawn `bq_liquid_new_e1m2.png` (two blue pools + HUD);
-    `bq_liquid_new_inside.png` (under-water view).
-  - Animation frame 30 vs 90 (0.5 s) px>10 in liquid region: slime 49,365 (mean 7.5, max 69);
-    water 122,430 (mean 17.7, max 116); lava 285,547 (mean 49.5, max 203) — churn + flow + moving
-    glints; fixed path old 30,893 (slime) as before. Shader vs fixed region means: slime
-    (58.5,71.9,20.1) vs (36.3,29.7,12.1); water (31.3,63.1,79.2) vs (29.8,29.6,27.3); lava
-    (138.9,45.9,18.2) vs (114.0,22.4,5.9). Old vs new slime: 124,015 px differ.
-  - Compile-failure fallback re-exercised (corrupt FS): `liquid: fixed-function (fallback:
-    fragment compile: 0:44(43): error: ...)`, glGetError 0 (restored after).
-  - PERF (300-frame play smoke `--play-input "walk=60,jump=8,fire=20"`):
-    Xvfb e1m1: shader turb_us 238 / fps 87.3 (frame 11.49 ms) vs fixed 1486 / 74.2 (13.49 ms).
-    Xvfb e1m2 (water pools on screen): shader turb_us 233 / fps 93.3 (10.72 ms) vs fixed 1880 /
-    72.8 (13.75 ms).
-    Omen DP-3 (`--window-pos 3840,0`, RTX 4060, `liquid: shader (glsl 1.20)`):
-    e1m1 novsync shader turb_us 6 / frame 0.40 ms (2595 fps) vs fixed 272 / 0.63 ms (1601 fps);
-    e1m2 novsync shader 6 / 0.45 ms (2245 fps) vs fixed 264 / 0.65 ms (1549 fps); vsync 120 fps
-    both, draw_us e1m1 564 vs 1361, e1m2 598 vs 857. Shader cost stays tiny (same class as R15;
-    e1m2's on-screen blended water pools add nothing measurable on the GPU).
-  - GATES: workspace `blood check` ok, `blood lint` 0, `blood test` 242/242 (engine 70/70
-    `--engine native`), engine `blood build` ok; Windows shim strict syntax check clean.
-- REMAINING NOTES: teleport's look is unit-tested but NOT visually captured — e1m1/e1m2 teleport
-  pads are enclosed by trigger-texture brush faces (freefly draws triggers as stretched "Trigger"
-  walls) and in play the pads are far from spawn; its translucent pass is the one water exercises
-  (same path). Turb surfaces still ignore world lighting/lightmaps (fullbright graded colours;
-  lava is allowed to glow, but slime/water don't darken in dark rooms). Translucent turb renders
-  against the *opaque* world only (no liquid-on-liquid sorting beyond batch order). Assumed world
-  up +Z for the pseudo-normal (wrong on a sloped/vertical turb face). No refraction/FBO, no
-  dlight/sun lighting, no per-map liquid config (params are per texture family only).
-- FRICTION: (1) `LiquidParams` at 16 floats = 64 bytes still trips lint `unmarked_copy` unless
-  `@derive(Copy)` — 64 is allowed. (2) The phase-quantization parity in R15 applies only to
-  wave 1; the new look must not be asserted against the old table formula. (3) Freefly views of
-  teleporters are blocked by trigger faces — don't chase them; lava is on e1m7 (`--map e1m7`), and
-  per-batch centroids are now printed (`turb batch N: ... centroid=`). (4) e1m2's *04water1 is a
-  dark tile texture, so the old fixed path looks like a strange stone floor — the blue pools only
-  appear with the shader. (5) For an honest transparency A/B temporarily force `look.x` to 1.0 in
-  the FS (backup/restore by absolute path; verify md5). (6) e1m1 play spawn has no liquid in
-  view (turb is still drawn behind walls), so use e1m2 spawn for measurements with liquid pixels.
+- WHY R15b WAS REJECTED (user: "not translucent, visual glitches, clearly a pattern, worse than before"):
+  1. NOT TRANSLUCENT: alpha 0.70 + `base*tint*1.5` + 30% tint mix + Fresnel made the 70% water
+     layer a bright saturated cyan field, so the 30% of dark Quake floor was invisible; worse,
+     brush submodels / pickups (the "crate") / aliases / sprites were drawn AFTER turb (inside
+     draw_world_scene), and with depth writes off the water never blended over them — anything
+     in the water was drawn over the water instead of seen through it.
+  2. PATTERN: two regular sine warp components + wave slopes turned into a pseudo-normal + Blinn
+     lobe produced white specular blobs on a periodic grid; crest glow tied to the ripple phase
+     added repeating bright spots.
+  3. SMEARS: the second warp harmonic and the scroll flow dragged the repeating texture across
+     large screen areas at grazing angles (mip stretching) = the long streaks.
+  4. NEON: 1.5x multiply + mix + Fresnel brightened the body well above R15 luminance, fullbright
+     in dark rooms.
+- FILES: `liquid_shader.blood` (rewritten VS/FS + `LiquidParams` 14 floats `@derive(Copy)`:
+  amp/freq/speed, glow_freq/glow_speed/glow_power, tint[3], glow[3], alpha, emissive;
+  `LIQUID_ALPHA_SOLID=0.8`, `liquid_luma`, `liquid_alpha_solid`, `liquid_glow_crest`,
+  `liquid_grade`, `turb_warp_uv`, test `liquid_params_math`); `world_scene.blood`
+  (`draw_turb` = opaque pass / fixed warp, new `draw_turb_translucent`, `turb_draw_shader_pass`
+  with `TURB_PASS_OPAQUE=0`/`TURB_PASS_TRANSLUCENT=1`, `parse_spawn_override` optional 5th
+  value = camera pitch degrees positive-up); `play.blood` (calls `draw_turb_translucent` after
+  `draw_snapshot_entities`, timing into `tm.turb`); `window.blood` (USAGE spawn pitch; free-fly
+  calls `draw_turb_translucent` after `draw_sprites`). `render.blood`/`gl_loader_win.c` are
+  UNCHANGED since R15b (`Gl.uniform_3f` + Windows lazy `glUniform3f`). No new GL functions.
+- FINAL SHADER (GLSL 1.20; VS same as R15). FS uniforms: `tex`(0), `time`, `w1`(amp,freq,speed),
+  `w2`(glow_freq,glow_speed,glow_power), `tint`, `glow`, `alpha`, `emissive`.
+    p1 = uv.y*w1.y + time*w1.z;  p2 = uv.x*w1.y + time*w1.z*0.85;
+    w  = uv + w1.x*vec2(sin(p1), sin(p2));                 // THE R15 ripple only
+    col = texture2D(tex, w).rgb * gl_Color.rgb * tint;      // pure multiply, no additive body
+    q = (uv.y + uv.x*0.4)*w2.x + time*w2.y;                 // slow glow wave (not the ripple)
+    crest = 0.5 + 0.5*sin(q);
+    col += glow * emissive * pow(crest, w2.z) * (0.75 + 0.25*sin(time*2.2));
+    gl_FragColor = vec4(clamp(col, 0.0, 1.0), alpha);
+  NO pseudo-normal, NO specular, NO Fresnel, NO scroll, NO second warp component. Water and
+  slime have emissive 0 (no additive term at all); only lava and teleport glow, from a broad
+  low-frequency wave (1.8/1.6 per uv vs ripple freq 10/8) that cannot line up with the ripple.
+- PARAMS TABLE (`liquid_params`; luminance factor = `liquid_luma(tint)` <= 1 for all):
+  | kind     | amp/freq/speed | tint            | lum  | glow           | g_freq/g_speed/pow | alpha | emissive |
+  | water    | 0.125/8/1.0    | 0.84,0.96,1.00  | 0.94 | 0,0,0          | 1.7/0.5/2          | 0.45  | 0        |
+  | slime    | 0.15/6/0.55    | 0.80,1.00,0.50  | 0.92 | 0,0,0          | 1.7/0.5/2          | 0.90  | 0        |
+  | lava     | 0.115/10/1.6   | 0.85,0.78,0.72  | 0.65 | 1.00,0.42,0.10 | 1.8/0.55/2         | 0.95  | 0.22     |
+  | teleport | 0.13/8/-1.4    | 0.72,0.60,1.00  | 0.65 | 0.35,0.65,1.00 | 1.6/1.1/2          | 0.55  | 0.10     |
+  | other    | water set                                                                                         |
+  Water = light cool multiply cast on the R15 texture (0.94 luminance), alpha 0.45; slime = R15
+  ripple + toxic yellow-green tint, opaque, no glow; lava = R15 fast shimmer, dark rock-red
+  tint, pulsing orange crest glow (whole-frame mean rises ~11% vs R15); teleport = R15 reverse
+  ripple, violet tint, 0.55 alpha, faint cyan glow band. Test `liquid_params_math` asserts the
+  water/slime/lava/teleport grading of the real miptex means (water *water0 -> cool teal with
+  b>g>r and luma <= base; *04water1 -> b/r ratio up 1.15x and luma <= base; slime -> g>r>b;
+  teleport -> r,b > g; lava -> r > 3g), alpha classes, tint luminance <= 1, emissive ordering.
+- TRANSLUCENCY + DRAW ORDER (the real fix for "not translucent"):
+  - opaque liquids (slime 0.90, lava 0.95) draw in `draw_world_scene` after sky as before
+    (depth writes on, no blend);
+  - translucent liquids (water 0.45, teleport 0.55) draw via `draw_turb_translucent` AFTER the
+    opaque entity passes: `run_play` right after `draw_snapshot_entities` (world + brushes +
+    pickups + aliases + sprites are already in the colour/depth buffer) and the free-fly loop
+    after `draw_sprites`. Blend SRC_ALPHA/ONE_MINUS_SRC_ALPHA, depth test on, `depth_mask(0)`;
+    restored after: `depth_mask(1)`, blend off, client arrays off, ARRAY_BUFFER 0,
+    `use_program(0)`. So nothing opaque under the water is drawn after the water, and the water
+    blends over the world floor AND the crate/ledge/pickups.
+  - Proof (temporarily force FS output alpha 1.0, restore by md5): e1m1 pool view 922,642 px >4
+    differ (mean 6.0, max 66); poolfloor 1,304,409 px (mean 5.5); e1m2 7,557 px (mean 0.51,
+    max 14 — e1m2's *04water1 is naturally close to its stone floor).
+  - post-turb passes unaffected: e1m1 play frame 120 (liquid offscreen, shader vs
+    `--no-shader-liquid`, freeze-styles + fixed-dt) = 0 px differing.
+- VERIFICATION at 1920x1080 (Xvfb :99 `-screen 0 1920x1080x24 +extension GLX`, but the window is
+  `--width 1920 --height 1080`; all runs `--fixed-dt 16.6667 --freeze-styles --mute`, frame 30
+  and 60 = 0.5 s apart; all glGetError 0, `liquid: shader (glsl 1.20)`):
+  - views: pool = e1m1 under-bridge pool `--freefly --spawn "900,860,-255,90,-25"` (the metal
+    ledge/crate box over the water — the user's spot); poolfloor `740,880,-275,90,-55`; slime
+    `--freefly --spawn "1002,1960,-380,90"`; e1m2 = play spawn `--map e1m2`; lava =
+    `--map e1m7 --freefly --spawn "415,30,10,90"` (e1m1/e1m2 have no lava); inside
+    `--freefly --spawn "538,1003,-330,90,-10"` (camera under the e1m1 water surface).
+  - screenshots (1920x1080 PNG): new `/tmp/opencode/bq_liquid_new2_{pool,poolfloor,slime,e1m2,
+    lava,inside}.png` + `_t60` animation; R15 shader built from a b975bef worktree
+    `/tmp/opencode/bq_liquid_old_r15_*.png`; R15b rejected built from a 04aa001 worktree
+    `/tmp/opencode/bq_liquid_old_r15b_{pool,slime,e1m2}.png`; fixed `--no-shader-liquid`
+    `/tmp/opencode/bq_liquid_old_fixed_*.png`; 4-up sheets
+    `/tmp/opencode/bq_liquid_new2_compare_{pool,e1m2,slime,lava}.jpg`; forced-opaque
+    `/tmp/opencode/bq_liquid_new2_forced_opaque_{pool,poolfloor,e1m2}.png`; e1m2 translucent
+    proof zoom `/tmp/opencode/bq_liquid_new2_proof_e1m2_pools.jpg`.
+  - checked by eye: no white blobs / no grid (pool, poolfloor, slime, lava, e1m2); no long
+    streaks at grazing angles (pool view vs R15b's streaky cyan); ledge/crate crisp; water
+    natural dark blue-grey texture detail (R15b was bright cyan); water does not glow in dark
+    rooms — pool water-region mean new (29.2,30.9,28.8) vs R15 (36.2,36.5,34.7) = 0.84x, vs
+    R15b (43.2,79.9,99.2); e1m2 pool band new (21.0,16.3,9.7) vs R15 (23.5,17.4,10.3) vs R15b
+    (26.3,35.3,36.2), floor (22.4,15.8,8.1); slime frame mean new 15.9 vs R15 16.8; lava new
+    (65.1,23.6,9.7) vs R15 (58.7,19.9,9.0).
+  - animation frame 30 vs 60 px>6 (frozen styles): pool 432,228 (mean 3.11, max 25);
+    poolfloor 619,850 (4.34); slime 103,570 (0.83); e1m2 69,956 (0.78); lava 729,828 (14.98);
+    inside 127,878 (0.95) — subtle ripple motion, no full-area reshuffle.
+  - compile-failure fallback re-exercised (corrupt FS): `liquid: fixed-function (fallback:
+    fragment compile: 0:19(43): error: ...)`, glGetError 0 (restored, md5 checked).
+  - PERF (300-frame play smoke `--play-input "walk=60,jump=8,fire=20" --mute`): Xvfb e1m1
+    shader turb_us 340 / fps 86.0 (frame 11.66 ms) vs fixed 1495 / 74.1 (13.50 ms); e1m2 (pools
+    on screen) shader 217 / 86.8 (11.57) vs fixed 2156 / 53.9 (18.94). Omen DP-3
+    (`--window-pos 3840,0`, RTX 4060, `liquid: shader (glsl 1.20)`, glGetError 0): e1m1 novsync
+    shader turb_us 8 / frame 0.39 ms (2621 fps) vs fixed 313 / 0.71 ms (1457 fps); e1m2 novsync
+    6 / 0.49 ms (2194 fps) vs fixed 281 / 0.65 ms (1539 fps); vsync 120 fps both modes (draw_us
+    e1m1 599 vs 873, e1m2 595 vs 888).
+  - GATES: workspace `blood check` ok, `blood lint` 0, `blood test` 244/244 (engine 70/70
+    `--engine native`), engine `blood build` ok; `clang --target=x86_64-pc-windows-msvc
+    -fsyntax-only -Wall -Wextra -Werror gl_loader_win.c` clean.
+- REMAINING NOTES / HONEST GAPS:
+  - teleport: still not visually captured (e1m1/e1m2 teleport pads live inside trigger-texture
+    brush faces that freefly draws as stretched "Trigger" walls; play spawn is far away); its
+    translucent pass is the same one water exercises and `liquid_params_math` pins its numbers.
+  - e1m1's pool floor is nearly black underwater (freefly probe straight down from below the
+    surface: mean rgb ~(9,7,3)), so "floor showing through" there is a darkening/ledge-silhouette
+    effect rather than visible tiles; e1m2's basins are dim too (*04water1 ≈ its stone floor in
+    brightness). The translucent blend is measurably active in both (forced-opaque A/B above)
+    and invisible-to-opaque where the floor is lit. The user's play-mode "crate" pickup is a
+    BspModel that free-fly does not draw, so the pool view shows the metal ledge instead.
+  - turb surfaces still ignore world light/lightmaps (tint multiply of the raw texture; only
+    lava/teleport have a glow); no refraction/FBO; no sloped-face normal (no normals at all now).
+  - `--spawn` gained an optional 5th value: pitch in degrees, positive = up (camera convention,
+    -30 looks down) — used for the pool screenshot views; USAGE updated.
+- FRICTION: (1) The R15b lane "passed its own tests" and still failed the user: look changes
+  must be judged on 1920x1080 screenshots against the R15/R15b looks side by side, not only on
+  code + unit tests. (2) To get matched old-look screenshots at pitched freefly views, the two
+  throwaway worktrees (b975bef, 04aa001) had the 5th spawn value backported (parse_spawn_override
+  only, no rendering change) — remove them when done. (3) Always `--freeze-styles` for frame A/B:
+  lightstyle flicker swamps water diffs. (4) An opaque-water yardstick is useful: temporarily
+  force `alpha` -> 1.0 in the FS and diff (backup/restore by absolute path + md5). (5) `let mut`
+  is refused; `LiquidParams` 14 floats is Copy; earlier water tint tests broke when tuning —
+  assert ratios (b/r up, luma <= base) rather than absolute channel ordering on both textures.

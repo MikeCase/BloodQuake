@@ -261,12 +261,15 @@ pub fn parse_spawn_override(s: str) -> Option<Spawn> {
     let y = std.num.parse_f64(parts[1].trim()) ?? 0.0
     let z = std.num.parse_f64(parts[2].trim()) ?? 0.0
     let yaw_deg = if parts.len() > 3 { std.num.parse_f64(parts[3].trim()) ?? 0.0 } else { 0.0 }
+    // Optional 5th value: camera pitch in degrees, positive looks up (the
+    // engine camera convention; -30 = look down 30 degrees).
+    let pitch_deg = if parts.len() > 4 { std.num.parse_f64(parts[4].trim()) ?? 0.0 } else { 0.0 }
     .Some(Spawn {
         x: x.to_f32()
         y: y.to_f32()
         z: z.to_f32()
         yaw: yaw_deg.to_f32() * std.f32.PI / 180.0
-        pitch: 0.0
+        pitch: pitch_deg.to_f32() * std.f32.PI / 180.0
     })
 }
 
@@ -443,6 +446,11 @@ priv const WS_GL_ARRAY_BUFFER: u32 = 0x8892
 priv const WS_GL_VERTEX_ARRAY: u32 = 0x8074
 priv const WS_GL_COLOR_ARRAY: u32 = 0x8076
 priv const WS_GL_TEXTURE_COORD_ARRAY: u32 = 0x8078
+// R15c shader liquid passes: opaque (slime/lava, drawn inside the world pass)
+// and translucent (water/teleport, blended after all opaque world/entity/
+// brush/sprite passes so everything behind the surface shows through).
+priv const TURB_PASS_OPAQUE: u8 = 0
+priv const TURB_PASS_TRANSLUCENT: u8 = 1
 
 /// turbsin[] (gl_warp_sin.h): 8*sin(2*pi*(idx & 255)/256).
 pub fn turb_sin_idx(idx: i64) -> f32 {
@@ -709,96 +717,103 @@ pub fn draw_sky(solid: u32, alpha: u32, batches: [SkyBatch], camera: Camera, rea
 }
 
 /// Draw turbulent surfaces (water/lava/slime/teleporters).
-///  - R15/R15b shader path (`liquid.ok`): the ORIGINAL un-subdivided fan
-///    triangles from a static VBO; the fragment shader warps the uv per pixel
-///    (two wave components + flow), grades the colour per liquid (tint/glow/
-///    alpha/spec uniforms), adds crest glow and specular/Fresnel glints; water
-///    and teleport are blended with depth writes off. No per-frame vertex work.
+///  - R15/R15c shader path (`liquid.ok`): the ORIGINAL un-subdivided fan
+///    triangles from a static VBO; the fragment shader applies the single
+///    Quake ripple, multiplies a light per-liquid tint (no additive body
+///    brightening) and an optional slow crest glow; water and teleport are
+///    blended with depth writes off. No per-frame vertex work.
 ///  - fixed-function fallback (`--no-shader-liquid` or shader init failure):
 ///    the R13 path — per-vertex UV warp over the 64-unit subdivided mesh
 ///    (gl_warp.c EmitWaterPolys) written into the cached `mesh` and drawn
 ///    from client arrays.
-pub fn draw_turb(mut batches: [TurbBatch], realtime: f32, fr: ViewFrustum, liquid: LiquidShader, camera: Camera) needs { Gl } {
+pub fn draw_turb(mut batches: [TurbBatch], realtime: f32, fr: ViewFrustum, liquid: LiquidShader) needs { Gl } {
     if batches.len() == 0 {
         return
     }
     if liquid.ok {
-        turb_draw_shader(batches, realtime, fr, liquid, camera)
+        turb_draw_shader_pass(batches, realtime, fr, liquid, TURB_PASS_OPAQUE)
     } else {
         turb_draw_vertex_warp(mut batches, realtime, fr)
     }
 }
 
-/// R15/R15b shader liquid pass, two sub-passes over the visible batches:
-///  0) opaque liquids (`liquid_alpha_solid`: slime 0.85, lava 0.95) — drawn
-///     with the world's normal state (no blend, depth writes on);
-///  1) translucent liquids (water 0.70, teleport 0.60) — GL_BLEND with
-///     SRC_ALPHA/ONE_MINUS_SRC_ALPHA and depth writes OFF (depth test still
-///     on) so floors/pillars under the surface show through and liquid layers
-///     blend over each other.
+/// R15c translucent liquid pass (water/teleport): GL_BLEND with
+/// SRC_ALPHA/ONE_MINUS_SRC_ALPHA and depth writes OFF (depth test stays on),
+/// drawn AFTER every opaque pass that can sit behind the surface (world, sky,
+/// brush submodels, pickups, aliases, sprites) so whatever is under the water
+/// is really seen THROUGH it. Called from run_play after
+/// draw_snapshot_entities and from the free-fly loop after draw_sprites.
+/// No-op in the fixed-function fallback (the opaque vertex warp already drew
+/// every turb batch inside draw_world_scene).
+pub fn draw_turb_translucent(mut batches: [TurbBatch], realtime: f32, fr: ViewFrustum, liquid: LiquidShader) needs { Gl } {
+    if batches.len() == 0 || !liquid.ok {
+        return
+    }
+    turb_draw_shader_pass(batches, realtime, fr, liquid, TURB_PASS_TRANSLUCENT)
+}
+
+/// R15/R15c shader liquid pass for ONE class of batches:
+///  - `pass == TURB_PASS_OPAQUE`: liquids with `liquid_alpha_solid` (slime
+///    0.90, lava 0.95), world's normal state;
+///  - `pass == TURB_PASS_TRANSLUCENT`: water (0.50) and teleport (0.55):
+///    GL_BLEND SRC_ALPHA/ONE_MINUS_SRC_ALPHA, depth writes off.
 /// Per batch: `liquid_params(b.liquid)` fills the uniforms w1 (amp,freq,speed),
-/// w2 (amp2,freq2,speed2), tint, glow, look (alpha,emissive,spec), scroll;
-/// time and campos (camera world origin, for the view vector) once per pass.
-/// The 8-float VBO layout is pos at byte 0, uv at 12, colour at 20 (all
+/// w2 (glow_freq,glow_speed,glow_power), tint, glow, alpha, emissive; time
+/// once. The 8-float VBO layout is pos at byte 0, uv at 12, colour at 20 (all
 /// white). State restoration at the end: depth mask back on, blend off,
 /// client arrays off, GL_ARRAY_BUFFER 0, glUseProgram(0) — the passes after
-/// the world (entities, fx, weapons, HUD) see the pre-R15 state.
-priv fn turb_draw_shader(batches: [TurbBatch], realtime: f32, fr: ViewFrustum, liquid: LiquidShader, camera: Camera) needs { Gl } {
+/// the liquids (fx, viewmodel, HUD) see the pre-R15 state.
+priv fn turb_draw_shader_pass(batches: [TurbBatch], realtime: f32, fr: ViewFrustum, liquid: LiquidShader, pass: u8) needs { Gl } {
     let began = false
     let blend_on = false
     let last_tex: u32 = 0
-    let pass: u64 = 0
-    while pass < 2 {
-        for bi in 0..batches.len() {
-            let b = batches[bi]
-            if b.fast_vbo == 0 || b.fast_verts == 0 {
-                continue
-            }
-            if !frustum_has_sphere(fr, b.bsph[0], b.bsph[1], b.bsph[2], b.bsph[3]) {
-                continue
-            }
-            let prm = liquid_params(b.liquid)
-            let solid = liquid_alpha_solid(prm)
-            let want_solid = pass == 0
-            if want_solid != solid {
-                continue
-            }
-            if !began {
-                Gl.use_program(liquid.program)
-                Gl.active_texture(WS_GL_TEXTURE0)
-                Gl.client_active_texture(WS_GL_TEXTURE0)
-                Gl.enable(WS_GL_TEXTURE_2D)
-                Gl.enable_client_state(WS_GL_VERTEX_ARRAY)
-                Gl.enable_client_state(WS_GL_TEXTURE_COORD_ARRAY)
-                Gl.enable_client_state(WS_GL_COLOR_ARRAY)
-                Gl.uniform_1i(liquid.u_tex, 0)
-                Gl.uniform_1f(liquid.u_time, realtime)
-                Gl.uniform_3f(liquid.u_campos, camera.x, camera.y, camera.z)
-                began = true
-            }
-            if pass == 1 && !blend_on {
-                Gl.enable(WS_GL_BLEND)
-                Gl.blend_func(WS_GL_SRC_ALPHA, WS_GL_ONE_MINUS_SRC_ALPHA)
-                Gl.depth_mask(0)
-                blend_on = true
-            }
-            if b.texture != last_tex {
-                Gl.bind_texture(WS_GL_TEXTURE_2D, b.texture)
-                last_tex = b.texture
-            }
-            Gl.uniform_3f(liquid.u_w1, prm.amp, prm.freq, prm.speed)
-            Gl.uniform_3f(liquid.u_w2, prm.amp2, prm.freq2, prm.speed2)
-            Gl.uniform_3f(liquid.u_tint, prm.tint[0], prm.tint[1], prm.tint[2])
-            Gl.uniform_3f(liquid.u_glow, prm.glow[0], prm.glow[1], prm.glow[2])
-            Gl.uniform_3f(liquid.u_look, prm.alpha, prm.emissive, prm.spec)
-            Gl.uniform_1f(liquid.u_scroll, prm.scroll)
-            Gl.bind_buffer(WS_GL_ARRAY_BUFFER, b.fast_vbo)
-            Gl.vertex_pointer_off(3, WS_GL_FLOAT, VERTEX_STRIDE, 0)
-            Gl.tex_coord_pointer_off(2, WS_GL_FLOAT, VERTEX_STRIDE, 12)
-            Gl.color_pointer_off(3, WS_GL_FLOAT, VERTEX_STRIDE, 20)
-            Gl.draw_arrays(WS_GL_TRIANGLES, 0, b.fast_verts.to_i32())
+    for bi in 0..batches.len() {
+        let b = batches[bi]
+        if b.fast_vbo == 0 || b.fast_verts == 0 {
+            continue
         }
-        pass += 1
+        if !frustum_has_sphere(fr, b.bsph[0], b.bsph[1], b.bsph[2], b.bsph[3]) {
+            continue
+        }
+        let prm = liquid_params(b.liquid)
+        let solid = liquid_alpha_solid(prm)
+        let want_solid = pass == TURB_PASS_OPAQUE
+        if want_solid != solid {
+            continue
+        }
+        if !began {
+            Gl.use_program(liquid.program)
+            Gl.active_texture(WS_GL_TEXTURE0)
+            Gl.client_active_texture(WS_GL_TEXTURE0)
+            Gl.enable(WS_GL_TEXTURE_2D)
+            Gl.enable_client_state(WS_GL_VERTEX_ARRAY)
+            Gl.enable_client_state(WS_GL_TEXTURE_COORD_ARRAY)
+            Gl.enable_client_state(WS_GL_COLOR_ARRAY)
+            Gl.uniform_1i(liquid.u_tex, 0)
+            Gl.uniform_1f(liquid.u_time, realtime)
+            began = true
+        }
+        if pass == TURB_PASS_TRANSLUCENT && !blend_on {
+            Gl.enable(WS_GL_BLEND)
+            Gl.blend_func(WS_GL_SRC_ALPHA, WS_GL_ONE_MINUS_SRC_ALPHA)
+            Gl.depth_mask(0)
+            blend_on = true
+        }
+        if b.texture != last_tex {
+            Gl.bind_texture(WS_GL_TEXTURE_2D, b.texture)
+            last_tex = b.texture
+        }
+        Gl.uniform_3f(liquid.u_w1, prm.amp, prm.freq, prm.speed)
+        Gl.uniform_3f(liquid.u_w2, prm.glow_freq, prm.glow_speed, prm.glow_power)
+        Gl.uniform_3f(liquid.u_tint, prm.tint[0], prm.tint[1], prm.tint[2])
+        Gl.uniform_3f(liquid.u_glow, prm.glow[0], prm.glow[1], prm.glow[2])
+        Gl.uniform_1f(liquid.u_alpha, prm.alpha)
+        Gl.uniform_1f(liquid.u_emissive, prm.emissive)
+        Gl.bind_buffer(WS_GL_ARRAY_BUFFER, b.fast_vbo)
+        Gl.vertex_pointer_off(3, WS_GL_FLOAT, VERTEX_STRIDE, 0)
+        Gl.tex_coord_pointer_off(2, WS_GL_FLOAT, VERTEX_STRIDE, 12)
+        Gl.color_pointer_off(3, WS_GL_FLOAT, VERTEX_STRIDE, 20)
+        Gl.draw_arrays(WS_GL_TRIANGLES, 0, b.fast_verts.to_i32())
     }
     if blend_on {
         Gl.depth_mask(1)
@@ -963,8 +978,11 @@ pub fn turb_centroid(batches: Vec<TurbBatch>) -> Option<(f32, f32, f32)> {
 }
 
 /// Draw the whole world: lit batches (multitexture: base x lightmap atlas),
-/// then sky layers, then turbulent surfaces. `realtime` drives the sky scroll
-/// and water warp (`snap.time` in play; elapsed seconds in the free-fly viewer).
+/// then sky layers, then turbulent surfaces (opaque liquids / the fixed
+/// vertex warp; translucent water/teleport are drawn later by
+/// `draw_turb_translucent` after the opaque entity/brush/sprite passes).
+/// `realtime` drives the sky scroll and water warp (`snap.time` in play;
+/// elapsed seconds in the free-fly viewer).
 /// R13: upload each batch's static lit mesh into a GL_ARRAY_BUFFER
 /// (STATIC_DRAW) and record the id in `LitBatch.vbo`.
 pub fn upload_lit_vbos(mut batches: Vec<LitBatch>) needs { Gl } {
@@ -1075,7 +1093,7 @@ pub fn draw_world_scene(mut scene: Scene, camera: Camera, aspect: f32, realtime:
     draw_sky(scene.sky_solid, scene.sky_alpha, scene.sky.view_of(), camera, realtime)
     let t_w2 = std.perf.now_ns()
     tm.sky += t_w2 - t_w1
-    draw_turb(mut scene.turb, realtime, fr, liquid, camera)
+    draw_turb(mut scene.turb, realtime, fr, liquid)
     tm.turb += std.perf.now_ns() - t_w2
 }
 
@@ -1622,6 +1640,10 @@ test "map_and_spawn_args" {
     let ov = parse_spawn_override("100,200,32,90") ?? Spawn { x: 0.0, y: 0.0, z: 0.0, yaw: 0.0, pitch: 0.0 }
     assert ov.x == 100.0 && ov.y == 200.0 && ov.z == 32.0
     assert ov.yaw > 1.5707 && ov.yaw < 1.5709
+    assert ov.pitch == 0.0
+    // Optional 5th value: pitch in degrees (positive = up; -30 looks down).
+    let ovp = parse_spawn_override("100,200,32,90,-30") ?? Spawn { x: 0.0, y: 0.0, z: 0.0, yaw: 0.0, pitch: 0.0 }
+    assert ovp.pitch < -0.523 && ovp.pitch > -0.524
     assert parse_spawn_override("bogus") is .None
 }
 

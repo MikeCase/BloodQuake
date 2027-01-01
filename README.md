@@ -39,7 +39,7 @@ and the QuakeC VM doesn't know anything about Quake.
 | `game/` (`bqgame`) | Server: entity spawn from BSP entities, `SV_ClientThink`/`SV_Physics`, touch/think/pusher/toss/step, entity AABB clipping + hitscan/damage, movers, save/load, changelevel parms, snapshot, console commands |
 | `engine/` (`bqengine`) | SDL2 + OpenGL binary: input, world/brush/alias/sprite/viewmodel renderer, per-pixel lightmaps + 64 lightstyles, dlights + occlusion + flashblend, anisotropic filtering, fixed-function GL + a GLSL 1.20 liquid shader, HUD, messages, menus, console, debug overlay, F12 screenshots, audio mixer |
 
-About 44k lines of Blood including tests, 242 tests, `blood check` and `blood lint` clean.
+About 45k lines of Blood including tests, 244 tests, `blood check` and `blood lint` clean.
 
 ## Build and run
 
@@ -129,9 +129,11 @@ The goal is to behave like id's GPL engine, not to reinvent it.
 - Rendering: per-pixel lightmaps (4,563 faces on e1m1, RGB atlas, multitexture), 64 animated
   lightstyles (`R_AnimateLight`/`R_BuildLightMap`), mipmapped linearly filtered textures with
   anisotropic filtering where the GL extension exists (up to 8×), GLQuake's two-layer scrolling
-  sky, shader turbulent liquids (GLSL 1.20 fragment warp on the original un-subdivided turb triangles,
-  falling back to the GLQuake vertex warp when GL 2.0 or the shader is unavailable, or with
-  `--no-shader-liquid`), entity and pickup lightmap sampling (`R_LightPoint` clamps; pickup boxes
+  sky, shader turbulent liquids (GLSL 1.20 on the original un-subdivided turb triangles: per-pixel
+  ripple warp, a light per-liquid tint, translucent water and teleport blended after entities, and a
+  restrained crest glow for lava/teleport; falls back to the GLQuake vertex warp when GL 2.0 or the
+  shader is unavailable, or with `--no-shader-liquid`), entity and pickup lightmap sampling
+  (`R_LightPoint` clamps; pickup boxes
   get their own lightmapped atlases), dynamic lights (muzzle flash, explosions,
   lava/teleport/lightning, `EF_BRIGHTLIGHT`/`EF_DIMLIGHT`, `gl_flashblend` halos) with ray-traced
   lightmap occlusion (world hull + brush entities, bilinear lattice masks cached per light) and an
