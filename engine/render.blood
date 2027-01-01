@@ -45,6 +45,9 @@ pub extern service Gl {
     fn rotatef(angle: f32, x: f32, y: f32, z: f32) = "glRotatef"
     fn depth_range(near: f64, far: f64) = "glDepthRange"
     fn depth_mask(flag: i32) = "glDepthMask"
+    // GL 1.1 (exported by libGL and opengl32.dll): coplanar tie-break bias for
+    // brush submodel draws (R17, see brush_depth_bias_begin).
+    fn polygon_offset(factor: f32, units: f32) = "glPolygonOffset"
     // textures
     fn gen_textures(n: i32, @ptr mut ids: [u32]) = "glGenTextures"
     fn delete_textures(n: i32, @ptr ids: [u32]) = "glDeleteTextures"
@@ -319,6 +322,38 @@ pub fn begin_frame_3d(camera: Camera, width: i32, height: i32) needs { Gl } {
     let view = look_at_matrix(camera)
     Gl.matrix_mode(GL_MODELVIEW)
     Gl.load_matrixf(view)
+}
+
+/// GL_POLYGON_OFFSET_FILL (GL 1.1): enables the polygon offset applied by
+/// `brush_depth_bias_begin`.
+pub const GL_POLYGON_OFFSET_FILL: u32 = 0x8037
+/// R17 brush submodel depth bias: factor 0 (slope independent), -4 depth units
+/// (~0.003 world units at 300 from the eye on a 24-bit depth buffer).
+pub const BRUSH_BIAS_FACTOR: f32 = 0.0
+pub const BRUSH_BIAS_UNITS: f32 = -4.0
+
+/// R17: coplanar tie-break for brush submodel (door / platform / button /
+/// pickup) draws. Quake maps slide a brush straight into a wall pocket, so the
+/// moving brush's front face can land EXACTLY on a world surface plane: e1m2's
+/// exit door *34 slides to y -681..-553 and its front face (plane x=-640)
+/// becomes coplanar with the world brick face 97 (wbrick1_5, x=-640,
+/// y -768..-660) over a 21-unit strip. With the 24-bit depth buffer this port
+/// requests, the two interpolated depths differ by a few rounding ULPs whose
+/// sign flips per pixel, so the door and the brick dither through each other
+/// (diagonal hatch). GLQuake's 16-bit depth buffer quantized both surfaces to
+/// the same value and `GL_LEQUAL` let the later-drawn brush win; a small
+/// NEGATIVE polygon offset restores that deterministic tie-break (the brush
+/// wins ties, like GLQuake) without disturbing real depth ordering: the
+/// nearest world surface behind a door here is 32 units away, three orders of
+/// magnitude more than the bias.
+pub fn brush_depth_bias_begin() needs { Gl } {
+    Gl.enable(GL_POLYGON_OFFSET_FILL)
+    Gl.polygon_offset(BRUSH_BIAS_FACTOR, BRUSH_BIAS_UNITS)
+}
+
+pub fn brush_depth_bias_end() needs { Gl } {
+    Gl.disable(GL_POLYGON_OFFSET_FILL)
+    Gl.polygon_offset(0.0, 0.0)
 }
 
 /// Upload an RGB8 image (`width*height*3` bytes, row-major, top row first) as a

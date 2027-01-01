@@ -1860,3 +1860,75 @@ Run `blood check` and `blood test` after edits (both auto-sync disk).
   inside an engine test needs a layer, so pure tests assert on integer values instead of
   printing (and keep u64 subtractions non-negative in expected values). (5) `--screenshot-at`
   /`--frames` stay rendered-frame based; only simulation and script input moved to ticks.
+
+## Scars (blood 0.0.30, R17: e1m2 exit "ghost" = open exit door z-fighting the brick wall)
+
+- SYMPTOM (user screenshots at 1920x1080, ~3.1k fps, standing at -335.6 -661.9 502, yaw
+  -1241..-1261, pitch -0.9..-11.1): near the exit arch a diagonal checkerboard/dither lets the
+  brick wall show through a ribbed "curtain", present in 5-6 of 8 F12 shots and gone in others.
+- NOT WHAT IT LOOKED LIKE: the "curtain" is NOT the world exit02_2 texture (ribbed bone, faces
+  295/296/4861.. on plane x=-608) and NOT the translucent liquid pass (e1m2 turb batches are
+  water+teleport, both drawn in draw_turb_translucent with depth_mask(0) far from the exit, 0
+  turb shader output there; `liquid:` summary shows no turb on screen; --no-shader-liquid
+  identical). Dumping the miptex identified the pattern as metal5_6 (vertical folds + scalloped
+  valance) AND the raycast at the user's pose showed every dithered pixel is on world face 97
+  (wbrick1_5, plane x=-640) — the ghost is the exit DOOR brush drawn after the world.
+- ROOT CAUSE — MAP GEOMETRY + DEPTH PRECISION, PRE-EXISTING (not the R16 tick/interp change):
+  e1m2's exit doors are two func_door brush submodels, *33 (angle 90) and *34 (angle 270),
+  targetname t110, opened by trigger_once *35 (bbox x -639..-633, y -559..-401, z 465..575).
+  They slide 65 units in y: door *34 moves to y -681..-553. Its front face (submodel 34 face
+  5140, plane x=-640, normal +X) then OVERLAPS and is EXACTLY COPLANAR with world brick face 97
+  (wbrick1_5, plane x=-640, y -768..-660, z 456..640) over a 21-unit strip (y -681..-660,
+  z 457..639). The port asks for a 24-bit depth buffer (SDL_GL_DEPTH_SIZE 24), so the two
+  rasterized depths differ only by f32 interpolation rounding ULPs whose sign flips per pixel:
+  the door wins some pixels and the brick others -> diagonal hatch. At 16-bit depth (GLQuake)
+  both quantize to the same value, GL_LEQUAL lets the later-drawn brush win, so the original
+  game shows a solid door sliver there with no dither. Whether a given frame dithers is a
+  knife-edge function of the exact view matrix (the user's live camera is rview with fractional
+  angles; mouse-driven poses land on both sides).
+- PROOF IT IS NOT R16: built 0b5f035 in a worktree with the two temp debug hooks backported;
+  --fixed-dt 16.6667 (no interpolation, one step/frame) reproduces the dither identically
+  (dither-pixel metric 1013 at pitch -10.9 yaw -1241.5 in both builds). R16's view
+  interpolation only changes which sub-degree yaw/pitch a frame lands on.
+- REPRO (temporary hooks, removed before commit): `--debug-teleport "-636,-480,480"` sets
+  player edict 1 origin onto trigger *35 once after load (a view override alone never touches
+  the trigger, so the doors stay shut and the wall is clean); `--debug-pos "x,y,z,pitch,yaw"`
+  overrides snap.view after each tick; then `--map e1m2 --fixed-dt 16.6667 --frames 200
+  --screenshot-at 180 --mute` -> the doors are open (interp converge to y -65/+65 in 0.1 s).
+  Sweep 12 poses (pitch -11.4..-10.7, yaw -1242..-1241.3): old build dither metric 0,1,1013,2,
+  0,100,1263,68,31,40,10,0 (8 of 12 poses dither); fixed build 0 on all 12. Old-vs-fixed
+  whole-frame diff is confined to the door/wall overlap bbox (e.g. pose 7: 1016..1207 x
+  373..800, 23737 px) — nothing else in the frame changes.
+- FIX: `render.blood` adds `Gl.polygon_offset` (glPolygonOffset, GL 1.1 — exported by libGL and
+  opengl32.dll, so NO gl_loader_win.c entry), `GL_POLYGON_OFFSET_FILL` (0x8037),
+  `BRUSH_BIAS_FACTOR = 0.0`, `BRUSH_BIAS_UNITS = -4.0` and `brush_depth_bias_begin/end`
+  (enable + polygon_offset(factor, units), end: disable + polygon_offset(0, 0)). Wrapped
+  around every brush submodel draw: `play.blood` draw_snapshot_entities .Brush branch (doors/
+  platforms/buttons) and .BspModel branch (pickups), `world_scene.blood` draw_brushes (free-fly).
+  Negative units bias the later-drawn brush toward the eye so it wins coplanar ties
+  deterministically (GLQuake behavior); the bias is ~0.003 world units at 300 (24-bit depth) —
+  the nearest real world surface behind these doors is 32 units away. Pickups resting on floors
+  get the same tie rule (consistent with GLQuake drawing brush models after the world).
+- VERIFICATION: e1m1 play fixed-dt walk=120,jump=8,fire=20 frame 300 is BYTE-IDENTICAL to the
+  0b5f035 build (md5 0bd44c738f7fd2afb5b4bf4052d8e23f, 0 px differ) — the bias changes nothing
+  where no brush is coplanar with the world. e1m2 free-fly exit screenshot (draw_brushes path)
+  renders as before; e1m2 play spawn + changelevel to e1m2 glGetError 0; e1m1 pool liquid
+  shader vs --no-shader-liquid glGetError 0 and `liquid: shader (glsl 1.20)`; GPU (Omen DP-3
+  --window-pos 3840,0, novsync) e1m1 smoke 3099 fps (draw 241 us), e1m2 hold 3415 fps (draw
+  221 us), entity interp/brush counts unchanged (e1m2 brush=34 bsp=38 alias=29). Gates:
+  blood check ok, blood lint 0, blood test 250/250, engine blood build ok, windows shim
+  `clang --target=x86_64-pc-windows-msvc -fsyntax-only -Wall -Wextra -Werror gl_loader_win.c`
+  clean (file untouched).
+- FRICTION / lessons: (1) The user's "ribbed greenish curtain" description sent the first pass
+  at exit02_2 (world); dumping every miptex used near the exit (64x64 PNGs) identified metal5_6
+  as the door texture in minutes — check textures before theorizing. (2) In play mode the exit
+  door is OPEN only if the player actually touches trigger *35; overriding only the view left
+  the doors shut (clean) and wasted a repro round. (3) The 8 user shots look angle-random
+  because a sub-degree view change flips the coplanar tie; a pose sweep is the reliable repro,
+  not a single pose. (4) Shot 8's whole-frame diff was rview lagging snap.view by one tick on a
+  14.5 ms hitch frame (overlay shows snap.view, render uses rview) — not a render bug.
+  (5) The temp `--debug-pos` override sets snap.view = view_prev = view_cur so rview is exact;
+  a live mouse-driven camera never equals a round degree and behaves differently at the same
+  "printed" pose. (6) Blood: eprintln in a helper needs `std.sys.Stdio` added to its `needs`
+  (propagates to run_play, which already has it); `catch { _ => .. }` works for VmError,
+  `q1qc.VmError { .. }` is refused.

@@ -723,6 +723,11 @@ priv fn draw_snapshot_entities(mut pr: PlayRender, store: q1fs.ModelStore, brush
                 let bo = interp.origin_at(i)
                 let ba = interp.angles_at(i)
                 let t_br0 = std.perf.now_ns()
+                // R17: doors/platforms can slide coplanar with a world face
+                // (e1m2's exit door vs the brick wall); bias the brush toward
+                // the eye so it wins the tie deterministically instead of
+                // z-fighting (see brush_depth_bias_begin).
+                brush_depth_bias_begin()
                 Gl.push_matrix()
                 Gl.translatef(bo[0], bo[1], bo[2])
                 Gl.rotatef(ba[1], 0.0, 0.0, 1.0)
@@ -732,6 +737,7 @@ priv fn draw_snapshot_entities(mut pr: PlayRender, store: q1fs.ModelStore, brush
                     draw_lit_mesh(brush_meshes[sm][bi].texture, brush_meshes[sm][bi].lightmap, brush_meshes[sm][bi].mesh.view_of())
                 }
                 Gl.pop_matrix()
+                brush_depth_bias_end()
                 tm.brush += std.perf.now_ns() - t_br0
                 pr.entity_brush += 1
             }
@@ -747,6 +753,7 @@ priv fn draw_snapshot_entities(mut pr: PlayRender, store: q1fs.ModelStore, brush
                 if cached is .Some(k) {
                     let count = pr.bsp_lit[k].len()
                     if count > 0 {
+                        brush_depth_bias_begin()
                         Gl.push_matrix()
                         Gl.translatef(o[0], o[1], o[2])
                         Gl.rotatef(ang[1], 0.0, 0.0, 1.0)
@@ -754,6 +761,7 @@ priv fn draw_snapshot_entities(mut pr: PlayRender, store: q1fs.ModelStore, brush
                         Gl.rotatef(ang[2], 1.0, 0.0, 0.0)
                         draw_lit_batches(pr.bsp_lit[k].view_of(), view_frustum(camera, aspect), false)
                         Gl.pop_matrix()
+                        brush_depth_bias_end()
                     }
                     pr.entity_bsp += 1
                 } else {
