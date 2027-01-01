@@ -34,7 +34,7 @@ included or downloaded; you point it at a copy of the game you own.
 | `q1fs/` (`q1fs`) | Data + geometry library: PAK/FS, BSP29 + hulls, WAD/MDL/SPR, palette, world/submodel batches, lightmaps + mips, sky/turb classification, `ModelStore` incl. standalone BSP pickup models, collision + player-move primitives, `R_LightPoint` sampling |
 | `qc/` (`q1qc`) | QuakeC VM: `progs.dat` loader, all 66 opcodes, edict/global arenas, builtin table, `HostOps` trait host boundary (callbacks receive `mut Vm`, re-entrant `execute`) |
 | `game/` (`bqgame`) | Server: entity spawn from BSP entities, `SV_ClientThink`/`SV_Physics`, touch/think/pusher/toss/step, entity AABB clipping + hitscan/damage, movers, save/load, changelevel parms, snapshot, console commands |
-| `engine/` (`bqengine`) | SDL2 + OpenGL binary: input, world/brush/alias/sprite/viewmodel renderer, per-pixel lightmaps + 64 lightstyles, dlights + flashblend, sqrt-free fixed-function GL, HUD, messages, menus, console, debug overlay, F12 screenshots, audio mixer |
+| `engine/` (`bqengine`) | SDL2 + OpenGL binary: input, world/brush/alias/sprite/viewmodel renderer, per-pixel lightmaps + 64 lightstyles, dlights + occlusion + flashblend, anisotropic filtering, sqrt-free fixed-function GL, HUD, messages, menus, console, debug overlay, F12 screenshots, audio mixer |
 
 About 41k lines of Blood (including tests) across 231 tests; `blood check` and `blood lint` are clean.
 
@@ -121,13 +121,16 @@ The target is behavioural parity with id's GPL engine, not a reimagining.
 - Gameplay state: weapons/ammo/armor/items, pickups, powerup timers, `SetChangeParms` inventory
   carry across `changelevel` (e1m1→e1m2 verified with identical items/ammo/health/armor).
 - Rendering: per-pixel lightmaps (4,563 faces on e1m1, RGB atlas, multitexture), 64 animated
-  lightstyles (`R_AnimateLight`/`R_BuildLightMap`), mipmapped linearly-filtered textures,
-  GLQuake two-layer scrolling sky, turbulent liquids, entity + pickup lightmap sampling
-  (`R_LightPoint`/`R_LightPoint` clamps), dynamic lights (muzzle flash, explosions,
-  lava/teleport/lightning, `EF_BRIGHTLIGHT`/`EF_DIMLIGHT`, `gl_flashblend` halos), coloured dlight
-  tint on alias models/viewmodel, view bob + roll + punch, powerup/damage/bonus/contents screen
-  shifts (`V_CalcBlend`), 10 Hz animation-frame vertex blending and 10 Hz entity-origin
-  interpolation (keyed by edict id, snaps > 128 units).
+  lightstyles (`R_AnimateLight`/`R_BuildLightMap`), mipmapped linearly-filtered textures with
+  anisotropic filtering when the GL extension is present (up to 8×), GLQuake two-layer scrolling
+  sky, turbulent liquids, entity + pickup lightmap sampling (`R_LightPoint` clamps; pickup boxes
+  have their own lightmapped atlases), dynamic lights (muzzle flash, explosions,
+  lava/teleport/lightning, `EF_BRIGHTLIGHT`/`EF_DIMLIGHT`, `gl_flashblend` halos) with ray-traced
+  lightmap occlusion (world hull + brush entities, bilinear lattice masks cached per light) and
+  entity-origin occlusion for alias tint, coloured dlight tint on alias models/viewmodel, view bob
+  + roll + punch, powerup/damage/bonus/contents screen shifts (`V_CalcBlend`), 10 Hz
+  animation-frame vertex blending, and 10 Hz entity origin + angle interpolation for alias, sprite,
+  pickup and brush entities (keyed by edict id; snaps > 128 units / > 90°).
 - Front end: HUD sbar (face, health, armor, ammo, red low-ammo/health), crosshair, centerprint and
   sprint/bprint text, temp-entity particles/beams, SDL audio mixer (spatial falloff/pan, 24 voices,
   ambient loops), pause/main/skill/options menus with keyboard + mouse, save/load, screenshots,
