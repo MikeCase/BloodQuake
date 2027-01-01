@@ -109,6 +109,23 @@ pub struct OcclCache {
     pub samples: u64 = 0
     pub blocked: u64 = 0
     pub blocked_last: u64 = 0
+    /// R18 entity-box shadow overlay (occl_update_entities): per-face mask
+    /// parallel to `masks` (empty = no entity shadow), the faces whose mask
+    /// differs from the last lightmap fill (`emask_dirty` read by update_lit),
+    /// and the faces currently carrying a shadow. `entity_dirty` = any face
+    /// changed on the last occl_update_entities call.
+    pub emasks: Vec<Vec<u8>> = []
+    pub emask_dirty: Vec<u8> = []
+    pub dirty_faces: Vec<u32> = []
+    pub ebox_active_faces: Vec<u32> = []
+    pub work_mark: Vec<u8> = []
+    pub entity_dirty: bool = false
+    pub ebox_faces: u64 = 0
+    pub ebox_changed: u64 = 0
+    pub ebox_active: u64 = 0
+    pub ebox_ns: u64 = 0
+    pub ebox_max_ns: u64 = 0
+    pub ebox_last_ns: u64 = 0
 }
 
 pub fn OcclCache.new() -> OcclCache {
@@ -125,6 +142,13 @@ pub fn OcclCache.reset(mut c: OcclCache) {
     c.version = 0xFFFFFFFFFFFFFFFF
     c.nfaces = 0
     c.mask_faces = 0
+    c.emasks = []
+    c.emask_dirty = []
+    c.dirty_faces = []
+    c.ebox_active_faces = []
+    c.work_mark = []
+    c.entity_dirty = false
+    c.ebox_active = 0
 }
 
 /// Number of lattice nodes along an axis of `w` texels (1 for w <= 1).
@@ -356,6 +380,12 @@ pub fn occl_update(mut c: OcclCache, phys: q1fs.PhysWorld, lms: LightmapSet, dls
             c.lights[i].faces.clear()
         }
         c.masks = Vec.filled(nf, Vec.new<u8>())
+        c.emasks = Vec.filled(nf, Vec.new<u8>())
+        c.emask_dirty = Vec.filled(nf, 0u8)
+        c.work_mark = Vec.filled(nf, 0u8)
+        c.dirty_faces = []
+        c.ebox_active_faces = []
+        c.entity_dirty = false
         c.nfaces = nf
         c.version = 0xFFFFFFFFFFFFFFFF
     }
@@ -431,6 +461,7 @@ pub fn alias_dl_keep_mask(set: AliasDlights, keep: [bool; 4]) -> AliasDlights {
         out.col[n3 + 1] = set.col[k3 + 1]
         out.col[n3 + 2] = set.col[k3 + 2]
         out.rad[n] = set.rad[k]
+        out.key[n] = set.key[k]
         n += 1
     }
     out.count = n
@@ -452,6 +483,577 @@ pub fn alias_dl_occlude(set: AliasDlights, phys: q1fs.PhysWorld, origin: [f32; 3
         keep[k] = occl_ray_clear(phys, lo, origin)
     }
     alias_dl_keep_mask(set, keep)
+}
+
+//=============================================================================
+// R18 entity (monster/player) boxes: dlight shadows cast by models
+//=============================================================================
+
+/// One world-space entity AABB for dlight occlusion (built from the server's
+/// EntityBox list: origin + local mins/maxs; `id` is the edict number).
+@derive(Copy) pub struct OcclBox {
+    pub id: u32 = 0
+    pub bmin: [f32; 3] = [0.0, 0.0, 0.0]
+    pub bmax: [f32; 3] = [0.0, 0.0, 0.0]
+}
+
+/// Rebuild `out` from the game's solid entity boxes (`Server.entity_boxes`:
+/// SOLID_BBOX/SOLID_SLIDEBOX monsters, player, crates...), shifting each box
+/// by the render interpolation delta of the matching snapshot entity (rendered
+/// origin is the 10 Hz-interpolated one, so shadows track what is drawn).
+/// Reuses `out`'s allocation; no boxes when entities is empty.
+pub fn occl_boxes_fill(mut out: Vec<OcclBox>, boxes: [q1fs.EntityBox], entities: [RenderEntity], interp: InterpState) {
+    out.clear()
+    for bi in 0..boxes.len() {
+        let b = boxes[bi]
+        let id = b.id.to_u32()
+        let ox = b.origin[0]
+        let oy = b.origin[1]
+        let oz = b.origin[2]
+        for i in 0..entities.len() {
+            let re = entities[i]
+            if re.id == id {
+                let to = interp.origin_at(i)
+                ox = b.origin[0] + (to[0] - re.origin[0])
+                oy = b.origin[1] + (to[1] - re.origin[1])
+                oz = b.origin[2] + (to[2] - re.origin[2])
+                break
+            }
+        }
+        out.push(OcclBox {
+            id
+            bmin: [ox + b.mins[0], oy + b.mins[1], oz + b.mins[2]]
+            bmax: [ox + b.maxs[0], oy + b.maxs[1], oz + b.maxs[2]]
+        })
+    }
+}
+
+/// True when `pos` lies inside (or on) the AABB [bmin, bmax].
+pub fn occl_box_contains(pos: [f32; 3], bmin: [f32; 3], bmax: [f32; 3]) -> bool {
+    pos[0] >= bmin[0] && pos[0] <= bmax[0] && pos[1] >= bmin[1] && pos[1] <= bmax[1] && pos[2] >= bmin[2] && pos[2] <= bmax[2]
+}
+
+/// Sphere vs AABB (same test as dlights.blood dl_light_hits_box).
+pub fn occl_box_hits_sphere(center: [f32; 3], radius: f32, bmin: [f32; 3], bmax: [f32; 3]) -> bool {
+    if radius <= 0.0 {
+        return false
+    }
+    let cx = clamp_axis(center[0], bmin[0], bmax[0])
+    let cy = clamp_axis(center[1], bmin[1], bmax[1])
+    let cz = clamp_axis(center[2], bmin[2], bmax[2])
+    let dx = cx - center[0]
+    let dy = cy - center[1]
+    let dz = cz - center[2]
+    dx * dx + dy * dy + dz * dz <= radius * radius
+}
+
+/// Exact segment [light, pos] vs AABB slab test: true when the box is crossed
+/// for some t in [0, 1] (a light inside the box also returns true; callers
+/// skip boxes containing the light first).
+pub fn occl_box_blocks_segment(light: [f32; 3], pos: [f32; 3], bmin: [f32; 3], bmax: [f32; 3]) -> bool {
+    let t0: f32 = 0.0
+    let t1: f32 = 1.0
+    for axis in 0..3u64 {
+        let o = light[axis]
+        let d = pos[axis] - o
+        if std.f32.abs(d) < 0.0000001 {
+            if o < bmin[axis] || o > bmax[axis] {
+                return false
+            }
+        } else {
+            let inv = 1.0 / d
+            let a = (bmin[axis] - o) * inv
+            let b = (bmax[axis] - o) * inv
+            let lo = if a < b { a } else { b }
+            let hi = if a < b { b } else { a }
+            if lo > t0 {
+                t0 = lo
+            }
+            if hi < t1 {
+                t1 = hi
+            }
+            if t0 > t1 {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// True when any entity box blocks the segment light -> `pos`. Boxes belonging
+/// to the lit entity (`self_id`, 0 = none), to the light's owner
+/// (`owner_key`, Dlight.key, 0 = transient/no owner) or containing the light
+/// origin are skipped (no self-shadow, no light black-out from overlapping
+/// boxes).
+pub fn occl_box_segment_blocked(light: [f32; 3], pos: [f32; 3], boxes: [OcclBox], self_id: u32, owner_key: i32) -> bool {
+    for i in 0..boxes.len() {
+        let b = boxes[i]
+        if self_id != 0 && b.id == self_id {
+            continue
+        }
+        if owner_key > 0 && b.id == owner_key.to_u32() {
+            continue
+        }
+        if occl_box_contains(light, b.bmin, b.bmax) {
+            continue
+        }
+        if occl_box_blocks_segment(light, pos, b.bmin, b.bmax) {
+            return true
+        }
+    }
+    false
+}
+
+/// Pure half of the alias box occlusion: per light k of `set`, true when no
+/// entity box blocks the segment light -> `origin` (owner/self rules as in
+/// occl_box_segment_blocked: `self_id` excludes the lit entity's own box,
+/// each light's own owner key is excluded).
+pub fn alias_dl_box_keep(set: AliasDlights, origin: [f32; 3], boxes: [OcclBox], self_id: u32) -> [bool; 4] {
+    let keep: [bool; 4] = [false, false, false, false]
+    for k in 0..ALIAS_DL_MAX {
+        if k >= set.count {
+            continue
+        }
+        let k3 = k * 3
+        let lo = [set.org[k3], set.org[k3 + 1], set.org[k3 + 2]]
+        keep[k] = !occl_box_segment_blocked(lo, origin, boxes, self_id, set.key[k])
+    }
+    keep
+}
+
+/// Shadow the alias dlights for an entity at `origin` against the world hull
+/// AND the entity boxes: a light is dropped when the world blocks it
+/// (occl_ray_clear) or another entity's box lies between the light and the
+/// lit entity. `self_id` = the lit entity's edict id (its own box never
+/// blocks it; viewmodel passes 1 = player edict so the player's box is
+/// excluded). The light owner's own box is excluded per light.
+pub fn alias_dl_occlude_boxes(set: AliasDlights, phys: q1fs.PhysWorld, origin: [f32; 3], boxes: [OcclBox], self_id: u32) -> AliasDlights {
+    let keep: [bool; 4] = [false, false, false, false]
+    let bk = alias_dl_box_keep(set, origin, boxes, self_id)
+    for k in 0..ALIAS_DL_MAX {
+        if k >= set.count {
+            continue
+        }
+        let k3 = k * 3
+        let lo = [set.org[k3], set.org[k3 + 1], set.org[k3 + 2]]
+        keep[k] = bk[k] && occl_ray_clear(phys, lo, origin)
+    }
+    alias_dl_keep_mask(set, keep)
+}
+
+/// Apply one box's shadow to a face's per-texel visibility buffer (`w*h`
+/// bytes filled with 255 = visible; blocked texels get OCCL_VIS_OCCLUDED).
+/// The box shadow is computed exactly per face texel: project the 8 box
+/// corners from the light onto the face plane to get a tight texel-space
+/// rectangle (plus the box-vs-face-plane side prefilter), then slab-test the
+/// segment light -> texel position for each texel in that rectangle only.
+/// Owner/light-containing box skips are the caller's job.
+pub fn occl_apply_box_shadow(f: LmFace, light: [f32; 3], bmin: [f32; 3], bmax: [f32; 3], mut buf: Vec<u8>) {
+    let w = f.w.to_u64()
+    let h = f.h.to_u64()
+    if w == 0 || h == 0 || buf.len() < w * h {
+        return
+    }
+    let s = f.s_step
+    let t = f.t_step
+    let nx = s[1] * t[2] - s[2] * t[1]
+    let ny = s[2] * t[0] - s[0] * t[2]
+    let nz = s[0] * t[1] - s[1] * t[0]
+    let nl = std.f32.sqrt(nx * nx + ny * ny + nz * nz)
+    if nl < 0.000000001 {
+        return
+    }
+    let n = [nx / nl, ny / nl, nz / nl]
+    let ls = (light[0] - f.origin[0]) * n[0] + (light[1] - f.origin[1]) * n[1] + (light[2] - f.origin[2]) * n[2]
+    if std.f32.abs(ls) < 0.0001 {
+        return
+    }
+    // Orient the plane normal toward the light: ldist > 0.
+    let sgn = if ls < 0.0 { -1.0 } else { 1.0 }
+    let nnx = n[0] * sgn
+    let nny = n[1] * sgn
+    let nnz = n[2] * sgn
+    let ldist = std.f32.abs(ls)
+    // Box vs face-plane side prefilter: skip boxes entirely behind the face
+    // or entirely beyond the light.
+    let bcx = (bmin[0] + bmax[0]) * 0.5
+    let bcy = (bmin[1] + bmax[1]) * 0.5
+    let bcz = (bmin[2] + bmax[2]) * 0.5
+    let bhx = (bmax[0] - bmin[0]) * 0.5
+    let bhy = (bmax[1] - bmin[1]) * 0.5
+    let bhz = (bmax[2] - bmin[2]) * 0.5
+    let sc = (bcx - f.origin[0]) * nnx + (bcy - f.origin[1]) * nny + (bcz - f.origin[2]) * nnz
+    let ext = std.f32.abs(nnx) * bhx + std.f32.abs(nny) * bhy + std.f32.abs(nnz) * bhz
+    if sc + ext <= 0.0 || sc - ext >= ldist {
+        return
+    }
+    let ss2 = s[0] * s[0] + s[1] * s[1] + s[2] * s[2]
+    let tt2 = t[0] * t[0] + t[1] * t[1] + t[2] * t[2]
+    if ss2 < 0.000000001 || tt2 < 0.000000001 {
+        return
+    }
+    let inv_s2 = 1.0 / ss2
+    let inv_t2 = 1.0 / tt2
+    // Project the 8 corners along rays from the light onto the face plane.
+    let min_s: f32 = 1.0e30
+    let max_s: f32 = -1.0e30
+    let min_t: f32 = 1.0e30
+    let max_t: f32 = -1.0e30
+    let full = false
+    for ci in 0..8u64 {
+        let cx = if (ci & 1) != 0 { bmin[0] } else { bmax[0] }
+        let cy = if (ci & 2) != 0 { bmin[1] } else { bmax[1] }
+        let cz = if (ci & 4) != 0 { bmin[2] } else { bmax[2] }
+        let dx = cx - light[0]
+        let dy = cy - light[1]
+        let dz = cz - light[2]
+        let den = dx * nnx + dy * nny + dz * nnz
+        if std.f32.abs(den) < 0.00001 {
+            full = true
+        } else {
+            let tt = -ldist / den
+            let px = light[0] + dx * tt - f.origin[0]
+            let py = light[1] + dy * tt - f.origin[1]
+            let pz = light[2] + dz * tt - f.origin[2]
+            let sv = (px * s[0] + py * s[1] + pz * s[2]) * inv_s2
+            let tv = (px * t[0] + py * t[1] + pz * t[2]) * inv_t2
+            if sv < min_s {
+                min_s = sv
+            }
+            if sv > max_s {
+                max_s = sv
+            }
+            if tv < min_t {
+                min_t = tv
+            }
+            if tv > max_t {
+                max_t = tv
+            }
+        }
+    }
+    let x0: u64 = 0
+    let x1: u64 = w - 1
+    let y0: u64 = 0
+    let y1: u64 = h - 1
+    if !full {
+        let wf = (w - 1).to_f32()
+        let hf = (h - 1).to_f32()
+        if max_s < -1.0 || min_s > wf + 1.0 || max_t < -1.0 || min_t > hf + 1.0 {
+            return
+        }
+        let lo_s = min_s - 1.0
+        let hi_s = max_s + 1.0
+        let lo_t = min_t - 1.0
+        let hi_t = max_t + 1.0
+        x0 = if lo_s <= 0.0 { 0 } else if lo_s >= wf { w - 1 } else { lo_s.to_i64().to_u64() }
+        x1 = if hi_s <= 0.0 { 0 } else if hi_s >= wf { w - 1 } else { hi_s.to_i64().to_u64() }
+        y0 = if lo_t <= 0.0 { 0 } else if lo_t >= hf { h - 1 } else { lo_t.to_i64().to_u64() }
+        y1 = if hi_t <= 0.0 { 0 } else if hi_t >= hf { h - 1 } else { hi_t.to_i64().to_u64() }
+    }
+    for sy in y0..(y1 + 1) {
+        let syf = sy.to_f32()
+        for sx in x0..(x1 + 1) {
+            let sxf = sx.to_f32()
+            let pos = [
+                f.origin[0] + sxf * s[0] + syf * t[0],
+                f.origin[1] + sxf * s[1] + syf * t[1],
+                f.origin[2] + sxf * s[2] + syf * t[2],
+            ]
+            if occl_box_blocks_segment(light, pos, bmin, bmax) {
+                let idx = sy * w + sx
+                if buf[idx] > OCCL_VIS_OCCLUDED {
+                    buf[idx] = OCCL_VIS_OCCLUDED
+                }
+            }
+        }
+    }
+}
+
+/// Bring the per-face entity-box shadow overrides (`emasks`) up to date for
+/// the current live dlights and moving entity boxes. Works on top of the
+/// cached world per-light grids (OclLight.faces lists exactly the faces each
+/// light touches, so no full-map face scan is needed):
+///   - per live light, gather candidate boxes inside its sphere (owner skipped,
+///     boxes containing the light skipped);
+///   - work list = previous shadowed faces + the touched faces of lights with
+///     candidates; faces with no candidate light left are cleared;
+///   - per face / light / box, occl_apply_box_shadow updates a scratch 255
+///     mask only inside the box's projected texel rectangle;
+///   - faces whose mask bytes changed are flagged in `emask_dirty` (and listed
+///     in `dirty_faces`), `entity_dirty` is true, so `LightmapSet.update_lit`
+///     refills and sub-uploads only those faces. Everything else is untouched
+///     (a frame with no light/box overlap costs a handful of checks).
+/// Returns true when any face mask changed.
+pub fn occl_update_entities(mut c: OcclCache, lms: LightmapSet, dls: DlightState, now: f32, boxes: [OcclBox]) -> bool {
+    let t0 = std.perf.now_ns()
+    // Clear last call's dirty flags.
+    for di in 0..c.dirty_faces.len() {
+        let fi = c.dirty_faces[di].to_u64()
+        if fi < c.emask_dirty.len() {
+            c.emask_dirty[fi] = 0
+        }
+    }
+    c.dirty_faces.clear()
+    c.entity_dirty = false
+    let nf = lms.faces.len()
+    if c.emasks.len() != nf || c.emask_dirty.len() != nf || c.work_mark.len() != nf {
+        c.emasks = Vec.filled(nf, Vec.new<u8>())
+        c.emask_dirty = Vec.filled(nf, 0u8)
+        c.work_mark = Vec.filled(nf, 0u8)
+        c.ebox_active_faces = []
+    }
+    // Candidate boxes per live, gridded light.
+    let l_has: [bool; 32] = [false; 32]
+    let l_start: [u64; 32] = [0; 32]
+    let l_cnt: [u64; 32] = [0; 32]
+    let cand: Vec<u16> = Vec.with_capacity(64)
+    if boxes.len() > 0 {
+        for i in 0..DL_MAX {
+            let l = dls.lights[i]
+            if !(l.alive && l.die >= now && l.radius > 0.0) {
+                continue
+            }
+            if !c.lights[i].have {
+                continue
+            }
+            l_start[i] = cand.len()
+            let st = cand.len()
+            for bi in 0..boxes.len() {
+                let b = boxes[bi]
+                if l.key > 0 && b.id == l.key.to_u32() {
+                    continue
+                }
+                if occl_box_contains(l.origin, b.bmin, b.bmax) {
+                    continue
+                }
+                if !occl_box_hits_sphere(l.origin, l.radius, b.bmin, b.bmax) {
+                    continue
+                }
+                cand.push(bi.to_u16())
+            }
+            let n = cand.len() - st
+            l_cnt[i] = n
+            if n > 0 {
+                l_has[i] = true
+            }
+        }
+    }
+    // Work faces: previously shadowed faces + faces touched by lights with boxes.
+    let work: Vec<u32> = Vec.with_capacity(64)
+    for k in 0..c.ebox_active_faces.len() {
+        let fi = c.ebox_active_faces[k]
+        let fiu = fi.to_u64()
+        if fiu < nf && c.work_mark[fiu] == 0 {
+            c.work_mark[fiu] = 1
+            work.push(fi)
+        }
+    }
+    for i in 0..DL_MAX {
+        if !l_has[i] {
+            continue
+        }
+        let cl = c.lights[i]
+        for g in 0..cl.faces.len() {
+            let fi = cl.faces[g].face
+            let fiu = fi.to_u64()
+            if fiu < nf && c.work_mark[fiu] == 0 {
+                c.work_mark[fiu] = 1
+                work.push(fi)
+            }
+        }
+    }
+    let any_changed = false
+    let new_active: Vec<u32> = Vec.with_capacity(32)
+    let scratch: Vec<u8> = Vec.with_capacity(1024)
+    for wi in 0..work.len() {
+        let fi = work[wi].to_u64()
+        c.work_mark[fi] = 0
+        let f = lms.faces[fi]
+        let w = f.w.to_u64()
+        let h = f.h.to_u64()
+        let old_len = c.emasks[fi].len()
+        if w == 0 || h == 0 {
+            if old_len > 0 {
+                c.emasks[fi].clear()
+                c.emask_dirty[fi] = 1
+                c.dirty_faces.push(fi.to_u32())
+                any_changed = true
+                c.ebox_changed += 1
+            }
+            continue
+        }
+        let total = w * h
+        scratch.clear()
+        for _ in 0..total {
+            scratch.push(255u8)
+        }
+        for i in 0..DL_MAX {
+            if !l_has[i] {
+                continue
+            }
+            if ocl_find(c.lights[i], fi.to_u32()) == 0xFFFFFFFF {
+                continue
+            }
+            let l = dls.lights[i]
+            let st = l_start[i]
+            let cnt = l_cnt[i]
+            for ci in 0..cnt {
+                let bi = cand[st + ci].to_u64()
+                let b = boxes[bi]
+                occl_apply_box_shadow(f, l.origin, b.bmin, b.bmax, mut scratch)
+            }
+        }
+        c.ebox_faces += 1
+        let any_block = for k in 0..total {
+            if scratch[k] != 255 {
+                break true
+            }
+        } else {
+            false
+        }
+        if !any_block {
+            if old_len > 0 {
+                c.emasks[fi].clear()
+                c.emask_dirty[fi] = 1
+                c.dirty_faces.push(fi.to_u32())
+                any_changed = true
+                c.ebox_changed += 1
+            }
+            continue
+        }
+        new_active.push(fi.to_u32())
+        let differs = old_len != total
+        if !differs {
+            for k in 0..total {
+                if c.emasks[fi][k] != scratch[k] {
+                    differs = true
+                    break
+                }
+            }
+        }
+        if differs {
+            let v: Vec<u8> = Vec.with_capacity(total)
+            for k in 0..total {
+                v.push(scratch[k])
+            }
+            c.emasks[fi] = v
+            c.emask_dirty[fi] = 1
+            c.dirty_faces.push(fi.to_u32())
+            any_changed = true
+            c.ebox_changed += 1
+        }
+    }
+    c.ebox_active_faces = new_active
+    c.ebox_active = c.ebox_active_faces.len()
+    c.entity_dirty = any_changed
+    let dt = std.perf.now_ns() - t0
+    c.ebox_last_ns = dt
+    c.ebox_ns += dt
+    if dt > c.ebox_max_ns {
+        c.ebox_max_ns = dt
+    }
+    any_changed
+}
+
+test "occl_box_shadow_math" {
+    // Segment vs AABB: through the box, missing, behind the light/target.
+    let bmin: [f32; 3] = [40.0, 40.0, 40.0]
+    let bmax: [f32; 3] = [60.0, 60.0, 60.0]
+    assert occl_box_blocks_segment([0.0, 50.0, 50.0], [100.0, 50.0, 50.0], bmin, bmax)
+    assert occl_box_blocks_segment([50.0, 50.0, 0.0], [50.0, 50.0, 100.0], bmin, bmax)
+    assert !occl_box_blocks_segment([0.0, 0.0, 0.0], [100.0, 10.0, 10.0], bmin, bmax)
+    // Box behind the light or beyond the target: no block.
+    assert !occl_box_blocks_segment([80.0, 50.0, 50.0], [100.0, 50.0, 50.0], bmin, bmax)
+    assert !occl_box_blocks_segment([0.0, 50.0, 50.0], [30.0, 50.0, 50.0], bmin, bmax)
+    // Contains: inclusive.
+    assert occl_box_contains([50.0, 50.0, 50.0], bmin, bmax)
+    assert occl_box_contains([40.0, 60.0, 40.0], bmin, bmax)
+    assert !occl_box_contains([39.0, 50.0, 50.0], bmin, bmax)
+
+    // Entity box blocks: another monster's box between light and lit entity,
+    // self box excluded, owner box excluded, box containing the light skipped.
+    let boxes: [OcclBox; 4] = [
+        OcclBox { id: 10, bmin, bmax }, // another monster between light and target
+        OcclBox { id: 0, bmin: [-10.0, -10.0, -10.0], bmax: [10.0, 10.0, 10.0] }, // self box (entity 7)
+        OcclBox { id: 30, bmin: [30.0, 45.0, 45.0], bmax: [45.0, 55.0, 55.0] }, // light owner (key 30)
+        OcclBox { id: 40, bmin: [-20.0, 40.0, 40.0], bmax: [20.0, 60.0, 60.0] }, // contains light at (10,50,50)
+    ]
+    let set = AliasDlights {
+        count: 3
+        org: [10.0, 50.0, 50.0, 10.0, 50.0, 50.0, 10.0, 50.0, 50.0, 0.0, 0.0, 0.0]
+        col: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0]
+        rad: [200.0, 200.0, 200.0, 0.0]
+        key: [0, 0, 30, 0]
+    }
+    let origin: [f32; 3] = [90.0, 50.0, 50.0]
+    // Light 0 (key 0): blocked by box 10 (owner box 30 also lies on the ray and
+    // box 40 contains the light origin -> skipped).
+    let k0 = alias_dl_box_keep(set, origin, boxes, 0)
+    assert !k0[0] && !k0[1]
+    // Ox: if the blocking box 10 is the lit entity's own box, it is skipped.
+    let set_self = AliasDlights { count: 1, org: [10.0, 50.0, 50.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], col: [1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], rad: [200.0, 0.0, 0.0, 0.0] }
+    let boxes_self: [OcclBox; 1] = [OcclBox { id: 7, bmin, bmax }]
+    assert alias_dl_box_keep(set_self, origin, boxes_self, 7)[0]
+    assert !alias_dl_box_keep(set_self, origin, boxes_self, 0)[0]
+    // Owner key 30 skips box 30: with box 10 removed the ray is clear.
+    let boxes_owner: [OcclBox; 2] = [boxes[2], boxes[3]]
+    let set_owner = AliasDlights { count: 1, org: [10.0, 50.0, 50.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], col: [1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], rad: [200.0, 0.0, 0.0, 0.0], key: [30, 0, 0, 0] }
+    assert alias_dl_box_keep(set_owner, origin, boxes_owner, 0)[0]
+    let set_owner2 = AliasDlights { count: 1, org: [10.0, 50.0, 50.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], col: [1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], rad: [200.0, 0.0, 0.0, 0.0] }
+    assert !alias_dl_box_keep(set_owner2, origin, boxes_owner, 0)[0]
+
+    // Face box shadow: 8x8 texels on the z=0 plane, 16 units per texel.
+    let f = LmFace { atlas: 0, x: 0, y: 0, w: 8, h: 8, styles: [0, 255, 255, 255], num_styles: 1, samples: [], origin: [0.0, 0.0, 0.0], s_step: [16.0, 0.0, 0.0], t_step: [0.0, 16.0, 0.0], lit: false, ao: [] }
+    let light: [f32; 3] = [64.0, 64.0, 64.0]
+    // A 16-unit cube between the light and the face centre shadows the middle
+    // texel(s) and leaves the far corners lit.
+    let buf: Vec<u8> = Vec.with_capacity(64)
+    for _ in 0..64 {
+        buf.push(255u8)
+    }
+    occl_apply_box_shadow(f, light, [56.0, 56.0, 24.0], [72.0, 72.0, 40.0], mut buf)
+    assert buf[4 * 8 + 4] == OCCL_VIS_OCCLUDED
+    assert buf[0] == 255 && buf[63] == 255
+    // Box behind the face (z < 0) blocks nothing.
+    let buf2: Vec<u8> = Vec.with_capacity(64)
+    for _ in 0..64 {
+        buf2.push(255u8)
+    }
+    occl_apply_box_shadow(f, light, [56.0, 56.0, -40.0], [72.0, 72.0, -24.0], mut buf2)
+    assert buf2[4 * 8 + 4] == 255 && buf2[0] == 255
+    // Box beyond the light (z > light z) blocks nothing.
+    let buf3: Vec<u8> = Vec.with_capacity(64)
+    for _ in 0..64 {
+        buf3.push(255u8)
+    }
+    occl_apply_box_shadow(f, light, [56.0, 56.0, 96.0], [72.0, 72.0, 112.0], mut buf3)
+    assert buf3[4 * 8 + 4] == 255 && buf3[0] == 255
+    // Box off to the side of the face blocks nothing.
+    let buf4: Vec<u8> = Vec.with_capacity(64)
+    for _ in 0..64 {
+        buf4.push(255u8)
+    }
+    occl_apply_box_shadow(f, light, [300.0, 300.0, 24.0], [320.0, 320.0, 40.0], mut buf4)
+    assert buf4[4 * 8 + 4] == 255
+
+    // EntityBox -> OcclBox: world AABB = origin + local mins/maxs, shifted by
+    // the render interpolation delta of the matching snapshot entity.
+    let eb = q1fs.EntityBox { id: 7, solid: 3, flags: 0, owner: 0, origin: [30.0, 20.0, 30.0], mins: [-5.0, -5.0, -10.0], maxs: [5.0, 5.0, 10.0] }
+    let ebs: [q1fs.EntityBox; 1] = [eb]
+    let out: Vec<OcclBox> = Vec.with_capacity(8)
+    let ents: Vec<RenderEntity> = [RenderEntity { id: 7, model: 1, origin: [10.0, 20.0, 30.0], angles: [0.0, 0.0, 0.0], frame: 0, skin: 0, effects: 0 }]
+    let interp = InterpState.new()
+    interp.advance(ents.view_of(), 0.016)
+    occl_boxes_fill(mut out, ebs, [], interp)
+    assert out.len() == 1 && out[0].id == 7
+    assert out[0].bmin[0] == 25.0 && out[0].bmin[1] == 15.0 && out[0].bmin[2] == 20.0
+    assert out[0].bmax[0] == 35.0 && out[0].bmax[1] == 25.0 && out[0].bmax[2] == 40.0
+    // Entity moves 10 -> 30 in the snapshot (0.05 s = half the 0.1 s blend):
+    // rendered origin 20, so the box shifts -10 from its server origin (30) -> 20.
+    let ents2: Vec<RenderEntity> = [RenderEntity { id: 7, model: 1, origin: [30.0, 20.0, 30.0], angles: [0.0, 0.0, 0.0], frame: 0, skin: 0, effects: 0 }]
+    interp.advance(ents2.view_of(), 0.05)
+    occl_boxes_fill(mut out, ebs, ents2.view_of(), interp)
+    assert out[0].bmin[0] > 14.99 && out[0].bmin[0] < 15.01
 }
 
 test "occl_lattice_math" {

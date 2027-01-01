@@ -2022,3 +2022,140 @@ Run `blood check` and `blood test` after edits (both auto-sync disk).
   screen at the spawn view under fixed-dt (f30 vs f90 pixel-identical even though style values
   differ), so prove AO-on-style-rebuild with the pure `ao_lightmap_multiply_and_dlight_add` test
   (fill at 264, change style to 550, fill, check AO scaled again; dlight add not scaled).
+## Scars (blood 0.0.30, R18b: per-pixel alias lighting shader + entity-box dlight shadows)
+
+- FILES: `alias_shader.blood` (new: `ALIAS_VS`/`ALIAS_FS` CStr GLSL 1.20 constants, `AliasShader`,
+  `alias_shader_init`/`alias_shader_free`/`alias_shader_off`, `alias_text`, `draw_alias_shaded`,
+  pure mirrors `alias_shade_vec_model`/`alias_shadevec_world`/`alias_base_light`/
+  `alias_dlight_pixel_rgb`, test `alias_shader_math`); `render.blood` (`Gl.normal_pointer` =
+  glNormalPointer, GL 1.1, no Windows shim needed); `entity_models.blood`
+  (`mdl_mesh_blend_dl_normals_into`, test `alias_normals_builder`; the fixed-function
+  `mdl_mesh_blend_dl_into` body is UNTOUCHED); `dlights.blood` (`AliasDlights.key[4]` =
+  light owner keys); `occlusion.blood` (`OcclBox`, `occl_boxes_fill`, `occl_box_contains`/
+  `occl_box_hits_sphere`/`occl_box_blocks_segment`/`occl_box_segment_blocked`,
+  `alias_dl_box_keep`, `alias_dl_occlude_boxes`, `occl_apply_box_shadow`,
+  `occl_update_entities`, OcclCache emasks/dirty/entity counters, test `occl_box_shadow_math`);
+  `lightmap.blood` (lm_eval_face multiplies the dlight add by min(world mask, entity mask)/255;
+  lm_update_faces refills `emask_dirty` faces; update_lit treats `occ.entity_dirty` as dirty);
+  `play.blood` (alias_shader init/log/free, eboxes fill per frame after interp.advance,
+  occl_update_entities, shader vs fixed alias/viewmodel paths, alias dlight occlusion with
+  boxes, viewmodel occlusion, `occl:` summary fields `entity_active/faces/refills/ms/max_ms`);
+  `world_scene.blood` (`DrawBatch.normals/shadevec/shade_norm`, free-fly alias batches build
+  normals); `window.blood` (`Options.no_alias_shader`, `--no-alias-shader`, USAGE, option test,
+  free-fly init/log/draw/free).
+- SHADER (GLSL 1.20, compatibility built-ins; no new GL 2.0 entry points, no $ in GLSL):
+  - VS: `v_wpos = gl_Vertex.xyz; v_wnrm = gl_Normal; gl_TexCoord[0] = gl_MultiTexCoord0;
+    gl_Position = gl_ModelViewProjectionMatrix * gl_Vertex;` — geometry positions are already
+    world-space (view matrix is the modelview), normals come from the GL 1.1 `glNormalPointer`
+    array (ALIAS_GL_NORMAL_ARRAY 0x8075, stride 12) enabled around the alias draw only.
+  - Normals: MDL has no geometric normals; we use the lightnormalindex anorm vectors rotated by
+    the entity R = Rz(yaw)Ry(-pitch)Rx(roll) (same rot_vec_sc as per-vertex dlights), stored in a
+    parallel `Vec<f32>` normal buffer (3/vertex) by `mdl_mesh_blend_dl_normals_into`; the shader
+    interpolates + normalizes => smooth per-pixel base shading and close to old brightness.
+  - FS: `N = normalize(v_wnrm); base = clamp(clamp(1 + dot(N, shadevec), 0, 2) * shade_norm, 0, 1)`
+    (== alias_vertex_light at a vertex), then up to 4 per-pixel dlights using the exact
+    `alias_dlight_rgb` formula (`L=org-P; d2=dot(L,L); if d2>=r^2||d2<=1e-6 skip; ndl=dot(N,L)/d;
+    if ndl<=0 skip; add += col*(ndl*(1-d/r))`), `light = clamp(base+add,0,1)`,
+    `gl_FragColor = vec4(texture2D(tex, uv).rgb * light, 1)`. `shadevec` uniform =
+    `alias_shadevec_world(angles)` = R * normalize(cos(-yaw), sin(-yaw), 1) so
+    dot(N_world, shadevec) == dot(anorm, shadevec_model); `shade_norm` = shadelight/200 from
+    lighting.blood (viewmodel keeps its min-24/ambient clamps via alias_light(..., true)).
+  - Uniforms are 15 NAMED scalars/vec3s (`tex`, `shadevec`, `shade_norm`, `dl_count`, `dl_org0..3`,
+    `dl_col0..3`, `dl_rad0..3`) set with existing glUniform1f/1i/3f; `tex` unit 0 set once at
+    init. Texture = the same palette-expanded skin texture `alias_tex` binds (skin/fullbright
+    state unchanged). Draw helper binds program/texture/arrays (vertex, texcoord, normal),
+    draws, disables arrays and `use_program(0)`; post-alias passes (sprites, translucent liquid,
+    fx/halos, HUD/menus) unaffected (glGetError 0).
+  - Lights in the shader = the per-entity set AFTER `dl_alias_set` + `alias_dl_occlude_boxes`
+    (nearest <=4 lights the entity can actually see; occluded ones do not contribute), so
+    per-entity visibility gates which lights hit a model while falloff is per pixel.
+  - `--no-alias-shader` = legacy lighting: fixed-function per-vertex alias path AND pre-R18
+    occlusion (no entity boxes anywhere, no viewmodel occlusion), so output is byte-identical
+    to 77f0ca2. Automatic fallback (compile/link/uniform/GL error, no GLSL -> glCreateShader 0)
+    logs `alias lighting: fixed-function (fallback: <reason>)` and keeps entity shadows on.
+    Log line is `alias lighting: shader (glsl 1.20)` or the fallback, printed at startup in
+    both run_play and free-fly. Compile-failure path exercised with a broken ALIAS_FS
+    (`fragment compile: 0:38(2): error: ...`, glGetError 0).
+- ENTITY SHADOWS (default on; `--no-alias-shader` restores the exact legacy path):
+  - Boxes come from `game.srv.entity_boxes` (SOLID_BBOX/SOLID_SLIDEBOX monsters/player/crates,
+    ~45 on e1m1) converted by `occl_boxes_fill` (world AABB = origin+mins/maxs) and shifted by
+    the render interpolation delta of the matching snapshot RenderEntity id so shadows track
+    the drawn (10 Hz-interpolated) origins.
+  - World/brush/pickup lightmap dlights: per-light world grids (R12, unchanged) + a separate
+    per-face entity overlay `OcclCache.emasks[fi]` (w*h bytes, empty = no shadow). Per frame
+    `occl_update_entities` gathers candidate boxes per live gridded light (skip owner key ==
+    box.id, skip box containing light origin, skip box outside light sphere), walks the faces
+    in that light's cached `OclLight.faces` plus faces shadowed last frame, and for each
+    (face, light, box) calls `occl_apply_box_shadow`: orient face plane normal toward light,
+    side-prefilter box (behind face / beyond light), project the 8 box corners onto the face
+    plane to get a tight texel rect (+1 texel margin, full face only if a corner is parallel),
+    then exact segment-vs-AABB slab test per texel in that rect only (OCCL_VIS_OCCLUDED = the
+    existing 12% soft remnant). Face mask = any box blocked; mask bytes compared with last
+    frame; changed faces flagged `emask_dirty` and listed, `occ.entity_dirty` true ->
+    `update_lit` refills/sub-uploads only those faces (combined with world mask by min in
+    lm_eval_face). Faces with no shadow left are cleared and refilled. Pickup BSP LightmapSets
+    don't get entity shadows (world only). Halos/flashblend unchanged.
+  - Cost: no full-map face scan (uses cached per-light face lists); work is O(lights * boxes *
+    touched faces * 8 projections) + per-texel slab only inside projected rects. Measured GPU
+    (RTX 4060, novsync): e1m2 monsters+fire 320 frames entity_ms total 1.0 ms (0.08 ms max
+    call); worst-case moving --debug-dlight e1m2 walk entity_ms 18.2 ms total over 320 frames
+    (~57 us/frame avg, 0.10 ms max) vs world occl total 586 ms; monsters idle with a steady
+    light only recompute when boxes/light move. In the common no-dlight frame it's a few
+    checks (0.00 ms).
+  - Alias/viewmodel dlights: `alias_dl_occlude_boxes(set, phys, origin, boxes, self_id)` keeps
+    a light only if the world ray is clear AND no box blocks light->origin (`occl_box_segment_
+    blocked`: skips the lit entity's own box `self_id`, the light owner's box via
+    `AliasDlights.key`, and any box containing the light origin). Entities pass their RenderEntity
+    id; the viewmodel now also occludes from the eye origin with self_id = 1 (player edict) and
+    is excluded from its own box; player muzzle flash key 0/owner rules keep self-shadowing off.
+  - Owner conventions: light owner box skipped for that light; boxes containing/overlapping the
+    light origin skipped (light overlapping a monster does not black out); self box never blocks
+    the entity being lit.
+- TESTS: `alias_shader_math` (base formula == alias_vertex_light over normals/yaws/pitch/roll/
+  shade_norm; per-pixel dlight == alias_dlight_rgb incl. degenerate/back/outside/multi-light;
+  fallback text), `alias_normals_builder` (normals match alias_normal_world + unit length, mesh
+  byte-identical to mdl_mesh/blend, fixed builder == mdl_mesh_dl), `occl_box_shadow_math`
+  (segment slab, self/owner/contains rules, alias_dl_box_keep, face box shadow rect: blocked
+  centre, behind face/beyond light/off-side none, EntityBox->OcclBox + interp delta), plus
+  `--no-alias-shader` option test. Gates: blood check ok, blood lint 0, blood test 253/253
+  (engine + q1fs + game), engine blood build ok, `clang --target=x86_64-pc-windows-msvc
+  -fsyntax-only -Wall -Wextra -Werror gl_loader_win.c` clean (file untouched; glNormalPointer is
+  GL 1.1, exported by opengl32/libGL).
+- VERIFICATION (Xvfb :99 llvmpipe + Omen DP-3 `--window-pos 3840,0` RTX 4060 novsync):
+  - A/B vs 77f0ca2 (worktree /tmp/opencode/bq_basewt): `--no-alias-shader` deterministic
+    captures are BYTE-IDENTICAL (md5 equal, 0 px) on e1m1 play walk+fire frames 60/90, e1m2 play
+    walk frame 60, e1m1 free-fly spawn 220,1520,-160,180. Shader-on differs only on alias
+    pixels (e1m1 play f60 3847 px >0 max 11; e1m2 6049 px max 16; free-fly 13142 px max 30).
+  - Screenshots `/tmp/opencode/bq_light_*`: e1m1 free-fly grunt+dog shader vs legacy + crop
+    (`bq_light_e1m1_freefly_{shader,legacy}.png`, `bq_light_e1m1_ff_crop.png`) — per-pixel smooth
+    vs per-vertex facets; e1m2 play grunt with debug dlight 150 (`bq_light_e1m2_dlight_*` +
+    `bq_light_dlight_crop.png`); monster shadow: e1m2 play walk=190 look 0,265, --debug-dlight
+    205: `bq_light_e1m2_shadow_{shader,legacy}.png` + `bq_light_shadow_crop.png` +
+    `bq_light_shadow_diff.png` (shadow wedge on platform floor + door frame left of the grunt,
+    6717 px >10 diff, max 30); muzzle flash/fire frames e1m2 (`bq_light_e1m2_fire_*`) and e1m1
+    play (`bq_light_e1m1_play_*`).
+  - Perf RTX novsync: e1m1 play walk+fire 320f 1024x768 new 1620 fps / 0.62 ms vs legacy
+    1785 / 0.56 (alias_cpu 285 vs 241 us, alias_gl 108 vs 71 us, frame +60 us); 1920x1080 e1m2
+    monsters+fire new 1638 fps / 0.61 ms vs legacy 1890 / 0.53 (alias_cpu 255 vs 208, alias_gl
+    101 vs 69). Off-screen free-fly e1m1 320f: new 2176 fps vs legacy 2206 vs base 2191 (no
+    regression). Legacy vs base e1m1 play: 1920-2017 fps vs 1910-2017 (alias_cpu 220 vs 212 us,
+    within run noise; fixed builder untouched). `--no-shader-liquid`, `--fx-demo`, `--debug-
+    dlight`, e1m1/e1m2 play fire all glGetError 0.
+- NOTES / CAVEATS: entity shadow is a per-face single visibility byte combined across lights by
+  min (same approximation as the world mask): a texel shadowed from light A is attenuated for
+  all lights on that face. Box shadow uses the full segment (no OCCL_BACKOFF) and no soft edge
+  beyond the lightmap's linear filter + 12% remnant, so shadows read as 1-2 texel soft smudges
+  (16-unit lightmap texels) — stronger with warm/closer lights. Viewmodel occlusion is new
+  behavior (GLQuake never shadowed the gun); it only drops lights blocked by world/boxes from
+  the eye. Free-fly has no entity boxes/dlights (static alias shader base lighting only;
+  normals prebuilt at load). `--no-alias-shader` intentionally disables entity shadows too so
+  it stays byte-identical to 77f0ca2; automatic shader fallback keeps them.
+- FRICTION: (1) glNormalPointer has NO size argument (GL_NORMAL_FLOAT_ARRAY is always 3) —
+  signature is (type, stride, pointer); passing 4 args shifted everything and threw
+  GL_INVALID_VALUE/ENUM (MESA_DEBUG=1 found it). (2) `let mut` is banned; `for..break true} else
+  {false}` is the searched-loop idiom. (3) Eval/play scripts: `--play-input walk` moves along the
+  view yaw, so changing `--play-look` changes where you end up (our e1m2 walk=190 / yaw 265 vs
+  270 lands at the same room spot; yaw 240 walks into a different room). Debug dlight = view
+  forward*DIST − 24z, so large DIST with downward pitch puts the light under the floor; pitch 0
+  keeps it at eye-24. (4) `--debug-dlight` re-places a keyed light each frame while the view
+  moves -> grid rebuilds every frame (expected debug cost); stationary view rebuilds once.

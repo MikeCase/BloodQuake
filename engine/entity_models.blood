@@ -795,6 +795,113 @@ pub fn mdl_mesh_blend_dl_into(mut mesh: Vec<f32>, mdl: q1fs.Mdl, prev_frame: i64
     }
 }
 
+/// R18: alias mesh + parallel world-space normal buffer for the per-pixel
+/// alias lighting shader (3 f32 per vertex: the rotated lightnormalindex anorm
+/// normal, computed with the same rot_vec_sc as the per-vertex dlight path).
+/// Same geometry/UV/shade math as `mdl_mesh_blend_dl_into` (no dlight set: the
+/// shader adds dlights per pixel); `mesh` is byte-identical to
+/// `mdl_mesh_blend_dl_into` with an empty AliasDlights. Kept separate so the
+/// fixed-function builder above stays untouched (no extra per-vertex branch).
+pub fn mdl_mesh_blend_dl_normals_into(mut mesh: Vec<f32>, mut normals: Vec<f32>, mdl: q1fs.Mdl, prev_frame: i64, cur_frame: i64, t: f32, origin: [f32; 3], angles: [f32; 3], shade_norm: f32) {
+    mesh.clear()
+    normals.clear()
+    let frame_count = q1fs.Mdl.frame_count(mdl)
+    let sw = mdl.skinwidth.to_f32()
+    let sh = mdl.skinheight.to_f32()
+    if frame_count == 0 || sw <= 0.0 || sh <= 0.0 {
+        return
+    }
+    let cur_idx: u64 = if cur_frame < 0 || cur_frame.to_u64() >= frame_count { 0 } else { cur_frame.to_u64() }
+    let prev_raw: u64 = if prev_frame < 0 || prev_frame.to_u64() >= frame_count { cur_idx } else { prev_frame.to_u64() }
+    let blend = std.f32.clamp(t, 0.0, 1.0)
+    let single = blend >= 0.999 || prev_raw == cur_idx
+    let prev_idx: u64 = if single { cur_idx } else { prev_raw }
+    let .Some(pose) = q1fs.Mdl.frame_vertices(mdl, cur_idx, 0) else {
+        return
+    }
+    let .Some(pose_prev) = q1fs.Mdl.frame_vertices(mdl, prev_idx, 0) else {
+        return
+    }
+    let numtris = q1fs.Mdl.triangle_count(mdl)
+    let numverts = q1fs.Mdl.vertex_count(mdl)
+    if mdl.triangles.len() < numtris {
+        return
+    }
+    let sx = mdl.scale[0]
+    let sy = mdl.scale[1]
+    let sz = mdl.scale[2]
+    let ox = mdl.scale_origin[0]
+    let oy = mdl.scale_origin[1]
+    let oz = mdl.scale_origin[2]
+    let yaw_deg = angles[1]
+    let (pitch_s, pitch_c) = std.f32.sin_cos(-angles[0] * DEG_TO_RAD)
+    let (yaw_s, yaw_c) = std.f32.sin_cos(angles[1] * DEG_TO_RAD)
+    let (roll_s, roll_c) = std.f32.sin_cos(angles[2] * DEG_TO_RAD)
+    let (sh_s, sh_c) = std.f32.sin_cos(-yaw_deg * DEG_TO_RAD)
+    let sh_inv = 1.0 / std.f32.pow(sh_c * sh_c + sh_s * sh_s + 1.0, 0.5)
+    let shade_tab: [f32; 162] = [0.0; 162]
+    for li in 0..NUM_NORMALS {
+        let dot = ANORMS[li * 3] * sh_c * sh_inv + ANORMS[li * 3 + 1] * sh_s * sh_inv + ANORMS[li * 3 + 2] * 1.0 * sh_inv
+        shade_tab[li] = std.f32.clamp(std.f32.clamp(1.0 + dot, 0.0, 2.0) * shade_norm, 0.0, 1.0)
+    }
+    let t_i: u64 = 0
+    while t_i < numtris {
+        let tri = mdl.triangles[t_i]
+        let facesfront = tri.facesfront != 0
+        let c: u64 = 0
+        while c < 3 {
+            let vi_raw = tri.vertindex[c]
+            let vi: u64 = if vi_raw < 0 || vi_raw.to_u64() >= numverts || vi_raw.to_u64() >= pose.len() {
+                0
+            } else {
+                vi_raw.to_u64()
+            }
+            let st = mdl.stverts[vi]
+            let s0 = st.s.to_f32()
+            let s = if !facesfront && st.onseam != 0 { s0 + sw * 0.5 } else { s0 }
+            let u = (s + 0.5) / sw
+            let v = (st.t.to_f32() + 0.5) / sh
+            let tv1 = pose[vi]
+            let pos: [f32; 3] = if single {
+                [tv1.v[0].to_f32() * sx + ox, tv1.v[1].to_f32() * sy + oy, tv1.v[2].to_f32() * sz + oz]
+            } else {
+                let tv0 = if vi < pose_prev.len() { pose_prev[vi] } else { tv1 }
+                let x0 = tv0.v[0].to_f32()
+                let y0 = tv0.v[1].to_f32()
+                let z0 = tv0.v[2].to_f32()
+                let x1 = tv1.v[0].to_f32()
+                let y1 = tv1.v[1].to_f32()
+                let z1 = tv1.v[2].to_f32()
+                [
+                    (x0 + (x1 - x0) * blend) * sx + ox,
+                    (y0 + (y1 - y0) * blend) * sy + oy,
+                    (z0 + (z1 - z0) * blend) * sz + oz,
+                ]
+            }
+            let y1 = pos[1] * roll_c - pos[2] * roll_s
+            let z1 = pos[1] * roll_s + pos[2] * roll_c
+            let x2 = pos[0] * pitch_c + z1 * pitch_s
+            let z2 = -pos[0] * pitch_s + z1 * pitch_c
+            let rx = x2 * yaw_c - y1 * yaw_s
+            let ry = x2 * yaw_s + y1 * yaw_c
+            let rz = z2
+            let lni = pose[vi].lightnormalindex
+            let lni_idx: u64 = if lni.to_u64() >= NUM_NORMALS { 0 } else { lni.to_u64() }
+            let shade = shade_tab[lni_idx]
+            let wx = rx + origin[0]
+            let wy = ry + origin[1]
+            let wz = rz + origin[2]
+            let (mnx, mny, mnz) = rot_vec_sc(roll_s, roll_c, pitch_s, pitch_c, yaw_s, yaw_c, ANORMS[lni_idx * 3], ANORMS[lni_idx * 3 + 1], ANORMS[lni_idx * 3 + 2])
+            push_vertex(mut mesh, wx, wy, wz, u, v, shade, shade, shade)
+            normals.push(mnx)
+            normals.push(mny)
+            normals.push(mnz)
+            c += 1
+        }
+        t_i += 1
+    }
+}
+
 /// True when two alias dlight sets are identical (count + all org/col/rad
 /// floats) — the mesh cache key for the per-vertex dlight colour (R13).
 pub fn alias_dl_eq(a: AliasDlights, b: AliasDlights) -> bool {
@@ -1248,6 +1355,55 @@ test "alias_dlight_rgb_math" {
     let hot = AliasDlights { count: 1, org: [0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], col: [1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], rad: [100.0, 0.0, 0.0, 0.0] }
     let hl = mdl_mesh_dl(mdl, 0, origin, angles, 0.96, hot)
     assert hl[5] == 1.0 && hl[6] == 1.0 && hl[7] == 1.0
+}
+
+test "alias_normals_builder" {
+    // R18: mdl_mesh_blend_dl_normals_into fills the parallel world-normal
+    // buffer (rotated anorm lightnormalindex normals) for the per-pixel alias
+    // shader while producing the exact same interleaved mesh as mdl_mesh.
+    let mdl = anim_test_mdl()
+    let origin: [f32; 3] = [10.0, 20.0, 30.0]
+    let mesh: Vec<f32> = Vec.with_capacity(128)
+    let norms: Vec<f32> = Vec.with_capacity(64)
+    mdl_mesh_blend_dl_normals_into(mut mesh, mut norms, mdl, 0, 0, 1.0, origin, [0.0, 90.0, 0.0], 0.46)
+    assert mesh.len() == 3 * VERTEX_FLOATS && norms.len() == 9
+    // Mesh is byte-identical to the fixed-path builder (no dlight set).
+    let refm = mdl_mesh(mdl, 0, origin, [0.0, 90.0, 0.0], 0.46)
+    for i in 0..refm.len() {
+        assert mesh[i] == refm[i]
+    }
+    // Normal 5 is +Z: yaw 90 leaves it +Z; every vertex unit length.
+    for v in 0..3u64 {
+        let nx = norms[v * 3]
+        let ny = norms[v * 3 + 1]
+        let nz = norms[v * 3 + 2]
+        assert near(nx, 0.0) && near(ny, 0.0) && near(nz, 1.0)
+        let l = std.f32.sqrt(nx * nx + ny * ny + nz * nz)
+        assert near(l, 1.0)
+    }
+    // With pitch and roll the buffer matches alias_normal_world exactly; the
+    // blend path (t = 0.5) also matches a plain blend mesh.
+    let ang: [f32; 3] = [30.0, 90.0, 15.0]
+    mdl_mesh_blend_dl_normals_into(mut mesh, mut norms, mdl, 0, 1, 0.5, origin, ang, 0.46)
+    assert norms.len() == 9 && mesh.len() == 3 * VERTEX_FLOATS
+    let want = alias_normal_world(5, ang)
+    for v in 0..3u64 {
+        assert near(norms[v * 3], want[0]) && near(norms[v * 3 + 1], want[1]) && near(norms[v * 3 + 2], want[2])
+    }
+    let refb = mdl_mesh_blend(mdl, 0, 1, 0.5, origin, ang, 0.46)
+    for i in 0..refb.len() {
+        assert mesh[i] == refb[i]
+    }
+    // The fixed-function builder is untouched: with a dlight set and
+    // write-free path it still matches mdl_mesh_dl exactly.
+    let dl = AliasDlights { count: 1, org: [5.0, 5.0, 50.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], col: [0.25, 0.55, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], rad: [100.0, 0.0, 0.0, 0.0] }
+    let mesh_dl: Vec<f32> = Vec.with_capacity(128)
+    mdl_mesh_blend_dl_into(mut mesh_dl, mdl, 0, 0, 1.0, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 0.2, dl)
+    let ref_dl = mdl_mesh_dl(mdl, 0, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 0.2, dl)
+    assert mesh_dl.len() == ref_dl.len()
+    for i in 0..ref_dl.len() {
+        assert mesh_dl[i] == ref_dl[i]
+    }
 }
 
 test "alias_shade_lut_exact" {

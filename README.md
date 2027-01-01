@@ -37,9 +37,9 @@ and the QuakeC VM doesn't know anything about Quake.
 | `q1fs/` (`q1fs`) | Data and geometry: PAK/FS, BSP29 + hulls, WAD/MDL/SPR, palette, world/submodel batches, lightmaps + mips, sky/turb classification, `ModelStore` (including standalone BSP pickup models), collision and player-move primitives, `R_LightPoint` sampling |
 | `qc/` (`q1qc`) | QuakeC VM: `progs.dat` loader, all 66 opcodes, edict/global arenas, builtin table, `HostOps` host trait (callbacks get `mut Vm`, `execute` is re-entrant) |
 | `game/` (`bqgame`) | Server: entity spawn from BSP entities, `SV_ClientThink`/`SV_Physics`, touch/think/pusher/toss/step, entity AABB clipping + hitscan/damage, movers, save/load, changelevel parms, snapshot, console commands |
-| `engine/` (`bqengine`) | SDL2 + OpenGL binary: input, world/brush/alias/sprite/viewmodel renderer, per-pixel lightmaps + 64 lightstyles, dlights + occlusion + flashblend, anisotropic filtering, fixed-function GL + a GLSL 1.20 liquid shader, HUD, messages, menus, console, debug overlay, F12 screenshots, audio mixer |
+| `engine/` (`bqengine`) | SDL2 + OpenGL binary: input, world/brush/alias/sprite/viewmodel renderer, per-pixel lightmaps + 64 lightstyles, dlights + occlusion + flashblend + entity-cast dlight shadows, anisotropic filtering, fixed-function GL + GLSL 1.20 liquid and per-pixel alias-lighting shaders (both with fixed-function fallback), HUD, messages, menus, console, debug overlay, F12 screenshots, audio mixer |
 
-About 46k lines of Blood including tests, 255 tests, `blood check` and `blood lint` clean.
+About 48k lines of Blood including tests, 258 tests, `blood check` and `blood lint` clean.
 
 ## Build and run
 
@@ -77,7 +77,7 @@ invert and VSync go in `bloodquake.cfg` or on the command line (`--fullscreen`, 
 
 There are flags for scripted checks and debugging: `--play-input "walk=N,jump=N,fire=N,strafe=N"`,
 `--console-cmd "..."`, `--screenshot-at N`, `--fx-demo`, `--debug-dlight`, `--debug-flashes`,
-`--debug-powerups`, `--mute`, `--no-flashblend`, `--no-ao`, `--freefly`, `--map e1mN`. `--help` lists the rest.
+`--debug-powerups`, `--mute`, `--no-flashblend`, `--no-ao`, `--no-alias-shader` (legacy per-vertex alias lighting + pre-shadow occlusion, byte-identical to the old path), `--freefly`, `--map e1mN`. `--help` lists the rest.
 `--freefly` is the old noclip world viewer.
 
 ### Windows (experimental)
@@ -139,8 +139,11 @@ The goal is to behave like id's GPL engine, not to reinvent it.
   (`R_LightPoint` clamps; pickup boxes
   get their own lightmapped atlases), dynamic lights (muzzle flash, explosions,
   lava/teleport/lightning, `EF_BRIGHTLIGHT`/`EF_DIMLIGHT`, `gl_flashblend` halos) with ray-traced
-  lightmap occlusion (world hull + brush entities, bilinear lattice masks cached per light) and an
-  entity-origin ray for alias tint, coloured dlight tint on alias models and the viewmodel, view
+  lightmap occlusion (world hull + brush entities, bilinear lattice masks cached per light),
+  monster/player AABB boxes casting dlight shadows on world/brush/pickup lightmaps and blocking
+  dlights to other models, per-pixel GLSL 1.20 alias-model lighting (smooth interpolated normals,
+  per-pixel dlight falloff on monsters/items/viewmodel; `--no-alias-shader` restores the legacy
+  fixed-function per-vertex lighting), view
   bob + roll + punch, powerup/damage/bonus/contents screen shifts (`V_CalcBlend`), 10 Hz animation
   frame vertex blending, and 10 Hz entity origin + angle interpolation for alias, sprite, pickup and
   brush entities (keyed by edict id, snaps above 128 units or 90°).
@@ -162,7 +165,7 @@ The goal is to behave like id's GPL engine, not to reinvent it.
 | Multiplayer / networking | Stub only (`engine/net.blood`; `--listen`/`--connect`/`--net-status` say single-player). The client/server protocol (SVC stream, deltas, prediction) is the biggest piece left and I'm waiting for Blood to settle before writing it. |
 | Demo playback/recording | `.dem` files are recorded network message streams. Until the SVC/net layer exists there's nothing to play them through. |
 | Music | Quake's soundtrack is CD audio. It isn't in the `pak` files, so there's nothing to play. |
-| Dlight shadows on models | World, brush and pickup lightmap texels are occluded by world-hull and brush traces, and alias/viewmodel dlight tints fire a per-entity origin ray. BBOX monsters don't cast shadows, and alias lighting is per-vertex because this is fixed-function GL, not per-pixel. |
+| Model shadows | Dlight shadows are per-face lightmap masks driven by entity AABBs (a box-shaped shadow, 16-unit lightmap texels, 12% soft remnant) — no per-triangle silhouette shadows or shadow maps. Screen-space AO and post effects aren't implemented; ambient occlusion is baked into world lightmaps only (world hull occluders, not doors/brush entities). |
 | Interpolation limits | Origins and angles interpolate for alias, sprite, pickup and brush entities (snaps above 128 units / 90°). Brush doors trail their collision position by about 0.1 s while moving. The viewmodel follows the camera every frame. |
 | Save format | `quicksave.bqs` is my own compact VM/server dump, not WinQuake `.sav`, and it's same-map only. |
 | PNG size | Screenshots are uncompressed PNGs (2.3 MB at 1024×768). |

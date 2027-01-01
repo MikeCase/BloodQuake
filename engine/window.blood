@@ -139,6 +139,8 @@ pub const USAGE: str = "usage: bqengine <id1-dir|pak> [--map e1m1] [--frames N] 
   --no-ao      disable baked world ambient occlusion (lightmap AO multiply; default on, --ao = on)
   --no-shader-liquid  debug: use the fixed-function vertex-warp liquid (turb) path instead of
                the GLSL fragment-shader liquid
+  --no-alias-shader  debug: legacy lighting — fixed-function per-vertex alias lighting (old
+               occlusion, no entity shadows) instead of the GLSL per-pixel alias shader
   --freeze-styles  debug: pin lightstyles to 'm' (no 10 Hz flicker) for deterministic A/B shots
   --fixed-dt MS  debug: constant frame delta in ms instead of wall clock (frame-deterministic A/B; one Game.step per frame, no view interpolation)\n  --screenshot-at N  debug: save a PNG screenshot when frame N is drawn\n  --debug-flashes \"damage=0.6,bonus=0.2,water=water|slime|lava\"  debug: force snapshot cshift\n               fields on (damage/bonus/contents tint screenshots; water sets waterlevel 3)\n  --say-test \"TEXT\"  debug: at frame 20 emit a centerprint + a sprint message with TEXT\n  --fx-demo    debug: fire one of every TempEnt + a particle burst ahead at frame 20 (play mode)\n  --save-at N  debug: write quicksave.bqs at frame N (play mode)\n  --load-at N  debug: load quicksave.bqs at frame N (play mode)\n  --play-input scripted input for automated checks, fixed order: walk N (forwardmove=200),\n               jump N (jump button), fire N (attack button), strafe N; N counts 100 Hz sim ticks\n               (10 ms each) in wall-clock play and rendered frames under --fixed-dt;\n               e.g. \"walk=120,jump=8,fire=20\"\n  --menu-at N  debug: open the pause menu at frame N (play mode)\n  --toggle-fullscreen-after N  debug: toggle fullscreen once at frame N and print sizes (play mode)\n  --frames N   quit after N frames (default: run until window close / menu Quit)\n  play controls: WASD move, mouse look, Space jump, LMB fire/use, 1..8 impulse, Shift run\n               ` console, F3 debug overlay, Esc pause menu, F5 quicksave, F9 quickload,\n               F11 / Alt+Enter fullscreen, F12 / PrintScreen screenshot\n  --novsync    start with vertical sync off for this session (overrides bloodquake.cfg\n               vsync=; never written back)\n  --vsync      start with vertical sync on for this session (overrides cfg vsync=)\n  console: ` or ~ opens/closes; type a command (help, map e1m2, give shells, god, sensitivity 1.2,\n           invertmouse, vsync on|off, resolution 1280x720, windowmode exclusive, save, load,\n           fullscreen, screenshot, restart, quit); Up/Down history\n  options: Esc/menu -> Options: Mouse Sensitivity, Invert Mouse Y, Display Mode (Windowed /\n           Borderless / Exclusive), Resolution (Left/Right cycles presets), VSync (On/Off),\n           Back; saved to bloodquake.cfg (width=, height=, windowmode=, vsync=) in the working\n           directory\n  scripting: autoexec.cfg in the working directory runs once at startup; console commands\n           `exec <file>`, `echo <text>`, `alias [name] [value]`, `unalias <name>`, `wait`\n           (defers the rest of the line to the next frame); `;` separates commands, `//` starts\n           a comment, quotes group arguments, `$1`..`$9` / `$*` substitute alias arguments\n  free-fly controls: WASD move, mouse look, Space/Ctrl up/down, Shift fast, Esc quit,\n               F11 / Alt+Enter fullscreen, F12 / PrintScreen screenshot\n  screenshots: F12 (or PrintScreen) in play, free-fly, demos, menus and the console saves\n               screenshots/bloodquake_<unix_ms>.png next to the engine and prints\n               \"screenshot: saved <path> (WxH, N bytes)\"\n"
 
@@ -240,6 +242,10 @@ pub struct Options {
     /// vertex-warp liquid path (the R13 subdivided UV rewrite) instead of the
     /// GLSL fragment-shader liquid (R15).
     pub no_shader_liquid: bool = false
+    /// `--no-alias-shader`: debug/diagnostic — legacy alias lighting: the
+    /// fixed-function per-vertex path and pre-R18 occlusion (no entity-box
+    /// shadows), matching the 77f0ca2 output exactly.
+    pub no_alias_shader: bool = false
     /// `--freeze-styles`: debug/diagnostic — pin every lightstyle to 'm' (264)
     /// so the 10 Hz world lightstyle flicker does not confound A/B captures.
     pub freeze_styles: bool = false
@@ -422,6 +428,9 @@ pub fn parse_options(args: [str]) -> Options {
             i += 1
         } else if a == "--no-shader-liquid" {
             opts.no_shader_liquid = true
+            i += 1
+        } else if a == "--no-alias-shader" {
+            opts.no_alias_shader = true
             i += 1
         } else if a == "--freeze-styles" {
             opts.freeze_styles = true
@@ -1071,6 +1080,14 @@ priv fn run_3d_loop(window: SdlWindow, opts: Options, win_w: i32, win_h: i32, mu
         liquid_shader_init()
     }
     out.push_str("liquid: ${liquid_text(liquid)}\n")
+    // R18 per-pixel alias lighting shader (fixed-function fallback on
+    // --no-alias-shader, compile/link failure or missing GLSL entry points).
+    let alias_sh = if opts.no_alias_shader {
+        alias_shader_off("--no-alias-shader")
+    } else {
+        alias_shader_init()
+    }
+    out.push_str("alias lighting: ${alias_text(alias_sh)}\n")
 
     while running && !frame_done(presented, opts.frames) {
         mouse_dx = 0.0
@@ -1135,7 +1152,12 @@ priv fn run_3d_loop(window: SdlWindow, opts: Options, win_w: i32, win_h: i32, mu
         draw_world_scene(mut scene, camera, fly_aspect, realtime, mut fly_tm, liquid)
         let ent_count = scene.entities.len()
         for bi in 0..ent_count {
-            draw_textured_mesh(scene.entities[bi].texture, scene.entities[bi].mesh.view_of())
+            let eb = scene.entities[bi]
+            if alias_sh.ok {
+                draw_alias_shaded(alias_sh, eb.texture, eb.mesh.view_of(), eb.normals.view_of(), eb.shadevec, eb.shade_norm, AliasDlights {})
+            } else {
+                draw_textured_mesh(eb.texture, eb.mesh.view_of())
+            }
         }
         draw_brushes(scene.brush_instances.view_of(), scene.brush_meshes.view_of(), view_frustum(camera, fly_aspect))
         draw_sprites(camera, scene.sprites.view_of())
@@ -1160,6 +1182,7 @@ priv fn run_3d_loop(window: SdlWindow, opts: Options, win_w: i32, win_h: i32, mu
     }
 
     liquid_shader_free(liquid)
+    alias_shader_free(alias_sh)
     delete_scene_vbos(scene)
     let tex_count = scene.texture_ids.len()
     for ti in 0..tex_count {
@@ -1473,6 +1496,12 @@ test "options_args" {
     assert parse_options(f_ao0.view_of()).no_ao
     let f_ao1: Vec<str> = ["id1", "--no-ao", "--ao"]
     assert !parse_options(f_ao1.view_of()).no_ao
+    // R18: --no-alias-shader (fixed-function legacy alias lighting).
+    let f11a: Vec<str> = ["id1", "--no-alias-shader"]
+    assert parse_options(f11a.view_of()).no_alias_shader && !parse_options([]).no_alias_shader
+    let f11a2: Vec<str> = ["--freefly", "--no-alias-shader"]
+    let of11a2 = parse_options(f11a2.view_of())
+    assert of11a2.no_alias_shader && of11a2.mode is .World && !of11a2.no_shader_liquid
     // R13: --fixed-dt MS (frame-deterministic runs for A/B screenshots).
     let f_odt: Vec<str> = ["id1", "--fixed-dt", "16.6667"]
     let odt = parse_options(f_odt.view_of())

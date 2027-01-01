@@ -485,6 +485,10 @@ priv fn lm_eval_face(f: LmFace, fi: u64, vals: [i32], dls: DlightState, now: f32
     // R18: baked AO multiplies the base intensity only (dlight adds below are
     // layered on top un-darkened); empty ao = no occlusion on this face.
     let have_ao = f.ao.len() == w * h
+    // R18 entity-box shadow overlay (monster shadows cast by dlights): a second
+    // per-texel visibility byte mask, combined with the world mask by min so a
+    // textured texel shadowed by either keeps the same soft remnant.
+    let have_emask = fi < occ.emasks.len() && occ.emasks[fi].len() == w * h
     for yy in 0..(h + 2) {
         let sy = if yy == 0 {
             0
@@ -522,8 +526,12 @@ priv fn lm_eval_face(f: LmFace, fi: u64, vals: [i32], dls: DlightState, now: f32
                     f.origin[2] + sf * f.s_step[2] + tf * f.t_step[2],
                 ]
                 let add = dl_texel_add(dls, now, pos, near, count)
-                if have_mask {
-                    let k = occ.masks[fi][sy * w + sx].to_f32() / 255.0
+                if have_mask || have_emask {
+                    let idx = sy * w + sx
+                    let kw: f32 = if have_mask { occ.masks[fi][idx].to_f32() } else { 255.0 }
+                    let ke: f32 = if have_emask { occ.emasks[fi][idx].to_f32() } else { 255.0 }
+                    let m = if ke < kw { ke } else { kw }
+                    let k = m / 255.0
                     add[0] = add[0] * k
                     add[1] = add[1] * k
                     add[2] = add[2] * k
@@ -661,13 +669,14 @@ priv fn lm_update_faces(mut lms: LightmapSet, dls: DlightState, now: f32, occ: O
             continue
         }
         let s_dirty = mask != 0 && lm_face_uses_style(f, mask)
-        if !s_dirty && !dl_dirty {
+        let e_dirty = fi < occ.emask_dirty.len() && occ.emask_dirty[fi] != 0
+        if !s_dirty && !dl_dirty && !e_dirty {
             continue
         }
         let (bmin, bmax) = lm_face_aabb(f)
         let n = dl_collect_near(dls, now, bmin, bmax, mut near)
         let d_dirty = dl_dirty && (n > 0 || f.lit)
-        if !s_dirty && !d_dirty {
+        if !s_dirty && !d_dirty && !e_dirty {
             continue
         }
         let bw = w + 2
@@ -685,7 +694,7 @@ priv fn lm_update_faces(mut lms: LightmapSet, dls: DlightState, now: f32, occ: O
         if s_dirty {
             style_faces += 1
         }
-        if d_dirty {
+        if d_dirty || e_dirty {
             dl_faces += 1
         }
     }
@@ -779,7 +788,10 @@ pub fn LightmapSet.upload(mut lms: LightmapSet) needs { Gl } {
 pub fn LightmapSet.update_lit(mut lms: LightmapSet, strings: [str], time: f32, dls: DlightState, occ: OcclCache) -> bool needs { Gl } {
     let mask = lms.styles.animate_mask(strings, time)
     let dl_dirty = lms.dl_version != dls.version
-    if mask == 0 && !dl_dirty {
+    // R18: entity-box shadows move with the monsters, so a face whose entity
+    // shadow mask changed is refilled even while dls.version is steady.
+    let e_dirty = occ.entity_dirty
+    if mask == 0 && !dl_dirty && !e_dirty {
         return false
     }
     if mask != 0 {

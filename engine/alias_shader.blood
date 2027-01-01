@@ -1,0 +1,531 @@
+// Copyright (C) 1996-1997 Id Software, Inc.
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License
+// as published by the Free Software Foundation; either version 2
+// of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+//
+// See the GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program; if not, write to the Free Software
+// Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+//
+// R18 per-pixel alias-model lighting (GLSL 1.20): replaces the fixed-function
+// per-vertex colour pipeline for MDL alias draws (monsters/items, play and
+// free-fly, viewmodel) with a fragment shader while keeping the exact GLQuake
+// brightness model.
+//
+// Inputs per vertex: world position (mesh xyz), texture UV (mesh uv), and the
+// ROTATED lightnormalindex normal (MDL has no geometric normals; we interpolate
+// the anorm table vectors rotated by the entity angles Rz(yaw)Ry(-pitch)Rx(roll),
+// normalized per fragment — smooth across triangles and at a vertex exactly the
+// old `shadedots` normal, so brightness stays close to the fixed path).
+// Uniforms per draw: `shadevec` (the GLQuake shade vector
+// normalize(cos(-yaw), sin(-yaw), 1) rotated by the same entity R so
+// dot(N_world, shadevec_world) == dot(anorm, shadevec_model)), `shade_norm`
+// (shadelight/200 from lighting.blood), and up to ALIAS_DL_MAX dlights (the
+// per-entity visible set after dl_alias_set + alias_dl_occlude_boxes).
+//
+// Fragment math (identical to the fixed path at a vertex):
+//     N     = normalize(v_normal)
+//     base  = clamp(clamp(1 + dot(N, shadevec), 0, 2) * shade_norm, 0, 1)
+//             (== entity_models.blood alias_vertex_light when N = rotated anorm)
+//     for each light k (count):
+//         L = org[k] - pos; d2 = dot(L,L); if d2>=rad^2 or d2<=1e-6 skip
+//         d = sqrt(d2); ndl = dot(N,L)/d; if ndl<=0 skip
+//         add += col[k] * (ndl * (1 - d/rad))
+//     light = clamp(base + add, 0, 1); out = texture2D(tex, uv).rgb * light
+// dlight per-pixel falloff mirrors alias_dlight_rgb exactly (same formula, one
+// evaluation per pixel instead of per vertex -> no vertex banding) using the
+// near lights the per-entity occlusion test kept. The texture is the same
+// palette-expanded skin texture bound by the fixed path (alias_tex), so skin /
+// fullbright handling is unchanged.
+//
+// State: normals go through the GL 1.1 glNormalPointer array (gl_Normal under
+// a bound GLSL program, no new >1.1 entry points). The draw helper enables the
+// normal array, draws, disables it and unbinds the program.
+
+namespace bqengine
+
+/// GLSL 1.20 vertex shader: pass world position (positions are already in
+/// world space: the modelview matrix is the view matrix, no model transform),
+/// rotated normal and base uv. No `$` characters (Blood string rules).
+pub const ALIAS_VS: std.ffi.CStr = c"#version 120
+varying vec3 v_wpos;
+varying vec3 v_wnrm;
+void main (void) {
+    v_wpos = gl_Vertex.xyz;
+    v_wnrm = gl_Normal;
+    gl_TexCoord[0] = gl_MultiTexCoord0;
+    gl_Position = gl_ModelViewProjectionMatrix * gl_Vertex;
+}
+"
+
+/// GLSL 1.20 fragment shader: GLQuake base shade with the interpolated normal
+/// + up to 4 per-pixel dlights (see module comment). Uniforms: tex, shadevec,
+/// shade_norm, dl_count, dl_org0..3, dl_col0..3, dl_rad0..3.
+pub const ALIAS_FS: std.ffi.CStr = c"#version 120
+uniform sampler2D tex;
+uniform vec3 shadevec;
+uniform float shade_norm;
+uniform int dl_count;
+uniform vec3 dl_org0;
+uniform vec3 dl_col0;
+uniform float dl_rad0;
+uniform vec3 dl_org1;
+uniform vec3 dl_col1;
+uniform float dl_rad1;
+uniform vec3 dl_org2;
+uniform vec3 dl_col2;
+uniform float dl_rad2;
+uniform vec3 dl_org3;
+uniform vec3 dl_col3;
+uniform float dl_rad3;
+varying vec3 v_wpos;
+varying vec3 v_wnrm;
+vec3 dl_add (vec3 lo, vec3 lc, float lr, vec3 P, vec3 N) {
+    vec3 L = lo - P;
+    float d2 = dot(L, L);
+    if (d2 >= lr * lr || d2 <= 0.000001) {
+        return vec3(0.0);
+    }
+    float d = sqrt(d2);
+    float ndl = dot(N, L) / d;
+    if (ndl <= 0.0) {
+        return vec3(0.0);
+    }
+    return lc * (ndl * (1.0 - d / lr));
+}
+void main (void) {
+    vec3 N = normalize(v_wnrm);
+    float sd = clamp(1.0 + dot(N, shadevec), 0.0, 2.0);
+    float base = clamp(sd * shade_norm, 0.0, 1.0);
+    vec3 add = vec3(0.0);
+    if (dl_count > 0) {
+        add += dl_add(dl_org0, dl_col0, dl_rad0, v_wpos, N);
+    }
+    if (dl_count > 1) {
+        add += dl_add(dl_org1, dl_col1, dl_rad1, v_wpos, N);
+    }
+    if (dl_count > 2) {
+        add += dl_add(dl_org2, dl_col2, dl_rad2, v_wpos, N);
+    }
+    if (dl_count > 3) {
+        add += dl_add(dl_org3, dl_col3, dl_rad3, v_wpos, N);
+    }
+    vec3 light = clamp(vec3(base) + add, 0.0, 1.0);
+    vec3 texel = texture2D(tex, gl_TexCoord[0].st).rgb;
+    gl_FragColor = vec4(texel * light, 1.0);
+}
+"
+
+priv const ALIAS_GL_VERTEX_SHADER: u32 = 0x8B31
+priv const ALIAS_GL_FRAGMENT_SHADER: u32 = 0x8B30
+priv const ALIAS_GL_COMPILE_STATUS: u32 = 0x8B81
+priv const ALIAS_GL_LINK_STATUS: u32 = 0x8B82
+
+/// GL_NORMAL_ARRAY (GL 1.1): client normal array for gl_Normal under a program.
+priv const ALIAS_GL_NORMAL_ARRAY: u32 = 0x8075
+
+/// Compiled alias lighting program + uniform locations. `ok == false` means
+/// "use the fixed-function per-vertex path"; `reason` says why (empty = never
+/// initialised).
+pub struct AliasShader {
+    pub ok: bool = false
+    pub program: u32 = 0
+    pub u_tex: i32 = -1
+    pub u_shadevec: i32 = -1
+    pub u_shade_norm: i32 = -1
+    pub u_dl_count: i32 = -1
+    pub u_org: [i32; 4] = [-1; 4]
+    pub u_col: [i32; 4] = [-1; 4]
+    pub u_rad: [i32; 4] = [-1; 4]
+    pub reason: str = ""
+}
+
+/// A disabled shader with a reason (e.g. `--no-alias-shader`).
+pub fn alias_shader_off(reason: str) -> AliasShader {
+    AliasShader { ok: false, reason: reason.clone() }
+}
+
+/// `alias lighting: shader (glsl 1.20)` or
+/// `alias lighting: fixed-function (fallback: <why>)`.
+pub fn alias_text(s: AliasShader) -> str {
+    if s.ok {
+        "shader (glsl 1.20)"
+    } else {
+        let t = "fixed-function (fallback: "
+        t.push(s.reason)
+        t.push(")")
+        t
+    }
+}
+
+priv fn alias_shader_log(sh: u32) -> str needs { Gl } {
+    let n: [i32; 1] = [0]
+    let info: [u8; 512] = [0; 512]
+    Gl.get_shader_info_log(sh, 512, mut n, mut info)
+    let raw = if n[0] < 0 {
+        0i32
+    } else if n[0] > 511 {
+        511i32
+    } else {
+        n[0]
+    }
+    let bytes: Vec<u8> = Vec.with_capacity(raw.to_u64())
+    for i in 0..raw.to_u64() {
+        bytes.push(info[i])
+    }
+    let s_opt: Option<str> = try {
+        .Some(std.text.from_utf8(bytes)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    match s_opt {
+        .Some(s) => {
+            let t = s.trim()
+            let r = ""
+            r.push(t)
+            r
+        }
+        .None => ""
+    }
+}
+
+priv fn alias_program_log(prog: u32) -> str needs { Gl } {
+    let n: [i32; 1] = [0]
+    let info: [u8; 512] = [0; 512]
+    Gl.get_program_info_log(prog, 512, mut n, mut info)
+    let raw = if n[0] < 0 {
+        0i32
+    } else if n[0] > 511 {
+        511i32
+    } else {
+        n[0]
+    }
+    let bytes: Vec<u8> = Vec.with_capacity(raw.to_u64())
+    for i in 0..raw.to_u64() {
+        bytes.push(info[i])
+    }
+    let s_opt: Option<str> = try {
+        .Some(std.text.from_utf8(bytes)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    match s_opt {
+        .Some(s) => {
+            let t = s.trim()
+            let r = ""
+            r.push(t)
+            r
+        }
+        .None => ""
+    }
+}
+
+priv fn alias_compile(sh: u32, src: std.ffi.CStr) -> bool needs { Gl } {
+    let ptrs: [u64; 1] = [src.as_ptr()]
+    let lens: [i32; 1] = [src.len().to_i32()]
+    Gl.shader_source(sh, 1, ptrs, lens)
+    Gl.compile_shader(sh)
+    let st: [i32; 1] = [0]
+    Gl.get_shader_iv(sh, ALIAS_GL_COMPILE_STATUS, mut st)
+    st[0] != 0
+}
+
+/// Compile and link the alias lighting shader once. Never fails the caller:
+/// any problem (GLSL missing / entry points NULL, compile or link error, GL
+/// error, missing uniform) returns ok = false with the reason; the caller then
+/// logs `alias lighting: fixed-function (fallback: <reason>)` and draws aliases
+/// with the fixed-function per-vertex path.
+pub fn alias_shader_init() -> AliasShader needs { Gl } {
+    // Drain stale errors first so they are not blamed on the shader.
+    let cleared: u64 = 0
+    while cleared < 8 && Gl.get_error() != 0 {
+        cleared += 1
+    }
+    let vs = Gl.create_shader(ALIAS_GL_VERTEX_SHADER)
+    let fs = Gl.create_shader(ALIAS_GL_FRAGMENT_SHADER)
+    if vs == 0 || fs == 0 {
+        if vs != 0 {
+            Gl.delete_shader(vs)
+        }
+        if fs != 0 {
+            Gl.delete_shader(fs)
+        }
+        return AliasShader { ok: false, reason: "no GLSL (glCreateShader returned 0)" }
+    }
+    if !alias_compile(vs, ALIAS_VS) {
+        let r = "vertex compile: "
+        r.push(alias_shader_log(vs))
+        Gl.delete_shader(vs)
+        Gl.delete_shader(fs)
+        return AliasShader { ok: false, reason: r }
+    }
+    if !alias_compile(fs, ALIAS_FS) {
+        let r = "fragment compile: "
+        r.push(alias_shader_log(fs))
+        Gl.delete_shader(vs)
+        Gl.delete_shader(fs)
+        return AliasShader { ok: false, reason: r }
+    }
+    let prog = Gl.create_program()
+    if prog == 0 {
+        Gl.delete_shader(vs)
+        Gl.delete_shader(fs)
+        return AliasShader { ok: false, reason: "glCreateProgram returned 0" }
+    }
+    Gl.attach_shader(prog, vs)
+    Gl.attach_shader(prog, fs)
+    Gl.link_program(prog)
+    let linked: [i32; 1] = [0]
+    Gl.get_program_iv(prog, ALIAS_GL_LINK_STATUS, mut linked)
+    Gl.delete_shader(vs)
+    Gl.delete_shader(fs)
+    if linked[0] == 0 {
+        let r = "link: "
+        r.push(alias_program_log(prog))
+        Gl.delete_program(prog)
+        return AliasShader { ok: false, reason: r }
+    }
+    let u_tex = Gl.get_uniform_location(prog, c"tex")
+    let u_shadevec = Gl.get_uniform_location(prog, c"shadevec")
+    let u_shade_norm = Gl.get_uniform_location(prog, c"shade_norm")
+    let u_dl_count = Gl.get_uniform_location(prog, c"dl_count")
+    let u_org: [i32; 4] = [-1; 4]
+    let u_col: [i32; 4] = [-1; 4]
+    let u_rad: [i32; 4] = [-1; 4]
+    u_org[0] = Gl.get_uniform_location(prog, c"dl_org0")
+    u_org[1] = Gl.get_uniform_location(prog, c"dl_org1")
+    u_org[2] = Gl.get_uniform_location(prog, c"dl_org2")
+    u_org[3] = Gl.get_uniform_location(prog, c"dl_org3")
+    u_col[0] = Gl.get_uniform_location(prog, c"dl_col0")
+    u_col[1] = Gl.get_uniform_location(prog, c"dl_col1")
+    u_col[2] = Gl.get_uniform_location(prog, c"dl_col2")
+    u_col[3] = Gl.get_uniform_location(prog, c"dl_col3")
+    u_rad[0] = Gl.get_uniform_location(prog, c"dl_rad0")
+    u_rad[1] = Gl.get_uniform_location(prog, c"dl_rad1")
+    u_rad[2] = Gl.get_uniform_location(prog, c"dl_rad2")
+    u_rad[3] = Gl.get_uniform_location(prog, c"dl_rad3")
+    let missing = u_tex < 0 || u_shadevec < 0 || u_shade_norm < 0 || u_dl_count < 0 || u_org[0] < 0 || u_org[1] < 0 || u_org[2] < 0 || u_org[3] < 0 || u_col[0] < 0 || u_col[1] < 0 || u_col[2] < 0 || u_col[3] < 0 || u_rad[0] < 0 || u_rad[1] < 0 || u_rad[2] < 0 || u_rad[3] < 0
+    if missing {
+        Gl.delete_program(prog)
+        return AliasShader { ok: false, reason: "uniform lookup failed" }
+    }
+    // Sampler unit 0 for the skin texture (constant for the life of the program).
+    Gl.use_program(prog)
+    Gl.uniform_1i(u_tex, 0)
+    let err = Gl.get_error()
+    Gl.use_program(0)
+    if err != 0 {
+        Gl.delete_program(prog)
+        let r = "GL error "
+        r.push(std.text.show(err.to_u64()))
+        return AliasShader { ok: false, reason: r }
+    }
+    AliasShader { ok: true, program: prog, u_tex, u_shadevec, u_shade_norm, u_dl_count, u_org, u_col, u_rad, reason: "" }
+}
+
+/// Free the program (no-op for the disabled/fallback state).
+pub fn alias_shader_free(s: AliasShader) needs { Gl } {
+    if s.ok && s.program != 0 {
+        Gl.delete_program(s.program)
+    }
+}
+
+/// Draw one alias mesh under the per-pixel lighting shader: `mesh` is the
+/// standard 8-float interleaved alias mesh (positions + uv + unused base rgb),
+/// `normals` is the parallel 3-float world-space normal array (one per vertex,
+/// built with the mesh by mdl_mesh_blend_dl_full_into). `shadevec` is
+/// alias_shadevec_world(angles), `shade_norm` the R_DrawAliasModel shadelight/
+/// 200 value, `dl` the per-entity visible dlight set. Restores client arrays
+/// and unbinds the program so the passes after aliases are unaffected.
+pub fn draw_alias_shaded(s: AliasShader, tex: u32, mesh: [f32], normals: [f32], shadevec: [f32; 3], shade_norm: f32, dl: AliasDlights) needs { Gl } {
+    if !s.ok || s.program == 0 {
+        return
+    }
+    let verts = mesh.len() / VERTEX_FLOATS
+    if verts == 0 || mesh.len() % VERTEX_FLOATS != 0 || normals.len() < verts * 3 {
+        return
+    }
+    Gl.use_program(s.program)
+    Gl.active_texture(GL_TEXTURE0)
+    Gl.client_active_texture(GL_TEXTURE0)
+    Gl.enable(GL_TEXTURE_2D)
+    Gl.bind_texture(GL_TEXTURE_2D, tex)
+    Gl.uniform_3f(s.u_shadevec, shadevec[0], shadevec[1], shadevec[2])
+    Gl.uniform_1f(s.u_shade_norm, shade_norm)
+    let n = if dl.count > ALIAS_DL_MAX { ALIAS_DL_MAX } else { dl.count }
+    Gl.uniform_1i(s.u_dl_count, n.to_i32())
+    for k in 0..n {
+        let k3 = k * 3
+        Gl.uniform_3f(s.u_org[k], dl.org[k3], dl.org[k3 + 1], dl.org[k3 + 2])
+        Gl.uniform_3f(s.u_col[k], dl.col[k3], dl.col[k3 + 1], dl.col[k3 + 2])
+        Gl.uniform_1f(s.u_rad[k], dl.rad[k])
+    }
+    Gl.enable_client_state(GL_VERTEX_ARRAY)
+    Gl.enable_client_state(GL_TEXTURE_COORD_ARRAY)
+    Gl.enable_client_state(ALIAS_GL_NORMAL_ARRAY)
+    Gl.vertex_pointer(3, GL_FLOAT, VERTEX_STRIDE, mesh)
+    Gl.tex_coord_pointer(2, GL_FLOAT, VERTEX_STRIDE, mesh[3..])
+    Gl.normal_pointer(GL_FLOAT, 12, normals)
+    Gl.draw_arrays(GL_TRIANGLES, 0, verts.to_i32())
+    Gl.disable_client_state(ALIAS_GL_NORMAL_ARRAY)
+    Gl.disable_client_state(GL_TEXTURE_COORD_ARRAY)
+    Gl.disable_client_state(GL_VERTEX_ARRAY)
+    Gl.use_program(0)
+}
+
+//=============================================================================
+// Shader math mirrors (pure, for tests and parity checks)
+//=============================================================================
+
+/// Model-space GLQuake shade vector for entity yaw: normalize(cos(-yaw),
+/// sin(-yaw), 1) — the same vector alias_shade_dot dots the anorm table against.
+pub fn alias_shade_vec_model(yaw_deg: f32) -> [f32; 3] {
+    let (s, c) = std.f32.sin_cos(-yaw_deg * DEG_TO_RAD)
+    let inv = 1.0 / std.f32.pow(c * c + s * s + 1.0, 0.5)
+    [c * inv, s * inv, 1.0 * inv]
+}
+
+/// The shader's world-space `shadevec`: the model shade vector rotated by the
+/// entity angles with the same R = Rz(yaw)Ry(-pitch)Rx(roll) that rotates the
+/// anorm normals, so dot(N_world, shadevec_world) == dot(anorm, shadevec_model).
+pub fn alias_shadevec_world(angles: [f32; 3]) -> [f32; 3] {
+    let v = alias_shade_vec_model(angles[1])
+    let (x, y, z) = rotation_apply(angles, v[0], v[1], v[2])
+    [x, y, z]
+}
+
+/// The fragment shader's base light: clamp(clamp(1 + dot(N, shadevec), 0, 2)
+/// * shade_norm, 0, 1) — equals alias_vertex_light(lni, yaw, shade_norm) when
+/// N is the rotated anorm normal and shadevec is alias_shadevec_world(angles).
+pub fn alias_base_light(n: [f32; 3], shadevec: [f32; 3], shade_norm: f32) -> f32 {
+    let d = n[0] * shadevec[0] + n[1] * shadevec[1] + n[2] * shadevec[2]
+    std.f32.clamp(std.f32.clamp(1.0 + d, 0.0, 2.0) * shade_norm, 0.0, 1.0)
+}
+
+/// The fragment shader's per-pixel dlight add (dl_add in ALIAS_FS): same
+/// formula as entity_models.blood alias_dlight_rgb. `n` is a unit world
+/// normal (the shader normalizes the interpolated normal before calling).
+pub fn alias_dlight_pixel_rgb(dl: AliasDlights, pos: [f32; 3], n: [f32; 3]) -> [f32; 3] {
+    let acc = [0.0f32, 0.0, 0.0]
+    for k in 0..dl.count {
+        let k3 = k * 3
+        let lx = dl.org[k3] - pos[0]
+        let ly = dl.org[k3 + 1] - pos[1]
+        let lz = dl.org[k3 + 2] - pos[2]
+        let d2 = lx * lx + ly * ly + lz * lz
+        let rad = dl.rad[k]
+        if d2 >= rad * rad || d2 <= 0.000001 {
+            continue
+        }
+        let d = std.f32.sqrt(d2)
+        let ndl = (n[0] * lx + n[1] * ly + n[2] * lz) / d
+        if ndl <= 0.0 {
+            continue
+        }
+        let w = ndl * (1.0 - d / rad)
+        acc[0] += dl.col[k3] * w
+        acc[1] += dl.col[k3 + 1] * w
+        acc[2] += dl.col[k3 + 2] * w
+    }
+    acc
+}
+
+//=============================================================================
+// Tests (pure: no GL)
+//=============================================================================
+
+test "alias_shader_math" {
+    // Fallback text (same shape as the liquid shader log line).
+    let off = alias_shader_off("--no-alias-shader")
+    assert !off.ok && alias_text(off) == "fixed-function (fallback: --no-alias-shader)"
+    let ok_s = AliasShader { ok: true, program: 1, reason: "" }
+    assert alias_text(ok_s) == "shader (glsl 1.20)"
+    // Default reason is empty -> "fixed-function (fallback: )" only for an
+    // uninitialised struct; normal fallbacks always carry a reason.
+    assert !AliasShader {}.ok
+
+    // Base light formula equals alias_vertex_light when N is the rotated anorm
+    // normal and the shade vector is built the same way (several normals incl.
+    // +Z/-Z/+X/-X, yaws, pitch/roll, shade_norm values): the fragment shader
+    // reproduces the fixed-function vertex shade exactly at a vertex.
+    let lnis: [u8; 6] = [0, 5, 52, 84, 143, 161]
+    let angs: [f32; 4] = [0.0, 90.0, 37.5, -123.0]
+    let shs: [f32; 3] = [0.0, 0.46, 0.96]
+    for li in 0..6u64 {
+        let lni = lnis[li]
+        for ai in 0..4u64 {
+            let angles: [f32; 3] = [if ai % 2 == 0 { 0.0 } else { 20.0 }, angs[ai], if ai == 2 { 15.0 } else { 0.0 }]
+            let n = alias_normal_world(lni, angles)
+            let sv = alias_shadevec_world(angles)
+            // shadevec is unit length
+            let sl = std.f32.sqrt(sv[0] * sv[0] + sv[1] * sv[1] + sv[2] * sv[2])
+            assert sl > 0.999 && sl < 1.001
+            for si in 0..3u64 {
+                let sn = shs[si]
+                let got = alias_base_light(n, sv, sn)
+                let want = alias_vertex_light(lni, angles[1], sn)
+                assert std.f32.abs(got - want) < 0.0001
+            }
+        }
+    }
+    // A plain yaw-only case: +Z normal at yaw 0 gives 1.707*0.46 = 0.785.
+    let nz = alias_normal_world(5, [0.0, 0.0, 0.0])
+    let sv0 = alias_shadevec_world([0.0, 0.0, 0.0])
+    assert alias_base_light(nz, sv0, 0.46) > 0.784 && alias_base_light(nz, sv0, 0.46) < 0.786
+    // The clamp is exactly the double clamp: a negative dot clamps the shade
+    // dot to 0 before scaling, a >2 dot clamps to 2 (so shade_norm 0.2 caps
+    // at 0.4, matching alias_vertex_light's clamp(2*0.2)).
+    let bright = alias_base_light([1.0, 0.0, 0.0], [1.0, 0.0, 0.0], 0.2)
+    assert bright > 0.3999 && bright < 0.4001
+    let dark = alias_base_light([-1.0, 0.0, 0.0], [1.0, 0.0, 0.0], 0.9)
+    assert dark == 0.0
+
+    // Per-pixel dlight falloff matches alias_dlight_rgb at the same point and
+    // (unit) normal: one blue light at (100,0,0) radius 200 colour
+    // (0.25,0.55,1.0).
+    let dl = AliasDlights { count: 1, org: [100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], col: [0.25, 0.55, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], rad: [200.0, 0.0, 0.0, 0.0] }
+    let pts: [f32; 9] = [0.0, 0.0, 0.0, 50.0, 0.0, 0.0, 0.0, 40.0, 30.0]
+    let nms: [f32; 9] = [1.0, 0.0, 0.0, 0.7071068, 0.7071068, 0.0, 0.6, 0.8, 0.0]
+    for i in 0..3u64 {
+        let p: [f32; 3] = [pts[i * 3], pts[i * 3 + 1], pts[i * 3 + 2]]
+        let n: [f32; 3] = [nms[i * 3], nms[i * 3 + 1], nms[i * 3 + 2]]
+        let a = alias_dlight_pixel_rgb(dl, p, n)
+        let b = alias_dlight_rgb(dl, p[0], p[1], p[2], n[0], n[1], n[2])
+        for c in 0..3u64 {
+            assert std.f32.abs(a[c] - b[c]) < 0.00001
+        }
+    }
+    // Degenerate (point at the light), outside radius, back-facing => zero.
+    let z0 = alias_dlight_pixel_rgb(dl, [100.0, 0.0, 0.0], [1.0, 0.0, 0.0])
+    assert z0[0] == 0.0 && z0[2] == 0.0
+    let z1 = alias_dlight_pixel_rgb(dl, [-150.0, 0.0, 0.0], [1.0, 0.0, 0.0])
+    assert z1[0] == 0.0 && z1[2] == 0.0
+    let z2 = alias_dlight_pixel_rgb(dl, [0.0, 0.0, 0.0], [-1.0, 0.0, 0.0])
+    assert z2[0] == 0.0 && z2[2] == 0.0
+    // Multi-light sum: blue at +X, warm at -X; +X normal takes only blue,
+    // diagonal takes both partially.
+    let dl2 = AliasDlights { count: 2, org: [100.0, 0.0, 0.0, -100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], col: [0.25, 0.55, 1.0, 1.0, 0.85, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], rad: [200.0, 200.0, 0.0, 0.0] }
+    let g = alias_dlight_pixel_rgb(dl2, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0])
+    let r = alias_dlight_rgb(dl2, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+    for c in 0..3u64 {
+        assert std.f32.abs(g[c] - r[c]) < 0.00001
+    }
+    // Two lights in front of the normal (+X blue, +Y warm at 100 units,
+    // radius 200), normal (0.6, 0.8, 0): ndl 0.6 and 0.8 -> w 0.3 and 0.4;
+    // add = blue*0.3 + warm*0.4 = (0.075+0.4, 0.165+0.34, 0.3+0.2).
+    let dl3 = AliasDlights { count: 2, org: [100.0, 0.0, 0.0, 0.0, 100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], col: [0.25, 0.55, 1.0, 1.0, 0.85, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], rad: [200.0, 200.0, 0.0, 0.0] }
+    let m = alias_dlight_pixel_rgb(dl3, [0.0, 0.0, 0.0], [0.6, 0.8, 0.0])
+    assert m[0] > 0.474 && m[0] < 0.476 && m[1] > 0.504 && m[1] < 0.506 && m[2] > 0.499 && m[2] < 0.501
+    let r3 = alias_dlight_rgb(dl3, 0.0, 0.0, 0.0, 0.6, 0.8, 0.0)
+    for c in 0..3u64 {
+        assert std.f32.abs(m[c] - r3[c]) < 0.00001
+    }
+}

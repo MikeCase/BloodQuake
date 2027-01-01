@@ -36,6 +36,12 @@ namespace bqengine
 pub struct DrawBatch {
     pub texture: u32
     pub mesh: Vec<f32>
+    /// R18 per-pixel alias lighting (free-fly static alias entities): parallel
+    /// world-space normals (3 f32/vertex), world shade vector and shadelight/200
+    /// for the alias shader; empty/zero for non-alias batches.
+    pub normals: Vec<f32> = []
+    pub shadevec: [f32; 3] = [0.0, 0.0, 0.0]
+    pub shade_norm: f32 = 0.0
 }
 
 /// One lit world/brush batch: base texture + lightmap atlas texture (0 = no
@@ -1218,11 +1224,16 @@ priv fn append_entities(mut loader: EntityLoader, mut fs: q1fs.Fs, mut store: q1
                 // Alias light at the entity origin (default 'm' lightstyles:
                 // the free-fly viewer has no game/server lightstyle strings).
                 let lit = alias_light(bsp, entities[ei].origin, LightStyles.new(), false)
-                let mesh = mdl_mesh(mdl, entities[ei].frame, entities[ei].origin, entities[ei].angles, lit.1)
+                // R18: build the mesh plus its parallel rotated anorm normal
+                // buffer + world shade vector for the per-pixel alias shader
+                // (free-fly has no dlights). Same mesh bytes as before.
+                let mesh: Vec<f32> = Vec.with_capacity(q1fs.Mdl.triangle_count(mdl) * 3 * VERTEX_FLOATS)
+                let normals: Vec<f32> = Vec.with_capacity(q1fs.Mdl.triangle_count(mdl) * 3 * 3)
+                mdl_mesh_blend_dl_normals_into(mut mesh, mut normals, mdl, entities[ei].frame, entities[ei].frame, 1.0, entities[ei].origin, entities[ei].angles, lit.1)
                 let tris = mesh.len() / VERTEX_FLOATS / 3
                 loader.entity_triangles += tris
                 loader.entity_vertices += tris * 3
-                loader.entities.push(DrawBatch { texture: tex, mesh })
+                loader.entities.push(DrawBatch { texture: tex, mesh, normals, shadevec: alias_shadevec_world(entities[ei].angles), shade_norm: lit.1 })
                 note_model(mut loader, id.to_u64())
                 loader.entity_alias += 1
             }

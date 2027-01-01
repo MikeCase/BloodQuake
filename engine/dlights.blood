@@ -217,6 +217,9 @@ pub struct AliasDlights {
     pub org: [f32; 12] = [0.0; 12]
     pub col: [f32; 12] = [0.0; 12]
     pub rad: [f32; 4] = [0.0; 4]
+    /// Light owner keys (Dlight.key: entity id, 0 = transient) so entity-box
+    /// shadowing never lets a light be blocked by its owner's own box.
+    pub key: [i32; 4] = [0; 4]
 }
 
 /// Pick the active dlights that can reach an alias model at `origin` (model
@@ -274,6 +277,7 @@ pub fn dl_alias_set(d: DlightState, now: f32, origin: [f32; 3]) -> AliasDlights 
         out.col[k3 + 1] = l.color[1]
         out.col[k3 + 2] = l.color[2]
         out.rad[v] = l.radius
+        out.key[v] = l.key
         v += 1
     }
     out.count = found
@@ -559,6 +563,13 @@ test "dl_alias_set_select" {
     dl_advance(mut d3, 0.0, 0.016)
     assert dl_alias_set(d3, 0.0, [0.0, 0.0, 0.0]).count == 1
     assert dl_alias_set(d3, 0.0, [-50.0, 0.0, 0.0]).count == 0
+    // R18: the light owner key (Dlight.key) travels with the selected light
+    // so entity-box shadowing can skip the owner's own box.
+    let d4 = DlightState.new()
+    dl_spawn(mut d4, 0.0, 77, [5.0, 0.0, 0.0], [1.0, 1.0, 1.0], 100.0, 5.0, 0.0, 0.0)
+    dl_advance(mut d4, 0.0, 0.016)
+    let s5 = dl_alias_set(d4, 0.0, [0.0, 0.0, 0.0])
+    assert s5.count == 1 && s5.key[0] == 77 && s5.key[1] == 0
 }
 
 test "dl_texel_add_and_near" {

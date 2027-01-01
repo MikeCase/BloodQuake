@@ -377,12 +377,16 @@ priv struct AliasCacheEntry {
     shade: f32 = 0.0
     dl: AliasDlights = AliasDlights {}
     mesh: Vec<f32> = []
+    /// R18: parallel world-space normal array (3 f32/vertex) for the per-pixel
+    /// alias lighting shader; filled only when `write_normals` (shader mode).
+    normals: Vec<f32> = []
 }
 
 /// True when `e` holds a valid cached mesh for these inputs; otherwise stores
 /// them and rebuilds `e.mesh` in place via `mdl_mesh_blend_dl_into` (so the
-/// buffer capacity is kept across frames). Returns the hit flag.
-priv fn alias_mesh_prepare(mut e: AliasCacheEntry, mdl: q1fs.Mdl, id: u32, model: u32, cur: i64, prev: i64, blend: bool, t: f32, o: [f32; 3], a: [f32; 3], shade: f32, move dl: AliasDlights) -> bool {
+/// buffer capacity is kept across frames). Returns the hit flag. `write_normals`
+/// also fills `e.normals` (shader path); the mesh bytes are the same either way.
+priv fn alias_mesh_prepare(mut e: AliasCacheEntry, mdl: q1fs.Mdl, id: u32, model: u32, cur: i64, prev: i64, blend: bool, t: f32, o: [f32; 3], a: [f32; 3], shade: f32, move dl: AliasDlights, write_normals: bool) -> bool {
     let hit = e.valid && e.id == id && e.model == model && e.cur == cur && e.prev == prev && e.blend == blend && e.t == t && e.shade == shade &&
         e.o[0] == o[0] && e.o[1] == o[1] && e.o[2] == o[2] && e.a[0] == a[0] && e.a[1] == a[1] && e.a[2] == a[2] && alias_dl_eq(e.dl, dl)
     if hit {
@@ -398,7 +402,13 @@ priv fn alias_mesh_prepare(mut e: AliasCacheEntry, mdl: q1fs.Mdl, id: u32, model
     e.o = o
     e.a = a
     e.shade = shade
-    if blend {
+    if write_normals {
+        if blend {
+            mdl_mesh_blend_dl_normals_into(mut e.mesh, mut e.normals, mdl, prev, cur, t, o, a, shade)
+        } else {
+            mdl_mesh_blend_dl_normals_into(mut e.mesh, mut e.normals, mdl, cur, cur, 1.0, o, a, shade)
+        }
+    } else if blend {
         mdl_mesh_blend_dl_into(mut e.mesh, mdl, prev, cur, t, o, a, shade, dl)
     } else {
         mdl_mesh_blend_dl_into(mut e.mesh, mdl, cur, cur, 1.0, o, a, shade, dl)
@@ -689,7 +699,7 @@ pub fn snapshot_counts(store: q1fs.ModelStore, entities: [RenderEntity]) -> (u64
 /// entity origin through the world hull (only the lights the alias set
 /// selected are traced, at most 4 per entity). Counts are recorded in `pr`
 /// for the end-of-run summary.
-priv fn draw_snapshot_entities(mut pr: PlayRender, store: q1fs.ModelStore, brush_meshes: [Vec<LitBatch>], entities: [RenderEntity], camera: Camera, aspect: f32, bsp: q1fs.Bsp, phys: q1fs.PhysWorld, styles: LightStyles, style_epoch: u64, anim: AnimState, interp: InterpState, dls: DlightState, now: f32, mut tm: Timings) needs { Gl } {
+priv fn draw_snapshot_entities(mut pr: PlayRender, store: q1fs.ModelStore, brush_meshes: [Vec<LitBatch>], entities: [RenderEntity], camera: Camera, aspect: f32, bsp: q1fs.Bsp, phys: q1fs.PhysWorld, styles: LightStyles, style_epoch: u64, anim: AnimState, interp: InterpState, dls: DlightState, now: f32, alias_sh: AliasShader, eboxes: [OcclBox], mut tm: Timings) needs { Gl } {
     pr.sprites.clear()
     pr.entity_brush = 0
     pr.entity_bsp = 0
@@ -802,9 +812,10 @@ priv fn draw_snapshot_entities(mut pr: PlayRender, store: q1fs.ModelStore, brush
                 }
                 let shade = alias_light_values(raw, false).1
                 let dset0 = dl_alias_set(dls, now, o)
-                // R12: shadow the per-entity dlights (trace light -> entity
-                // origin through the world hull; blocked lights are dropped).
-                let dset = alias_dl_occlude(dset0, phys, o)
+                // R12/R18: shadow the per-entity dlights (trace light -> entity
+                // origin through the world hull and the other entity boxes; a
+                // light owner's own box and this entity's box never block it).
+                let dset = alias_dl_occlude_boxes(dset0, phys, o, eboxes, re.id)
                 let dropped = dset0.count - dset.count
                 if dropped > 0 {
                     pr.alias_dl_dropped += dropped
@@ -823,16 +834,34 @@ priv fn draw_snapshot_entities(mut pr: PlayRender, store: q1fs.ModelStore, brush
                 let cur_f = re.frame.to_i64()
                 let prev_f = if blend_ok { ae.prev.to_i64() } else { cur_f }
                 let t_eff = if blend_ok { ae.t } else { 1.0 }
-                let reused = alias_mesh_prepare(mut pr.alias_mesh[i], mdl, re.id, re.model, cur_f, prev_f, blend_ok, t_eff, o, aang, shade, move dset)
-                let t_ac1 = std.perf.now_ns()
-                tm.alias_cpu += t_ac1 - t_ac0
-                if reused {
-                    pr.alias_reuses += 1
+                let reused = false
+                if alias_sh.ok {
+                    // R18 shader path: mesh geometry + base rgb only (dlights
+                    // are per-pixel from the uniforms) plus the normal buffer;
+                    // mesh rgb is ignored by the shader, so the cache no longer
+                    // depends on the dlight set.
+                    reused = alias_mesh_prepare(mut pr.alias_mesh[i], mdl, re.id, re.model, cur_f, prev_f, blend_ok, t_eff, o, aang, shade, AliasDlights {}, true)
+                    let t_ac1 = std.perf.now_ns()
+                    tm.alias_cpu += t_ac1 - t_ac0
+                    if reused {
+                        pr.alias_reuses += 1
+                    } else {
+                        pr.alias_rebuilds += 1
+                    }
+                    draw_alias_shaded(alias_sh, tex, pr.alias_mesh[i].mesh.view_of(), pr.alias_mesh[i].normals.view_of(), alias_shadevec_world(aang), shade, dset)
+                    tm.alias_gl += std.perf.now_ns() - t_ac1
                 } else {
-                    pr.alias_rebuilds += 1
+                    reused = alias_mesh_prepare(mut pr.alias_mesh[i], mdl, re.id, re.model, cur_f, prev_f, blend_ok, t_eff, o, aang, shade, move dset, false)
+                    let t_ac1 = std.perf.now_ns()
+                    tm.alias_cpu += t_ac1 - t_ac0
+                    if reused {
+                        pr.alias_reuses += 1
+                    } else {
+                        pr.alias_rebuilds += 1
+                    }
+                    draw_textured_mesh(tex, pr.alias_mesh[i].mesh.view_of())
+                    tm.alias_gl += std.perf.now_ns() - t_ac1
                 }
-                draw_textured_mesh(tex, pr.alias_mesh[i].mesh.view_of())
-                tm.alias_gl += std.perf.now_ns() - t_ac1
                 pr.entity_alias += 1
             }
             .Sprite { .. } => {
@@ -892,7 +921,7 @@ priv fn draw_snapshot_entities(mut pr: PlayRender, store: q1fs.ModelStore, brush
 /// is 0 in normal play). Dlights: `dl` = `dl_alias_set` at the eye, applied
 /// per vertex as RGB like the entities (GLQuake adds dlights to the viewmodel
 /// ambient only, colourless, gl_rmain.c:679-701).
-priv fn draw_viewmodel(mut pr: PlayRender, store: q1fs.ModelStore, view: ViewState, vm_opt: Option<RenderEntity>, bob: f32, shade_norm: f32, anim: AnimEntry, move dl: AliasDlights, mut tm: Timings) needs { Gl } {
+priv fn draw_viewmodel(mut pr: PlayRender, store: q1fs.ModelStore, view: ViewState, vm_opt: Option<RenderEntity>, bob: f32, shade_norm: f32, anim: AnimEntry, move dl: AliasDlights, alias_sh: AliasShader, mut tm: Timings) needs { Gl } {
     let .Some(vm) = vm_opt else {
         return
     }
@@ -919,7 +948,23 @@ priv fn draw_viewmodel(mut pr: PlayRender, store: q1fs.ModelStore, view: ViewSta
     let cur_f = vm.frame.to_i64()
     let prev_f = if blend_ok { anim.prev.to_i64() } else { cur_f }
     let t_eff = if blend_ok { anim.t } else { 1.0 }
-    let reused = alias_mesh_prepare(mut pr.vm_mesh, mdl, 0, vm.model, cur_f, prev_f, blend_ok, t_eff, vm_origin, vm_angles, shade_norm, move dl)
+    let reused = false
+    if alias_sh.ok {
+        reused = alias_mesh_prepare(mut pr.vm_mesh, mdl, 0, vm.model, cur_f, prev_f, blend_ok, t_eff, vm_origin, vm_angles, shade_norm, AliasDlights {}, true)
+        let t_vc1 = std.perf.now_ns()
+        tm.vm_cpu += t_vc1 - t_vc0
+        if !reused {
+            pr.alias_rebuilds += 1
+        } else {
+            pr.alias_reuses += 1
+        }
+        Gl.depth_range(0.0, 0.3)
+        draw_alias_shaded(alias_sh, tex, pr.vm_mesh.mesh.view_of(), pr.vm_mesh.normals.view_of(), alias_shadevec_world(vm_angles), shade_norm, dl)
+        Gl.depth_range(0.0, 1.0)
+        tm.vm_gl += std.perf.now_ns() - t_vc1
+        return
+    }
+    reused = alias_mesh_prepare(mut pr.vm_mesh, mdl, 0, vm.model, cur_f, prev_f, blend_ok, t_eff, vm_origin, vm_angles, shade_norm, move dl, false)
     let t_vc1 = std.perf.now_ns()
     tm.vm_cpu += t_vc1 - t_vc0
     if !reused {
@@ -1758,6 +1803,18 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
         liquid_shader_init()
     }
     out.push_str("liquid: ${liquid_text(liquid)}\n")
+    // R18 per-pixel alias lighting shader (fixed-function fallback on
+    // --no-alias-shader, compile/link failure or missing GLSL entry points).
+    let alias_sh = if opts.no_alias_shader {
+        alias_shader_off("--no-alias-shader")
+    } else {
+        alias_shader_init()
+    }
+    out.push_str("alias lighting: ${alias_text(alias_sh)}\n")
+    // R18 entity boxes for dlight shadows (rebuilt per frame; legacy
+    // --no-alias-shader keeps the exact 77f0ca2 path: no entity shadows).
+    let eboxes: Vec<OcclBox> = Vec.with_capacity(64)
+    let entity_shadows = !opts.no_alias_shader
     // autoexec.cfg in the cwd runs once at startup through the same script
     // dispatcher (exec/alias/echo/vsync/settings/god/... commands), after the
     // settings are loaded and before the loop starts. `wait` remainders it
@@ -2540,6 +2597,12 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
             tm.dlight += std.perf.now_ns() - t_dl1
             // Entity origin interpolation (10 Hz QC steps -> smooth at 120 fps).
             interp.advance(snap.entities.view_of(), dt)
+            // R18: entity AABBs (monsters/player/solid boxes) at the rendered
+            // interpolated origins for dlight shadowing (world lightmaps, alias
+            // and viewmodel occlusion). Skipped in legacy --no-alias-shader.
+            if entity_shadows {
+                occl_boxes_fill(mut eboxes, game.srv.entity_boxes.view_of(), snap.entities.view_of(), interp)
+            }
             // Alias frame blend state for this snapshot + the viewmodel.
             anim.advance(snap.entities.view_of(), dt)
             match snap.viewmodel {
@@ -2589,6 +2652,9 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
             let t_oc0 = std.perf.now_ns()
             if !opts.no_dlight_occl {
                 occl_update(mut occ, game.srv.phys, scene.lightmaps, dls, snap.time)
+                if entity_shadows {
+                    occl_update_entities(mut occ, scene.lightmaps, dls, snap.time, eboxes.view_of())
+                }
             }
             let t_oc1 = std.perf.now_ns()
             tm.occl += t_oc1 - t_oc0
@@ -2661,7 +2727,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
         tm.clear += std.perf.now_ns() - t_draw0
         let aspect = screen_w.to_f32() / screen_h.to_f32()
         draw_world_scene(mut scene, camera, aspect, snap.time, mut tm, liquid)
-        draw_snapshot_entities(mut pr, game.srv.models, scene.brush_meshes.view_of(), snap.entities.view_of(), camera, aspect, bsp, game.srv.phys, scene.lightmaps.styles, scene.lightmaps.style_changes, anim, interp, dls, snap.time, mut tm)
+        draw_snapshot_entities(mut pr, game.srv.models, scene.brush_meshes.view_of(), snap.entities.view_of(), camera, aspect, bsp, game.srv.phys, scene.lightmaps.styles, scene.lightmaps.style_changes, anim, interp, dls, snap.time, alias_sh, eboxes.view_of(), mut tm)
         // R15c: translucent liquids (water/teleport) blend over the opaque
         // world AND the brush/pickup/alias/sprite passes just drawn, so a
         // crate or pickup under the surface is seen through the water.
@@ -2691,9 +2757,17 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
         let t_vm0 = std.perf.now_ns()
         if !snap.invis && snap.health > 0.0 {
             let vml = alias_light(bsp, rview.origin, scene.lightmaps.styles, true)
-            let vm_dl = dl_alias_set(dls, snap.time, rview.origin)
+            let vm_dl0 = dl_alias_set(dls, snap.time, rview.origin)
+            // R18: occlude the gun's dlights from the player's view origin
+            // (world hull + other entity boxes; the player's own box id 1 and
+            // the light owner's box never block it). Legacy flag: unoccluded.
+            let vm_dl = if entity_shadows {
+                alias_dl_occlude_boxes(vm_dl0, game.srv.phys, rview.origin, eboxes.view_of(), 1)
+            } else {
+                vm_dl0
+            }
             tm.vm_cpu += std.perf.now_ns() - t_vm0
-            draw_viewmodel(mut pr, game.srv.models, rview, snap.viewmodel, bob, vml.1, vm_anim, move vm_dl, mut tm)
+            draw_viewmodel(mut pr, game.srv.models, rview, snap.viewmodel, bob, vml.1, vm_anim, move vm_dl, alias_sh, mut tm)
         } else {
             tm.vm_cpu += std.perf.now_ns() - t_vm0
         }
@@ -2923,7 +2997,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
     let occ_ms = occ.ns.to_f64() * 0.000001
     let occ_max_ms = occ.max_ns.to_f64() * 0.000001
     let occ_last_ms = occ.last_ns.to_f64() * 0.000001
-    out.push_str("occl: traces=${occ.traces} traces_last=${occ.traced_last} blocked=${occ.blocked} blocked_last=${occ.blocked_last} builds=${occ.builds} faces=${occ.faces_built} updates=${occ.updates} mask_faces=${occ.mask_faces} total_ms=${fmt2(occ_ms.to_f32())} max_ms=${fmt2(occ_max_ms.to_f32())} last_ms=${fmt2(occ_last_ms.to_f32())} alias_dropped=${pr.alias_dl_dropped_total}\n")
+    out.push_str("occl: traces=${occ.traces} traces_last=${occ.traced_last} blocked=${occ.blocked} blocked_last=${occ.blocked_last} builds=${occ.builds} faces=${occ.faces_built} updates=${occ.updates} mask_faces=${occ.mask_faces} total_ms=${fmt2(occ_ms.to_f32())} max_ms=${fmt2(occ_max_ms.to_f32())} last_ms=${fmt2(occ_last_ms.to_f32())} alias_dropped=${pr.alias_dl_dropped_total} entity_active=${occ.ebox_active} entity_faces=${occ.ebox_faces} entity_refills=${occ.ebox_changed} entity_ms=${fmt2((occ.ebox_ns.to_f64() * 0.000001).to_f32())} entity_max_ms=${fmt2((occ.ebox_max_ns.to_f64() * 0.000001).to_f32())}\n")
     // R12 standalone BSP pickup instances: each has its own LightmapSet +
     // OcclCache (world-space face frames); aggregate their counters here.
     let pk_builds: u64 = 0
@@ -2955,6 +3029,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
     out.push_str("settings end: ${settings_line(settings)} (saved=${bool_text(final_saved)})\n")
 
     liquid_shader_free(liquid)
+    alias_shader_free(alias_sh)
     delete_scene_vbos(scene)
     let tex_count = scene.texture_ids.len()
     for ti in 0..tex_count {

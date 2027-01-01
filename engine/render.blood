@@ -68,6 +68,9 @@ pub extern service Gl {
     fn vertex_pointer(size: i32, kind: u32, stride: i32, @ptr pointer: [f32]) = "glVertexPointer"
     fn tex_coord_pointer(size: i32, kind: u32, stride: i32, @ptr pointer: [f32]) = "glTexCoordPointer"
     fn color_pointer(size: i32, kind: u32, stride: i32, @ptr pointer: [f32]) = "glColorPointer"
+    // GL 1.1 (exported directly by libGL and opengl32.dll): per-vertex normals
+    // for the per-pixel alias lighting shader (gl_Normal under a bound program).
+    fn normal_pointer(kind: u32, stride: i32, @ptr pointer: [f32]) = "glNormalPointer"
     fn draw_arrays(mode: u32, first: i32, count: i32) = "glDrawArrays"
     // VBOs (GL 1.5; libGL exports them, Windows goes through gl_loader_win.c):
     // static lightmapped world/brush/pickup meshes live in GL_ARRAY_BUFFERs
