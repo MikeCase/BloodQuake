@@ -70,14 +70,28 @@ pub struct SkyBatch {
 /// `draw_turb` (gl_warp.c EmitWaterPolys).
 pub struct TurbBatch {
     pub texture: u32
+    /// Subdivided fallback geometry: x,y,z, os,ot (texel coords) per vertex
+    /// (64-unit subdivision, the per-vertex warp's mesh).
     pub verts: Vec<f32>
     /// R13: interleaved draw mesh (8 f32/vertex: pos, uv, colour 1) built
-    /// once at load; `draw_turb` rewrites only the two uv floats per vertex
-    /// each frame (e1m1 has 44,730 subdivided turb verts, so rebuilding the
-    /// whole mesh with 8 pushes per vertex was the top draw cost).
+    /// once at load; the fixed-function fallback rewrites only the two uv
+    /// floats per vertex each frame (e1m1 has 44,730 subdivided turb verts, so
+    /// rebuilding the whole mesh with 8 pushes per vertex was the top draw
+    /// cost).
     pub mesh: Vec<f32>
     /// R13: world-space bounding sphere for frustum culling.
     pub bsph: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    /// R15 shader liquid: the ORIGINAL un-subdivided fan triangles as an
+    /// 8-float interleaved mesh (x,y,z, u,v = turb_fast_uv(u*tw), 1,1,1) —
+    /// uploaded once to `fast_vbo`; the fragment shader warps the uv per
+    /// pixel, so this path has ~1/40th of the fallback's vertices and no
+    /// per-frame vertex work.
+    pub fast_mesh: Vec<f32>
+    pub fast_vbo: u32 = 0
+    pub fast_verts: u64 = 0
+    /// Liquid family (LIQUID_WATER/SLIME/LAVA/TELEPORT/OTHER) chosen from the
+    /// texture name at load; picks the shader warp parameters.
+    pub liquid: u8 = 0
 }
 
 /// Bounding sphere (cx, cy, cz, r) of an x,y,z-interleaved flat buffer with
@@ -420,6 +434,15 @@ pub const TURB_SCALE: f32 = 40.743665
 priv const WS_GL_BLEND: u32 = 0x0BE2
 priv const WS_GL_SRC_ALPHA: u32 = 0x0302
 priv const WS_GL_ONE_MINUS_SRC_ALPHA: u32 = 0x0303
+// Used by the R15 shader liquid pass (render.blood keeps its own copies).
+priv const WS_GL_FLOAT: u32 = 0x1406
+priv const WS_GL_TRIANGLES: u32 = 0x0004
+priv const WS_GL_TEXTURE0: u32 = 0x84C0
+priv const WS_GL_TEXTURE_2D: u32 = 0x0DE1
+priv const WS_GL_ARRAY_BUFFER: u32 = 0x8892
+priv const WS_GL_VERTEX_ARRAY: u32 = 0x8074
+priv const WS_GL_COLOR_ARRAY: u32 = 0x8076
+priv const WS_GL_TEXTURE_COORD_ARRAY: u32 = 0x8078
 
 /// turbsin[] (gl_warp_sin.h): 8*sin(2*pi*(idx & 255)/256).
 pub fn turb_sin_idx(idx: i64) -> f32 {
@@ -520,6 +543,19 @@ priv fn convert_world_batches(batches: [q1fs.WorldBatch], texture_ids: [u32], lm
         if kind == 2 {
             let tw: f32 = if tex_index < world_textures.len() { world_textures[tex_index].width.to_f32() } else { 64.0 }
             let th: f32 = if tex_index < world_textures.len() { world_textures[tex_index].height.to_f32() } else { 64.0 }
+            // R15 shader path geometry: the ORIGINAL fan triangles (no
+            // subdivision) with base uv in the fixed-function warp's uv units
+            // (texel coords / 64).
+            let fast: Vec<f32> = Vec.with_capacity(vs.len() * VERTEX_FLOATS)
+            let fk: u64 = 0
+            while fk + 2 < vs.len() {
+                for c in 0..3u64 {
+                    let v = vs[fk + c]
+                    push_vertex(mut fast, v.x, v.y, v.z, turb_fast_uv(v.u, tw), turb_fast_uv(v.v, th), 1.0, 1.0, 1.0)
+                }
+                fk += 3
+            }
+            let tname: str = if tex_index < world_textures.len() { world_textures[tex_index].name.clone() } else { "" }
             let verts: Vec<f32> = Vec.with_capacity(vs.len() * 5)
             let i: u64 = 0
             while i + 2 < vs.len() {
@@ -527,7 +563,7 @@ priv fn convert_world_batches(batches: [q1fs.WorldBatch], texture_ids: [u32], lm
                 i += 3
             }
             if verts.len() > 0 {
-                turb.push(TurbBatch { texture: tid, verts, mesh: turb_make_mesh(verts.view_of()), bsph: flat_bounds_sphere(verts.view_of(), 5) })
+                turb.push(TurbBatch { texture: tid, verts, mesh: turb_make_mesh(verts.view_of()), bsph: flat_bounds_sphere(verts.view_of(), 5), fast_mesh: fast, liquid: liquid_kind_from_name(tname) })
             }
             continue
         }
@@ -672,14 +708,83 @@ pub fn draw_sky(solid: u32, alpha: u32, batches: [SkyBatch], camera: Camera, rea
     }
 }
 
-/// Draw turbulent surfaces (water/lava/teleporters): per vertex
-/// `is = (int)((ot*0.125 + realtime) * TURBSCALE)`;
-/// `s = (os + 8*sin(2*pi*(is & 255)/256)) / 64`, and `t` swapping os/ot
-/// (gl_warp.c EmitWaterPolys:210-214).
-pub fn draw_turb(mut batches: [TurbBatch], realtime: f32, fr: ViewFrustum) needs { Gl } {
+/// Draw turbulent surfaces (water/lava/slime/teleporters).
+///  - R15 shader path (`liquid.ok`): the ORIGINAL un-subdivided fan triangles
+///    from a static VBO; the fragment shader warps the uv per pixel
+///    (continuous GLQuake wave, per-liquid `amp`/`freq`/`speed` uniforms,
+///    `time` = realtime, `tex` = unit 0). No per-frame vertex work.
+///  - fixed-function fallback (`--no-shader-liquid` or shader init failure):
+///    the R13 path — per-vertex UV warp over the 64-unit subdivided mesh
+///    (gl_warp.c EmitWaterPolys) written into the cached `mesh` and drawn
+///    from client arrays.
+pub fn draw_turb(mut batches: [TurbBatch], realtime: f32, fr: ViewFrustum, liquid: LiquidShader) needs { Gl } {
     if batches.len() == 0 {
         return
     }
+    if liquid.ok {
+        turb_draw_shader(batches, realtime, fr, liquid)
+    } else {
+        turb_draw_vertex_warp(mut batches, realtime, fr)
+    }
+}
+
+/// R15 shader liquid pass: bind the program once, then per visible batch set
+/// the uniforms (time once, amp/freq/speed per batch from `liquid_params`),
+/// bind the base texture, and draw the fast VBO with the 8-float vertex layout
+/// (pos at byte 0, uv at 12, colour at 20; all white). State restoration at
+/// the end: client arrays off, GL_ARRAY_BUFFER 0, glUseProgram(0) — the
+/// fixed-function passes after the world (entities, fx, weapons, HUD) see the
+/// same state the old vertex-warp draw left behind.
+priv fn turb_draw_shader(batches: [TurbBatch], realtime: f32, fr: ViewFrustum, liquid: LiquidShader) needs { Gl } {
+    let began = false
+    let last_tex: u32 = 0
+    for bi in 0..batches.len() {
+        let b = batches[bi]
+        if b.fast_vbo == 0 || b.fast_verts == 0 {
+            continue
+        }
+        if !frustum_has_sphere(fr, b.bsph[0], b.bsph[1], b.bsph[2], b.bsph[3]) {
+            continue
+        }
+        if !began {
+            Gl.use_program(liquid.program)
+            Gl.active_texture(WS_GL_TEXTURE0)
+            Gl.client_active_texture(WS_GL_TEXTURE0)
+            Gl.enable(WS_GL_TEXTURE_2D)
+            Gl.enable_client_state(WS_GL_VERTEX_ARRAY)
+            Gl.enable_client_state(WS_GL_TEXTURE_COORD_ARRAY)
+            Gl.enable_client_state(WS_GL_COLOR_ARRAY)
+            Gl.uniform_1i(liquid.u_tex, 0)
+            Gl.uniform_1f(liquid.u_time, realtime)
+            began = true
+        }
+        if b.texture != last_tex {
+            Gl.bind_texture(WS_GL_TEXTURE_2D, b.texture)
+            last_tex = b.texture
+        }
+        let prm = liquid_params(b.liquid)
+        Gl.uniform_1f(liquid.u_amp, prm.amp)
+        Gl.uniform_1f(liquid.u_freq, prm.freq)
+        Gl.uniform_1f(liquid.u_speed, prm.speed)
+        Gl.bind_buffer(WS_GL_ARRAY_BUFFER, b.fast_vbo)
+        Gl.vertex_pointer_off(3, WS_GL_FLOAT, VERTEX_STRIDE, 0)
+        Gl.tex_coord_pointer_off(2, WS_GL_FLOAT, VERTEX_STRIDE, 12)
+        Gl.color_pointer_off(3, WS_GL_FLOAT, VERTEX_STRIDE, 20)
+        Gl.draw_arrays(WS_GL_TRIANGLES, 0, b.fast_verts.to_i32())
+    }
+    if began {
+        Gl.disable_client_state(WS_GL_COLOR_ARRAY)
+        Gl.disable_client_state(WS_GL_TEXTURE_COORD_ARRAY)
+        Gl.disable_client_state(WS_GL_VERTEX_ARRAY)
+        Gl.bind_buffer(WS_GL_ARRAY_BUFFER, 0)
+        Gl.use_program(0)
+    }
+}
+
+/// R13 fixed-function fallback: per vertex `is = (int)((ot*0.125 + realtime) *
+/// TURBSCALE)`; `s = (os + 8*sin(2*pi*(is & 255)/256))/64` (t swapping os/ot),
+/// over the subdivided mesh (gl_warp.c EmitWaterPolys).
+priv fn turb_draw_vertex_warp(mut batches: [TurbBatch], realtime: f32, fr: ViewFrustum) needs { Gl } {
     // R13: the two `turb_sin_idx` calls per vertex ran sin_cos every frame
     // (draw_turb was the top draw cost on the GPU and 2.2 ms on llvmpipe).
     // Build the 256-entry table once per call with the exact same expression
@@ -778,6 +883,31 @@ pub fn sky_vert_count(batches: [SkyBatch]) -> u64 {
     n
 }
 
+/// Total shader-path (un-subdivided, fast VBO) turb vertices (summary).
+pub fn turb_fast_vert_count(batches: [TurbBatch]) -> u64 {
+    let n: u64 = 0
+    for i in 0..batches.len() {
+        n += batches[i].fast_verts
+    }
+    n
+}
+
+/// Liquid families present in the turb batches (summary/debug), e.g.
+/// "water,slime" — empty when the map has no turbulent surfaces.
+pub fn turb_liquid_summary(batches: [TurbBatch]) -> str {
+    let out = ""
+    for i in 0..batches.len() {
+        let t = liquid_kind_text(batches[i].liquid)
+        if !out.contains(t) {
+            if out.len() > 0 {
+                out.push(",")
+            }
+            out.push(t)
+        }
+    }
+    out
+}
+
 /// Total turbulent vertices across all batches (debug/summary).
 pub fn turb_vert_count(batches: [TurbBatch]) -> u64 {
     let n: u64 = 0
@@ -812,12 +942,30 @@ pub fn delete_lit_vbos(batches: [LitBatch]) needs { Gl } {
     }
 }
 
-/// Upload VBOs for a scene's world batches and every brush submodel mesh.
+/// Upload the shader-path (un-subdivided) turb meshes to static VBOs (R15).
+/// Done for every load; unused when the liquid shader is off/unavailable.
+pub fn upload_turb_vbos(mut batches: Vec<TurbBatch>) needs { Gl } {
+    for b in mut batches {
+        b.fast_vbo = vbo_upload_f32(b.fast_mesh.view_of())
+        b.fast_verts = b.fast_mesh.len() / VERTEX_FLOATS
+    }
+}
+
+/// Free the turb fast VBOs.
+pub fn delete_turb_vbos(batches: [TurbBatch]) needs { Gl } {
+    for i in 0..batches.len() {
+        delete_lit_vbo(batches[i].fast_vbo)
+    }
+}
+
+/// Upload VBOs for a scene's world batches, every brush submodel mesh and the
+/// turb fast meshes.
 pub fn upload_scene_vbos(mut scene: Scene) needs { Gl } {
     upload_lit_vbos(mut scene.batches)
     for si in 0..scene.brush_meshes.len() {
         upload_lit_vbos(mut scene.brush_meshes[si])
     }
+    upload_turb_vbos(mut scene.turb)
 }
 
 /// Free every VBO a scene owns (changelevel / exit).
@@ -826,6 +974,7 @@ pub fn delete_scene_vbos(scene: Scene) needs { Gl } {
     for si in 0..scene.brush_meshes.len() {
         delete_lit_vbos(scene.brush_meshes[si].view_of())
     }
+    delete_turb_vbos(scene.turb.view_of())
 }
 
 /// Draw one lit batch: from its VBO when uploaded, else from the client mesh
@@ -879,7 +1028,7 @@ pub fn draw_lit_batches(batches: [LitBatch], fr: ViewFrustum, cull: bool) needs 
     lit_pass_end()
 }
 
-pub fn draw_world_scene(mut scene: Scene, camera: Camera, aspect: f32, realtime: f32, mut tm: Timings) needs { Gl } {
+pub fn draw_world_scene(mut scene: Scene, camera: Camera, aspect: f32, realtime: f32, mut tm: Timings, liquid: LiquidShader) needs { Gl } {
     let fr = view_frustum(camera, aspect)
     let t_w0 = std.perf.now_ns()
     draw_lit_batches(scene.batches.view_of(), fr, true)
@@ -888,7 +1037,7 @@ pub fn draw_world_scene(mut scene: Scene, camera: Camera, aspect: f32, realtime:
     draw_sky(scene.sky_solid, scene.sky_alpha, scene.sky.view_of(), camera, realtime)
     let t_w2 = std.perf.now_ns()
     tm.sky += t_w2 - t_w1
-    draw_turb(mut scene.turb, realtime, fr)
+    draw_turb(mut scene.turb, realtime, fr, liquid)
     tm.turb += std.perf.now_ns() - t_w2
 }
 

@@ -1725,6 +1725,15 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
     // depth, and the CmdFlags scratch the dispatcher writes through.
     let cscript = ScriptState.new()
     let cf = CmdFlags {}
+    // R15 liquid (turb) shader: GLSL 1.20 fragment warp over the original
+    // un-subdivided triangles; the fixed-function vertex warp is the fallback
+    // (init failure or --no-shader-liquid).
+    let liquid = if opts.no_shader_liquid {
+        liquid_shader_off("--no-shader-liquid")
+    } else {
+        liquid_shader_init()
+    }
+    out.push_str("liquid: ${liquid_text(liquid)}\n")
     // autoexec.cfg in the cwd runs once at startup through the same script
     // dispatcher (exec/alias/echo/vsync/settings/god/... commands), after the
     // settings are loaded and before the loop starts. `wait` remainders it
@@ -2573,7 +2582,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
         Gl.clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
         tm.clear += std.perf.now_ns() - t_draw0
         let aspect = screen_w.to_f32() / screen_h.to_f32()
-        draw_world_scene(mut scene, camera, aspect, snap.time, mut tm)
+        draw_world_scene(mut scene, camera, aspect, snap.time, mut tm, liquid)
         draw_snapshot_entities(mut pr, game.srv.models, scene.brush_meshes.view_of(), snap.entities.view_of(), camera, aspect, bsp, game.srv.phys, scene.lightmaps.styles, scene.lightmaps.style_changes, anim, interp, dls, snap.time, mut tm)
         let t_fx0 = std.perf.now_ns()
         draw_fx(fx, pr.palette, camera)
@@ -2794,6 +2803,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
     // R13 section timer averages (us/frame over all frames, timings.blood).
     let tn = tm.frames
     out.push_str("draw sections: clear_us=${fmt0(tm_avg_us(tm.clear, tn))} world_us=${fmt0(tm_avg_us(tm.world, tn))} sky_us=${fmt0(tm_avg_us(tm.sky, tn))} turb_us=${fmt0(tm_avg_us(tm.turb, tn))} brush_us=${fmt0(tm_avg_us(tm.brush, tn))} bsp_us=${fmt0(tm_avg_us(tm.bsp, tn))} alias_cpu_us=${fmt0(tm_avg_us(tm.alias_cpu, tn))} alias_gl_us=${fmt0(tm_avg_us(tm.alias_gl, tn))} alias_rebuilds=${pr.alias_rebuilds} alias_reuses=${pr.alias_reuses} sprite_us=${fmt0(tm_avg_us(tm.sprite, tn))} vm_cpu_us=${fmt0(tm_avg_us(tm.vm_cpu, tn))} vm_gl_us=${fmt0(tm_avg_us(tm.vm_gl, tn))} fx_us=${fmt0(tm_avg_us(tm.fx, tn))} halo_us=${fmt0(tm_avg_us(tm.halo, tn))} tint_us=${fmt0(tm_avg_us(tm.tint, tn))} hud_us=${fmt0(tm_avg_us(tm.hud, tn))} msgs_us=${fmt0(tm_avg_us(tm.msgs, tn))} overlay_us=${fmt0(tm_avg_us(tm.overlay, tn))}\n")
+    out.push_str("liquid: ${liquid_text(liquid)} turb_batches=${scene.turb.len()} turb_fast_verts=${turb_fast_vert_count(scene.turb.view_of())} turb_liquids=${turb_liquid_summary(scene.turb.view_of())}\n")
     out.push_str("loop sections: events_us=${fmt0(tm_avg_us(tm.events, tn))} dlight_us=${fmt0(tm_avg_us(tm.dlight, tn))} occl_us=${fmt0(tm_avg_us(tm.occl, tn))} lm_us=${fmt0(tm_avg_us(tm.lm, tn))} sound_us=${fmt0(tm_avg_us(tm.sound, tn))} shot_us=${fmt0(tm_avg_us(tm.shot, tn))} draw_us=${fmt0(tm_avg_us(tm.draw, tn))} swap_us=${fmt0(tm_avg_us(tm.swap, tn))} frame_us=${fmt0(tm_avg_us(tm.frame, tn))} frames=$tn\n")
     out.push_str("sound: events=${mixer.events} started=${mixer.started} voices_active=${mixer.voices_active} decoded=${mixer.decoded_ok} failed=${mixer.decoded_fail} decoded_bytes=${mixer.decoded_bytes} mixed_frames=${mixer.mixed_frames} queued_bytes=$queued_bytes audio=$audio_label\n")
     out.push_str("console: commands=${console.commands} history=${console.history.len()} lines=${console.lines.len()} open=${bool_text(console.open)}\n")
@@ -2849,6 +2859,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
     let final_saved = save_settings(to_save)
     out.push_str("settings end: ${settings_line(settings)} (saved=${bool_text(final_saved)})\n")
 
+    liquid_shader_free(liquid)
     delete_scene_vbos(scene)
     let tex_count = scene.texture_ids.len()
     for ti in 0..tex_count {

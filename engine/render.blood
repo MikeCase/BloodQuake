@@ -78,6 +78,26 @@ pub extern service Gl {
     fn vertex_pointer_off(size: i32, kind: u32, stride: i32, offset: u64) = "glVertexPointer"
     fn tex_coord_pointer_off(size: i32, kind: u32, stride: i32, offset: u64) = "glTexCoordPointer"
     fn color_pointer_off(size: i32, kind: u32, stride: i32, offset: u64) = "glColorPointer"
+    // GLSL (GL 2.0; libGL exports them directly, Windows goes through
+    // gl_loader_win.c lazy wrappers). Used by the liquid (turb) fragment
+    // shader; all shader calls go through liquid_shader.blood, which falls
+    // back to the fixed-function vertex warp when any of this is missing.
+    fn create_shader(kind: u32) -> u32 = "glCreateShader"
+    fn delete_shader(shader: u32) = "glDeleteShader"
+    fn shader_source(shader: u32, count: i32, @ptr strings: [u64], @ptr lengths: [i32]) = "glShaderSource"
+    fn compile_shader(shader: u32) = "glCompileShader"
+    fn get_shader_iv(shader: u32, pname: u32, @ptr mut params: [i32]) = "glGetShaderiv"
+    fn get_shader_info_log(shader: u32, buf_size: i32, @ptr mut length: [i32], @ptr mut info_log: [u8]) = "glGetShaderInfoLog"
+    fn create_program() -> u32 = "glCreateProgram"
+    fn delete_program(program: u32) = "glDeleteProgram"
+    fn attach_shader(program: u32, shader: u32) = "glAttachShader"
+    fn link_program(program: u32) = "glLinkProgram"
+    fn get_program_iv(program: u32, pname: u32, @ptr mut params: [i32]) = "glGetProgramiv"
+    fn get_program_info_log(program: u32, buf_size: i32, @ptr mut length: [i32], @ptr mut info_log: [u8]) = "glGetProgramInfoLog"
+    fn use_program(program: u32) = "glUseProgram"
+    fn get_uniform_location(program: u32, name: std.ffi.CStr) -> i32 = "glGetUniformLocation"
+    fn uniform_1f(location: i32, v0: f32) = "glUniform1f"
+    fn uniform_1i(location: i32, v0: i32) = "glUniform1i"
     // multitexture (GL 1.3; exported directly by libGL here) + texenv
     fn active_texture(texture: u32) = "glActiveTexture"
     fn client_active_texture(texture: u32) = "glClientActiveTexture"
@@ -759,6 +779,26 @@ pub fn draw_lit_mesh(tex0: u32, tex1: u32, data: [f32]) needs { Gl } {
     Gl.disable_client_state(GL_TEXTURE_COORD_ARRAY)
     Gl.disable_client_state(GL_COLOR_ARRAY)
     Gl.disable_client_state(GL_VERTEX_ARRAY)
+}
+
+/// Upload any static float mesh into a new GL_ARRAY_BUFFER with STATIC_DRAW
+/// (no padding, no stride assumption): the generic VBO path used by the
+/// shader liquid's un-subdivided turb mesh. Returns the buffer id (0 on
+/// empty data or when the GL cannot make buffers).
+pub fn vbo_upload_f32(data: [f32]) -> u32 needs { Gl } {
+    if data.len() == 0 {
+        return 0
+    }
+    let ids: [u32; 1] = [0]
+    Gl.gen_buffers(1, mut ids)
+    let id = ids[0]
+    if id == 0 {
+        return 0
+    }
+    Gl.bind_buffer(GL_ARRAY_BUFFER, id)
+    Gl.buffer_data(GL_ARRAY_BUFFER, data.len() * 4, data, GL_STATIC_DRAW)
+    Gl.bind_buffer(GL_ARRAY_BUFFER, 0)
+    id
 }
 
 /// Upload a static lit mesh (WVERTEX_FLOATS interleaved floats) into a new

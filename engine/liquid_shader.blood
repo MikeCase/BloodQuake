@@ -1,0 +1,427 @@
+// Copyright (C) 1996-1997 Id Software, Inc.
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License
+// as published by the Free Software Foundation; either version 2
+// of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+//
+// See the GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program; if not, write to the Free Software
+// Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+//
+// R15 shader-based liquid (turbulent) surfaces: GLSL 1.20 program that moves
+// the GLQuake water warp from the vertex stage (R13: per-vertex UV rewrite of
+// a 64-unit subdivided mesh, 44.7k verts on e1m1) to the fragment stage (the
+// original un-subdivided triangles from a static VBO, ~1.1k verts, no
+// per-frame CPU work). `init` compiles/links the program once; on any failure
+// (no GLSL symbols, compile/link error, GL error) it returns ok = false with a
+// reason string and world_scene.blood falls back to the vertex-warp path.
+//
+// Shader math (GLSL 1.20 compatibility built-ins: gl_Vertex, gl_Color,
+// gl_MultiTexCoord0 fed by the legacy client arrays / VBO offsets under a
+// bound program, gl_ModelViewProjectionMatrix):
+//     uv  = gl_TexCoord[0].st           (base uv, see turb_fast_uv below)
+//     ph  = time * speed
+//     w.x = uv.x + amp * sin(uv.y * freq + ph)
+//     w.y = uv.y + amp * sin(uv.x * freq + ph)
+//     colour = texture2D(tex, w) * gl_Color
+// With water params (amp 0.125, freq 8, speed 1) this is the continuous form
+// of the fixed-function warp: `s = (os + 8*sin(2*pi*(((int)((ot*0.125+t) *
+// TURBSCALE)) & 255)/256))/64` with TURBSCALE = 256/(2*pi) = os/64 +
+// 0.125*sin(ot*0.125 + t) = u0 + 0.125*sin(v0*8 + t) (ot = v0*64). The table
+// version only quantizes phase to 256 steps and time to 1/40.74 s steps; the
+// shader is smooth. Per-liquid sets below; anything unknown uses water.
+
+namespace bqengine
+
+/// GLSL 1.20 vertex shader: legacy fixed-function transform + pass the base
+/// texture coordinate and vertex colour (white for turb meshes) to the
+/// fragment stage.
+pub const LIQUID_VS: std.ffi.CStr = c"#version 120
+void main (void) {
+    gl_Position = gl_ModelViewProjectionMatrix * gl_Vertex;
+    gl_FrontColor = gl_Color;
+    gl_TexCoord[0] = gl_MultiTexCoord0;
+}
+"
+
+/// GLSL 1.20 fragment shader: the liquid UV warp (see the module comment).
+/// Uniforms: `tex` sampler (unit 0), `time` (seconds, realtime), `amp`/`freq`/
+/// `speed` from `liquid_params`. No `$` characters (Blood string rules); plain
+/// identifiers only.
+pub const LIQUID_FS: std.ffi.CStr = c"#version 120
+uniform sampler2D tex;
+uniform float time;
+uniform float amp;
+uniform float freq;
+uniform float speed;
+void main (void) {
+    vec2 uv = gl_TexCoord[0].st;
+    float ph = time * speed;
+    vec2 w;
+    w.x = uv.x + amp * sin(uv.y * freq + ph);
+    w.y = uv.y + amp * sin(uv.x * freq + ph);
+    gl_FragColor = texture2D(tex, w) * gl_Color;
+}
+"
+
+priv const GL_VERTEX_SHADER: u32 = 0x8B31
+priv const GL_FRAGMENT_SHADER: u32 = 0x8B30
+priv const GL_COMPILE_STATUS: u32 = 0x8B81
+priv const GL_LINK_STATUS: u32 = 0x8B82
+
+/// Liquid families chosen by texture name (`*water0`, `*slime0`, `*lava0`,
+/// `*teleport`; anything else = `LIQUID_OTHER`, which uses the water set).
+pub const LIQUID_WATER: u8 = 0
+pub const LIQUID_SLIME: u8 = 1
+pub const LIQUID_LAVA: u8 = 2
+pub const LIQUID_TELEPORT: u8 = 3
+pub const LIQUID_OTHER: u8 = 4
+
+/// Shader warp parameters (uv units / radians per uv / time multiplier).
+@derive(Copy) pub struct LiquidParams {
+    pub amp: f32 = 0.125
+    pub freq: f32 = 8.0
+    pub speed: f32 = 1.0
+}
+
+/// Per-liquid parameter sets. `water` is the fixed-function wave exactly
+/// (amp 8/64, freq 8 per uv unit, speed 1); the others keep the same ripple
+/// scale class and only vary speed/wavelength: slime slower + thicker (longer
+/// wavelength, slightly larger amplitude), lava a hotter faster shimmer
+/// (shorter wavelength, faster), teleport fast and counter-moving (negative
+/// speed: the wave travels the other way), unknown = water.
+pub fn liquid_params(kind: u8) -> LiquidParams {
+    if kind == LIQUID_SLIME {
+        LiquidParams { amp: 0.15, freq: 6.0, speed: 0.55 }
+    } else if kind == LIQUID_LAVA {
+        LiquidParams { amp: 0.115, freq: 10.0, speed: 1.6 }
+    } else if kind == LIQUID_TELEPORT {
+        LiquidParams { amp: 0.13, freq: 8.0, speed: -1.4 }
+    } else {
+        LiquidParams { amp: 0.125, freq: 8.0, speed: 1.0 }
+    }
+}
+
+/// Liquid family from a texture name (case-insensitive substring test):
+/// teleport > lava > slime > water > other.
+pub fn liquid_kind_from_name(name: str) -> u8 {
+    let n = lower_ascii(name)
+    if n.contains("teleport") {
+        LIQUID_TELEPORT
+    } else if n.contains("lava") {
+        LIQUID_LAVA
+    } else if n.contains("slime") {
+        LIQUID_SLIME
+    } else if n.contains("water") {
+        LIQUID_WATER
+    } else {
+        LIQUID_OTHER
+    }
+}
+
+/// Short name of a liquid family (summary/debug).
+pub fn liquid_kind_text(kind: u8) -> str {
+    if kind == LIQUID_SLIME {
+        "slime"
+    } else if kind == LIQUID_LAVA {
+        "lava"
+    } else if kind == LIQUID_TELEPORT {
+        "teleport"
+    } else if kind == LIQUID_WATER {
+        "water"
+    } else {
+        "other"
+    }
+}
+
+/// Continuous fragment-shader warp (the shader's math in Blood): the
+/// per-vertex GLQuake formula un-quantized. Returns the warped uv.
+pub fn turb_warp_uv(u: f32, v: f32, p: LiquidParams, time: f32) -> (f32, f32) {
+    let ph = time * p.speed
+    let (sx, _) = std.f32.sin_cos(v * p.freq + ph)
+    let (sy, _) = std.f32.sin_cos(u * p.freq + ph)
+    (u + p.amp * sx, v + p.amp * sy)
+}
+
+/// uv scale of the shader (fast, un-subdivided) turb mesh: base texture
+/// coordinate (`u * texture_size`, texels) divided by 64 — the same `/ 64` the
+/// fixed-function warp ends with, so both paths share uv units (the warp
+/// amplitude 0.125 is 8 texels for a 64-wide texture, like turbsin's 8).
+pub fn turb_fast_uv(coord: f32, tex_size: f32) -> f32 {
+    coord * tex_size * (1.0 / 64.0)
+}
+
+/// Compiled liquid program + uniform locations. `ok == false` means "use the
+/// fixed-function vertex warp"; `reason` says why (empty = not initialised).
+pub struct LiquidShader {
+    pub ok: bool = false
+    pub program: u32 = 0
+    pub u_tex: i32 = -1
+    pub u_time: i32 = -1
+    pub u_amp: i32 = -1
+    pub u_freq: i32 = -1
+    pub u_speed: i32 = -1
+    pub reason: str = ""
+}
+
+/// A disabled shader with a reason (e.g. `--no-shader-liquid`).
+pub fn liquid_shader_off(reason: str) -> LiquidShader {
+    LiquidShader { ok: false, reason: reason.clone() }
+}
+
+/// `liquid: shader (glsl 1.20)` or `liquid: fixed-function (fallback: <why>)`.
+pub fn liquid_text(s: LiquidShader) -> str {
+    if s.ok {
+        "shader (glsl 1.20)"
+    } else {
+        let t = "fixed-function (fallback: "
+        t.push(s.reason)
+        t.push(")")
+        t
+    }
+}
+
+priv fn liquid_shader_log(sh: u32) -> str needs { Gl } {
+    let n: [i32; 1] = [0]
+    let info: [u8; 512] = [0; 512]
+    Gl.get_shader_info_log(sh, 512, mut n, mut info)
+    let raw = if n[0] < 0 {
+        0i32
+    } else if n[0] > 511 {
+        511i32
+    } else {
+        n[0]
+    }
+    let bytes: Vec<u8> = Vec.with_capacity(raw.to_u64())
+    for i in 0..raw.to_u64() {
+        bytes.push(info[i])
+    }
+    let s_opt: Option<str> = try {
+        .Some(std.text.from_utf8(bytes)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    match s_opt {
+        .Some(s) => {
+            let t = s.trim()
+            let r = ""
+            r.push(t)
+            r
+        }
+        .None => ""
+    }
+}
+
+priv fn liquid_program_log(prog: u32) -> str needs { Gl } {
+    let n: [i32; 1] = [0]
+    let info: [u8; 512] = [0; 512]
+    Gl.get_program_info_log(prog, 512, mut n, mut info)
+    let raw = if n[0] < 0 {
+        0i32
+    } else if n[0] > 511 {
+        511i32
+    } else {
+        n[0]
+    }
+    let bytes: Vec<u8> = Vec.with_capacity(raw.to_u64())
+    for i in 0..raw.to_u64() {
+        bytes.push(info[i])
+    }
+    let s_opt: Option<str> = try {
+        .Some(std.text.from_utf8(bytes)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    match s_opt {
+        .Some(s) => {
+            let t = s.trim()
+            let r = ""
+            r.push(t)
+            r
+        }
+        .None => ""
+    }
+}
+
+/// glShaderSource with one C-string source: the pointer goes in a [u64; 1]
+/// array and the byte count in an [i32; 1] array (as glShaderSource wants
+/// `const GLchar* const*` + `const GLint*`).
+priv fn liquid_compile(sh: u32, src: std.ffi.CStr) -> bool needs { Gl } {
+    let ptrs: [u64; 1] = [src.as_ptr()]
+    let lens: [i32; 1] = [src.len().to_i32()]
+    Gl.shader_source(sh, 1, ptrs, lens)
+    Gl.compile_shader(sh)
+    let st: [i32; 1] = [0]
+    Gl.get_shader_iv(sh, GL_COMPILE_STATUS, mut st)
+    st[0] != 0
+}
+
+/// Compile and link the liquid shader once. Never fails the caller: any
+/// problem (GLSL missing, compile/link error, GL error) returns ok = false
+/// with the info log / GL error in `reason`; the caller then logs
+/// `liquid: fixed-function (fallback: <reason>)` and uses the vertex warp.
+pub fn liquid_shader_init() -> LiquidShader needs { Gl } {
+    // Drain stale errors first so they are not blamed on the shader.
+    let cleared: u64 = 0
+    while cleared < 8 && Gl.get_error() != 0 {
+        cleared += 1
+    }
+    let vs = Gl.create_shader(GL_VERTEX_SHADER)
+    let fs = Gl.create_shader(GL_FRAGMENT_SHADER)
+    if vs == 0 || fs == 0 {
+        if vs != 0 {
+            Gl.delete_shader(vs)
+        }
+        if fs != 0 {
+            Gl.delete_shader(fs)
+        }
+        return LiquidShader { ok: false, reason: "no GLSL (glCreateShader returned 0)" }
+    }
+    let vs_ok = liquid_compile(vs, LIQUID_VS)
+    if !vs_ok {
+        let r = "vertex compile: "
+        r.push(liquid_shader_log(vs))
+        Gl.delete_shader(vs)
+        Gl.delete_shader(fs)
+        return LiquidShader { ok: false, reason: r }
+    }
+    let fs_ok = liquid_compile(fs, LIQUID_FS)
+    if !fs_ok {
+        let r = "fragment compile: "
+        r.push(liquid_shader_log(fs))
+        Gl.delete_shader(vs)
+        Gl.delete_shader(fs)
+        return LiquidShader { ok: false, reason: r }
+    }
+    let prog = Gl.create_program()
+    if prog == 0 {
+        Gl.delete_shader(vs)
+        Gl.delete_shader(fs)
+        return LiquidShader { ok: false, reason: "glCreateProgram returned 0" }
+    }
+    Gl.attach_shader(prog, vs)
+    Gl.attach_shader(prog, fs)
+    Gl.link_program(prog)
+    let linked: [i32; 1] = [0]
+    Gl.get_program_iv(prog, GL_LINK_STATUS, mut linked)
+    Gl.delete_shader(vs)
+    Gl.delete_shader(fs)
+    if linked[0] == 0 {
+        let r = "link: "
+        r.push(liquid_program_log(prog))
+        Gl.delete_program(prog)
+        return LiquidShader { ok: false, reason: r }
+    }
+    let u_tex = Gl.get_uniform_location(prog, c"tex")
+    let u_time = Gl.get_uniform_location(prog, c"time")
+    let u_amp = Gl.get_uniform_location(prog, c"amp")
+    let u_freq = Gl.get_uniform_location(prog, c"freq")
+    let u_speed = Gl.get_uniform_location(prog, c"speed")
+    let err = Gl.get_error()
+    if err != 0 {
+        Gl.delete_program(prog)
+        let r = "GL error "
+        r.push(std.text.show(err.to_u64()))
+        return LiquidShader { ok: false, reason: r }
+    }
+    LiquidShader { ok: true, program: prog, u_tex, u_time, u_amp, u_freq, u_speed, reason: "" }
+}
+
+/// Free the program (no-op for the disabled/fallback state).
+pub fn liquid_shader_free(s: LiquidShader) needs { Gl } {
+    if s.ok && s.program != 0 {
+        Gl.delete_program(s.program)
+    }
+}
+
+//=============================================================================
+// Tests (pure: no GL)
+//=============================================================================
+
+test "liquid_params_math" {
+    // Texture name -> family.
+    assert liquid_kind_from_name("*water0") == LIQUID_WATER
+    assert liquid_kind_from_name("*slime0") == LIQUID_SLIME
+    assert liquid_kind_from_name("*lava0") == LIQUID_LAVA
+    assert liquid_kind_from_name("*teleport") == LIQUID_TELEPORT
+    assert liquid_kind_from_name("TELEPORT01") == LIQUID_TELEPORT
+    assert liquid_kind_from_name("slime") == LIQUID_SLIME
+    assert liquid_kind_from_name("brick1") == LIQUID_OTHER
+    assert liquid_kind_from_name("") == LIQUID_OTHER
+    assert liquid_kind_text(LIQUID_WATER) == "water" && liquid_kind_text(LIQUID_SLIME) == "slime"
+    assert liquid_kind_text(LIQUID_LAVA) == "lava" && liquid_kind_text(LIQUID_TELEPORT) == "teleport"
+    assert liquid_kind_text(LIQUID_OTHER) == "other"
+
+    // Water = the fixed-function wave: amp 8/64, freq 8 per uv, speed 1.
+    let w = liquid_params(LIQUID_WATER)
+    assert w.amp == 0.125 && w.freq == 8.0 && w.speed == 1.0
+    assert liquid_params(LIQUID_OTHER).amp == 0.125 && liquid_params(LIQUID_OTHER).speed == 1.0
+    // The other families keep the ripple scale class but vary speed/wavelength.
+    let sl = liquid_params(LIQUID_SLIME)
+    let lv = liquid_params(LIQUID_LAVA)
+    let tp = liquid_params(LIQUID_TELEPORT)
+    assert sl.amp > 0.08 && sl.amp < 0.2 && sl.freq > 3.0 && sl.freq < 10.0 && sl.speed > 0.2 && sl.speed < 1.0
+    assert lv.amp > 0.08 && lv.amp < 0.2 && lv.freq > 8.0 && lv.speed > 1.0
+    assert tp.speed < 0.0 && tp.amp > 0.08 && tp.amp < 0.2
+
+    // uv scale of the fast mesh: at 64-wide textures it is the plain uv; at
+    // 128 it doubles (the fixed-function warp divides texel coords by 64).
+    assert turb_fast_uv(0.5, 64.0) == 0.5 && turb_fast_uv(0.5, 128.0) == 1.0
+    assert turb_fast_uv(0.25, 64.0) == 0.25
+
+    // Parity: the continuous warp equals the R13 fixed-function vertex warp up
+    // to its phase quantization (sin table 256 steps, time 1/40.74 s steps).
+    // Legacy: s = (os + 8*sin(2*pi*((int)((ot*0.125+t)*TURBSCALE) & 255)/256))/64
+    // with os = u0*64, ot = v0*64.
+    let max_d = 0.0f32
+    let times: [f32; 5] = [0.0, 0.123, 0.5, 1.7, 3.25]
+    let uvs: [f32; 5] = [0.0, 0.13, 0.5, 0.77, 1.0]
+    for ti in 0..5u64 {
+        for ui in 0..5u64 {
+            for vi in 0..5u64 {
+                let u0 = uvs[ui]
+                let v0 = uvs[vi]
+                let t = times[ti]
+                let os = u0 * 64.0
+                let ot = v0 * 64.0
+                let is = ((ot * 0.125 + t) * TURB_SCALE).to_i64()
+                let it = ((os * 0.125 + t) * TURB_SCALE).to_i64()
+                let (s1, _) = std.f32.sin_cos(6.283185307 * (is & 255).to_f32() / 256.0)
+                let (s2, _) = std.f32.sin_cos(6.283185307 * (it & 255).to_f32() / 256.0)
+                let lu = (os + s1 * 8.0) / 64.0
+                let lv = (ot + s2 * 8.0) / 64.0
+                let (cu, cv) = turb_warp_uv(u0, v0, w, t)
+                let du = if cu > lu { cu - lu } else { lu - cu }
+                let dv = if cv > lv { cv - lv } else { lv - cv }
+                if du > max_d {
+                    max_d = du
+                }
+                if dv > max_d {
+                    max_d = dv
+                }
+            }
+        }
+    }
+    // Bound: amp * max sin error from 256-step phase + time quantization.
+    assert max_d < 0.01
+    // At the origin with t = 0 both are exact (phase index 0 -> sin 0).
+    let (cu0, cv0) = turb_warp_uv(0.0, 0.0, w, 0.0)
+    assert cu0 == 0.0 && cv0 == 0.0
+    // The wave is the quake formula: 8 texels of amplitude out of 64.
+    let (cu1, _) = turb_warp_uv(0.0, 0.25, w, 0.0)
+    // sin(0.25*8) = sin(2) = 0.9093 -> u = 0.125*0.9093 = 0.1137
+    assert cu1 > 0.113 && cu1 < 0.114
+
+    // Fallback text.
+    let off = liquid_shader_off("--no-shader-liquid")
+    assert !off.ok && liquid_text(off) == "fixed-function (fallback: --no-shader-liquid)"
+    let ok_s = LiquidShader { ok: true, program: 1, reason: "" }
+    assert liquid_text(ok_s) == "shader (glsl 1.20)"
+}

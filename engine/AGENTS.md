@@ -1518,3 +1518,123 @@ Run `blood check` and `blood test` after edits (both auto-sync disk).
   line); multi-line scripts MUST go through `split_script` (or a header comment eats the file).
   (6) `exec` output ordering: `console: > stmt` lines are logged as statements run, so an alias
   invocation shows only its expanded statements, not the invocation itself.
+
+## Scars (blood 0.0.30, R15: GLSL fragment-shader liquid (turb) surfaces + fixed-function vertex-warp fallback)
+
+- FILES: `liquid_shader.blood` (new: `LIQUID_VS`/`LIQUID_FS` CStr constants, `LiquidShader`,
+  `liquid_shader_init`/`liquid_shader_free`/`liquid_shader_off`, `liquid_text`, `LiquidParams`,
+  `liquid_params`, `liquid_kind_from_name`/`liquid_kind_text`, `turb_warp_uv`, `turb_fast_uv`,
+  test `liquid_params_math`); `render.blood` (GLSL externs in `Gl`, `vbo_upload_f32`);
+  `world_scene.blood` (`TurbBatch.fast_mesh`/`fast_vbo`/`fast_verts`/`liquid`, fast mesh built in
+  `convert_world_batches` kind 2, `upload_turb_vbos`/`delete_turb_vbos` called from
+  `upload_scene_vbos`/`delete_scene_vbos`, `draw_turb(batches, realtime, fr, liquid)` split into
+  `turb_draw_shader` + `turb_draw_vertex_warp`, `draw_world_scene(..., liquid)`,
+  `turb_fast_vert_count`, `turb_liquid_summary`, `WS_GL_*` shader-pass constants);
+  `play.blood` (liquid init/log/pass/summary/free in `run_play`); `window.blood`
+  (`Options.no_shader_liquid`, `--no-shader-liquid`, USAGE, option test, free-fly loop init/log/
+  draw/free); `gl_loader_win.c` (16 lazy GLSL wrappers).
+- GL ENTRY POINTS ADDED to `Gl` (all GL 2.0, verified exported by Linux libGL via `nm -D
+  /usr/lib/x86_64-linux-gnu/libGL.so`: T glCreateShader, glDeleteShader, glShaderSource,
+  glCompileShader, glGetShaderiv, glGetShaderInfoLog, glCreateProgram, glDeleteProgram,
+  glAttachShader, glLinkProgram, glGetProgramiv, glGetProgramInfoLog, glUseProgram,
+  glGetUniformLocation, glUniform1f, glUniform1i): `create_shader`, `delete_shader`,
+  `shader_source(shader, count, @ptr [u64] ptrs, @ptr [i32] lens)`, `compile_shader`,
+  `get_shader_iv`, `get_shader_info_log`, `create_program`, `delete_program`, `attach_shader`,
+  `link_program`, `get_program_iv`, `get_program_info_log`, `use_program`,
+  `get_uniform_location(prog, std.ffi.CStr) -> i32`, `uniform_1f`, `uniform_1i`. Windows:
+  same 16 symbols as wrappers in `gl_loader_win.c` (SDL_GL_GetProcAddress lazily; NULL -> return
+  0 / no-op / -1 so an ancient driver just fails `glCreateShader() == 0` -> fallback).
+  `clang --target=x86_64-pc-windows-msvc -fsyntax-only -Wall -Wextra -Werror gl_loader_win.c`
+  clean.
+- BLOOD -> glShaderSource: the GLSL lives in `pub const LIQUID_VS: std.ffi.CStr = c"..."` /
+  `LIQUID_FS` constants (c-string literals: `\n` escapes AND real embedded newlines both work;
+  `$` never appears in the source; no runtime str->CStr arena needed). `liquid_compile` builds
+  `let ptrs: [u64; 1] = [src.as_ptr()]` and `let lens: [i32; 1] = [src.len().to_i32()]` and calls
+  `Gl.shader_source(sh, 1, ptrs, lens)`; uniform names are `c"tex"`/`c"time"`/`c"amp"`/`c"freq"`/
+  `c"speed"` literals. (A scratch experiment showed `std.ffi.cstr_static("...")` also exists, but
+  `c"..."` constants are simpler.)
+- SHADER (GLSL 1.20, `#version 120`, compatibility built-ins):
+  - VS: `gl_Position = gl_ModelViewProjectionMatrix * gl_Vertex; gl_FrontColor = gl_Color;
+    gl_TexCoord[0] = gl_MultiTexCoord0;` — gl_Vertex/gl_Color/gl_MultiTexCoord0 are fed by the
+    legacy client arrays / VBO byte offsets under a bound program on Mesa llvmpipe AND NVIDIA
+    (verified); writing `gl_FrontColor` explicitly is required for the FS's `gl_Color`.
+  - FS: `uv = gl_TexCoord[0].st; ph = time * speed; w.x = uv.x + amp * sin(uv.y * freq + ph);
+    w.y = uv.y + amp * sin(uv.x * freq + ph); gl_FragColor = texture2D(tex, w) * gl_Color;` —
+    uniforms `tex` (sampler, unit 0), `time` (realtime seconds, set once per pass), `amp`, `freq`,
+    `speed` (per batch from `liquid_params`). With a program bound the texture-env mode is
+    bypassed; `* gl_Color` keeps the white vertex-colour path.
+  - MATH PARITY: the fixed-function warp is `s = (os + 8*sin(2*pi*(((int)((ot*0.125 + t) *
+    TURBSCALE)) & 255)/256))/64` (t swapping os/ot), TURBSCALE = 256/(2*pi) = 40.743665. With
+    u0 = os/64, v0 = ot/64 that is exactly `u0 + 0.125*sin(v0*8 + t)` — the table only quantizes
+    the phase to 256 steps and time to 1/40.74 s steps. The shader with water params (amp 0.125,
+    freq 8, speed 1) is that continuous function (smooth). Test `liquid_params_math` compares
+    `turb_warp_uv` against the legacy table formula over a 5x5 grid x 5 times: max deviation
+    < 0.01 uv units (exactly 0 at the origin, t = 0) and checks the amplitude (u = 0.125*sin(2) at
+    v = 0.25).
+  - PER-LIQUID PARAMS (`liquid_params(kind)`): water = amp 0.125, freq 8.0, speed 1.0 (the
+    fixed-function wave), slime = 0.15 / 6.0 / 0.55 (slower, thicker, longer wavelength), lava =
+    0.115 / 10.0 / 1.6 (hotter/faster shimmer), teleport = 0.13 / 8.0 / -1.4 (fast, negative
+    speed = wave travels the other way), other/unknown = the water set. Kind from the texture name
+    at load (`lower_ascii(name).contains`: teleport > lava > slime > water > other) -> stored in
+    `TurbBatch.liquid`. e1m1 = slime,teleport,water; e1m2 = water,teleport.
+- GEOMETRY: the shader path draws the ORIGINAL un-subdivided kind-2 fan triangles (from
+  `WorldBatch.vertices`) as an 8-float interleaved mesh (x,y,z, uv = `turb_fast_uv(u, tw)` =
+  u*tw/64 — the fixed-function warp's final `/64` uv units, white colour), uploaded once with the
+  generic `vbo_upload_f32` (the lit helper pads and assumes the 10-float lit stride, so it is not
+  reused). Vertices: e1m1 3,366 (3 batches) vs 44,730 subdivided; e1m2 2,526 (2) vs 44,475.
+  VBOs uploaded in `upload_scene_vbos` (`upload_turb_vbos`), freed in `delete_scene_vbos`.
+  `turb_draw_shader`: bind program once, `uniform_1i(tex, 0)` + `uniform_1f(time, realtime)`,
+  per visible (frustum-culled by the same `bsph`) batch: amp/freq/speed uniforms, `bind_texture`
+  (skipped when unchanged), bind the VBO, `vertex_pointer_off(3, FLOAT, 32, 0)`,
+  `tex_coord_pointer_off(2, FLOAT, 32, 12)`, `color_pointer_off(3, FLOAT, 32, 20)`,
+  `draw_arrays(TRIANGLES, 0, fast_verts)`; then client arrays off, `bind_buffer(ARRAY_BUFFER, 0)`,
+  `use_program(0)`. Verified the passes after the liquid (entities/fx/viewmodel/HUD) are
+  unaffected: play frame 120 (e1m1 spawn, liquid behind walls) shader vs `--no-shader-liquid`
+  = 0 px differing.
+- FALLBACK + LOGS: `liquid_shader_init()` drains stale GL errors, creates VS+FS, compiles
+  (`GL_COMPILE_STATUS` + `glGetShaderInfoLog`), links (`GL_LINK_STATUS` + `glGetProgramInfoLog`),
+  queries the 5 uniform locations, checks `glGetError()`; any failure -> `ok = false` with a
+  reason (`vertex compile: <log>`, `fragment compile: <log>`, `link: <log>`, `GL error N`,
+  `no GLSL (glCreateShader returned 0)`). Startup line (play and free-fly):
+  `liquid: shader (glsl 1.20)` or `liquid: fixed-function (fallback: <reason>)`;
+  `--no-shader-liquid` (Options.no_shader_liquid) forces
+  `liquid: fixed-function (fallback: --no-shader-liquid)`. Play summary adds
+  `liquid: <text> turb_batches=N turb_fast_verts=M turb_liquids=slime,teleport,water`.
+  Compile-failure path exercised by temporarily corrupting LIQUID_FS: log was `liquid:
+  fixed-function (fallback: fragment compile: 0:13(35): error: syntax error, unexpected
+  NEW_IDENTIFIER, expecting ',' or ';')` with glGetError 0 (then restored).
+- VERIFICATION (Xvfb :99 / Omen DP-3 `--window-pos 3840,0`, 300-frame play smoke
+  `--play-input "walk=60,jump=8,fire=20" --mute`):
+  - Xvfb llvmpipe: shader `turb_us=206` vs fixed 1420 (draw 10.2 vs 12.1 ms, fps 91.4 vs 77.0);
+    glGetError 0 both.
+  - Omen DP-3 novsync: turb_us 5 (shader) vs 340 (fixed), draw_us 337 vs 761, frame 0.44 vs
+    0.87 ms (2470 vs 1204 fps); vsync: draw 562 vs 936 us (120 fps held, swap wait).
+    `liquid: shader (glsl 1.20)` on NVIDIA, glGetError 0 both modes.
+  - Free-fly slime pit (`--freefly --spawn 1002,1960,-380,90 --fixed-dt 16.6667 --mute`):
+    screenshots `/tmp/opencode/bq_liquid_shader.png` (frame 30) vs `bq_liquid_fixed.png` (shader vs
+    `--no-shader-liquid` at the same frame): both read as the same olive slime with ripples; the
+    two differ in the liquid region (37,090 px >10, mean 5.3, max 35 — fragment warp is smooth/
+    per-pixel vs the 64-unit vertex warp, expected not identical). Animation: frame 90 vs 30
+    (0.5 s) differs 31,111 px >10 in the liquid region for the shader (30,893 for the fixed path;
+    both animate). `bq_liquid_shader_t90.png` / `bq_liquid_fixed_t90.png`.
+  - e1m2: 2 turb batches (water, teleport), 44,475 subdivided vs 2,526 fast verts; same summary
+    line. `--fx-demo`, `--debug-dlight`, console scripting (`exec`/alias) still glGetError 0 in
+    shader mode.
+  - GATES: workspace `blood check` ok, `blood lint` 0, `blood test` 242/242 (engine 70/70,
+    `--engine native`), engine `blood build` ok; `gl_loader_win.c` strict syntax check clean.
+- REMAINING NOTES: the shader path always uploads the fast VBOs (even with
+  `--no-shader-liquid`; ~36 KB on e1m1, unused in fallback); sub-turb water alpha (translucent
+  water with depth write off) does not exist in this port (turb surfaces are opaque, same as
+  before); the shader needs GL 2.0 (GLSL 1.20) for the fragment stage only; GL ES / core profiles
+  would need a different shader (GL 4.6 compat + NVIDIA 4.x tested).
+- Friction: (1) Blood `str` cannot be handed to glShaderSource directly — use `c"..."` constants
+  (`std.ffi.CStr`, `.as_ptr()`/`.len()`) and `[u64; 1]`/`[i32; 1]` arrays; also remember `$x` in
+  ordinary `"..."` strings interpolates, so keep GLSL and its comments free of `$`. (2) The R13
+  `lit_vbo_upload` pads a float and assumes the 10-float stride; the turb fast mesh is 8-float ->
+  added `vbo_upload_f32` rather than hacking the lit helper. (3) The liquid pass must undo
+  everything it enables (client arrays, GL_ARRAY_BUFFER, program) — a bound program also bypasses
+  GL_TEXTURE_ENV, so the FS multiplies by `gl_Color` itself. (4) Free-fly (`run_3d_loop`) has its
+  own loop and draws liquids through `draw_world_scene` -> needs its own liquid init/log/free.
+  (5) `draw_turb` takes the `LiquidShader` struct (with `str` reason) by value; build it once in
+  the loop and pass it (params borrow). (6) In `turb_draw_shader` iterate with `batches[bi]`
+  (a slice param is already `[TurbBatch]`; `.view_of()` on it does not exist).

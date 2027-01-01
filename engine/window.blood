@@ -136,6 +136,8 @@ pub const DEFAULT_FRAMES: u64 = 0
 /// Usage text printed for `--help` or a missing id1 target.
 pub const USAGE: str = "usage: bqengine <id1-dir|pak> [--map e1m1] [--frames N] [--novsync] [--fullscreen] [--play-input \"walk=N,jump=N,fire=N\"]\n       bqengine <id1-dir|pak> --freefly [--map e1m1] [--spawn x,y,z,yaw] [--frames N] [--novsync] [--fullscreen]\n       bqengine [--demo-3d | --demo-triangle] [--frames N] [--novsync] [--fullscreen] [--demo-grid N]\n  <id1-dir|pak> plays Quake (QuakeC game + player) by default\n  --freefly    noclip world viewer instead of playing (no weapons, no game logic)\n  --play       explicit form of the default playable mode\n  --width W --height H  window size and exclusive-fullscreen resolution (320..7680; default\n               1024x768, or bloodquake.cfg width=/height=)\n  --window-mode MODE  windowed | borderless | exclusive; \"fullscreen\" is an alias for borderless\n               (borderless = fullscreen desktop at the monitor's native resolution;\n               exclusive = real fullscreen at the closest display mode to WxH)\n  --fullscreen start in borderless fullscreen desktop (same as --window-mode borderless;\n               F11 or Alt+Enter toggles windowed <-> borderless, resizable window)\n  --play-look \"pitch,yaw\"  start play looking at these Quake view angles (degrees, pitch negative = up)\n  --main-menu  start at the main menu even with --frames/--play-input (New Game -> skill)\n  --mute       disable audio (events are not processed)\n  --changelevel-to MAP --changelevel-after N  debug: changelevel to MAP at frame N\n  --window-pos x,y  place the window at desktop pixel x,y right after creation (e.g. 3840,0 for a\n               second monitor; fullscreen then lands on that monitor too)\n  --console-cmd \"cmd1,cmd2\"  debug: run console commands one per frame from frame 2 (play mode)\n  --listen [PORT]  networking STUB: request a Quake listen server (default port 26000); prints a\n               notice and exits 1 — netplay is not implemented in this build\n  --connect HOST[:PORT]  networking STUB: request a client connection (default port 26000);\n               prints a notice and exits 1\n  --net-status print the networking stub status line and exit 0\n  --debug-overlay  start with the F3 debug overlay on (compact page; F3 cycles compact/full/off)\n  --debug-powerups \"god,biosuit,quad,invuln,invis\"  debug: force snapshot powerup flags on\n               (tint + HUD labels) for screenshots; names not listed stay as the game set them\n  --debug-dlight [DIST]  debug: keep a blue dlight (0.25,0.55,1.0) radius 260 DIST units ahead\n               of the view (default 150)\n  --no-flashblend  disable the additive dlight halo quads (gl_flashblend 0; lightmap dlight adds only)
   --no-dlight-occl  debug: dlights ignore world shadows (distance falloff only, pre-R12 look)
+  --no-shader-liquid  debug: use the fixed-function vertex-warp liquid (turb) path instead of
+               the GLSL fragment-shader liquid
   --freeze-styles  debug: pin lightstyles to 'm' (no 10 Hz flicker) for deterministic A/B shots
   --fixed-dt MS  debug: constant frame delta in ms instead of wall clock (frame-deterministic A/B)\n  --screenshot-at N  debug: save a PNG screenshot when frame N is drawn\n  --debug-flashes \"damage=0.6,bonus=0.2,water=water|slime|lava\"  debug: force snapshot cshift\n               fields on (damage/bonus/contents tint screenshots; water sets waterlevel 3)\n  --say-test \"TEXT\"  debug: at frame 20 emit a centerprint + a sprint message with TEXT\n  --fx-demo    debug: fire one of every TempEnt + a particle burst ahead at frame 20 (play mode)\n  --save-at N  debug: write quicksave.bqs at frame N (play mode)\n  --load-at N  debug: load quicksave.bqs at frame N (play mode)\n  --play-input scripted input for automated checks, fixed order: walk frames (forwardmove=200),\n               jump frames (jump button), fire frames (attack button); e.g. \"walk=120,jump=8,fire=20\"\n  --menu-at N  debug: open the pause menu at frame N (play mode)\n  --toggle-fullscreen-after N  debug: toggle fullscreen once at frame N and print sizes (play mode)\n  --frames N   quit after N frames (default: run until window close / menu Quit)\n  play controls: WASD move, mouse look, Space jump, LMB fire/use, 1..8 impulse, Shift run\n               ` console, F3 debug overlay, Esc pause menu, F5 quicksave, F9 quickload,\n               F11 / Alt+Enter fullscreen, F12 / PrintScreen screenshot\n  --novsync    start with vertical sync off for this session (overrides bloodquake.cfg\n               vsync=; never written back)\n  --vsync      start with vertical sync on for this session (overrides cfg vsync=)\n  console: ` or ~ opens/closes; type a command (help, map e1m2, give shells, god, sensitivity 1.2,\n           invertmouse, vsync on|off, resolution 1280x720, windowmode exclusive, save, load,\n           fullscreen, screenshot, restart, quit); Up/Down history\n  options: Esc/menu -> Options: Mouse Sensitivity, Invert Mouse Y, Display Mode (Windowed /\n           Borderless / Exclusive), Resolution (Left/Right cycles presets), VSync (On/Off),\n           Back; saved to bloodquake.cfg (width=, height=, windowmode=, vsync=) in the working\n           directory\n  scripting: autoexec.cfg in the working directory runs once at startup; console commands\n           `exec <file>`, `echo <text>`, `alias [name] [value]`, `unalias <name>`, `wait`\n           (defers the rest of the line to the next frame); `;` separates commands, `//` starts\n           a comment, quotes group arguments, `$1`..`$9` / `$*` substitute alias arguments\n  free-fly controls: WASD move, mouse look, Space/Ctrl up/down, Shift fast, Esc quit,\n               F11 / Alt+Enter fullscreen, F12 / PrintScreen screenshot\n  screenshots: F12 (or PrintScreen) in play, free-fly, demos, menus and the console saves\n               screenshots/bloodquake_<unix_ms>.png next to the engine and prints\n               \"screenshot: saved <path> (WxH, N bytes)\"\n"
 
@@ -230,6 +232,10 @@ pub struct Options {
     /// `--no-dlight-occl`: debug/diagnostic — skip the dlight shadow pass
     /// (occlusion.blood): dlights fall off by distance only (pre-R12 look).
     pub no_dlight_occl: bool = false
+    /// `--no-shader-liquid`: debug/diagnostic — force the fixed-function
+    /// vertex-warp liquid path (the R13 subdivided UV rewrite) instead of the
+    /// GLSL fragment-shader liquid (R15).
+    pub no_shader_liquid: bool = false
     /// `--freeze-styles`: debug/diagnostic — pin every lightstyle to 'm' (264)
     /// so the 10 Hz world lightstyle flicker does not confound A/B captures.
     pub freeze_styles: bool = false
@@ -403,6 +409,9 @@ pub fn parse_options(args: [str]) -> Options {
             i += 1
         } else if a == "--no-dlight-occl" {
             opts.no_dlight_occl = true
+            i += 1
+        } else if a == "--no-shader-liquid" {
+            opts.no_shader_liquid = true
             i += 1
         } else if a == "--freeze-styles" {
             opts.freeze_styles = true
@@ -1039,6 +1048,14 @@ priv fn run_3d_loop(window: SdlWindow, opts: Options, win_w: i32, win_h: i32, mu
     let running = true
     let first_frame = true
     let realtime: f32 = 0.0
+    // R15 liquid (turb) shader: GLSL fragment warp, fixed-function vertex warp
+    // as the fallback (init failure or --no-shader-liquid).
+    let liquid = if opts.no_shader_liquid {
+        liquid_shader_off("--no-shader-liquid")
+    } else {
+        liquid_shader_init()
+    }
+    out.push_str("liquid: ${liquid_text(liquid)}\n")
 
     while running && !frame_done(presented, opts.frames) {
         mouse_dx = 0.0
@@ -1100,7 +1117,7 @@ priv fn run_3d_loop(window: SdlWindow, opts: Options, win_w: i32, win_h: i32, mu
         Gl.clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
         let fly_tm = Timings.new()
         let fly_aspect = if dh > 0 { dw.to_f32() / dh.to_f32() } else { 1.0 }
-        draw_world_scene(mut scene, camera, fly_aspect, realtime, mut fly_tm)
+        draw_world_scene(mut scene, camera, fly_aspect, realtime, mut fly_tm, liquid)
         let ent_count = scene.entities.len()
         for bi in 0..ent_count {
             draw_textured_mesh(scene.entities[bi].texture, scene.entities[bi].mesh.view_of())
@@ -1125,6 +1142,7 @@ priv fn run_3d_loop(window: SdlWindow, opts: Options, win_w: i32, win_h: i32, mu
         }
     }
 
+    liquid_shader_free(liquid)
     delete_scene_vbos(scene)
     let tex_count = scene.texture_ids.len()
     for ti in 0..tex_count {
@@ -1420,6 +1438,8 @@ test "options_args" {
     assert !parse_options([]).no_flashblend
     let f11o: Vec<str> = ["id1", "--no-dlight-occl"]
     assert parse_options(f11o.view_of()).no_dlight_occl && !parse_options([]).no_dlight_occl
+    let f11l: Vec<str> = ["id1", "--no-shader-liquid"]
+    assert parse_options(f11l.view_of()).no_shader_liquid && !parse_options([]).no_shader_liquid
     // R13: --fixed-dt MS (frame-deterministic runs for A/B screenshots).
     let f_odt: Vec<str> = ["id1", "--fixed-dt", "16.6667"]
     let odt = parse_options(f_odt.view_of())
