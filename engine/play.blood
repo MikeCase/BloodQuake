@@ -1722,7 +1722,17 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
         }
     }
     defer Sdl.set_relative_mouse_mode(0)
-    let last_ms = Sdl.get_ticks64()
+    // R16 fixed-tick play: the wall clock is ns-resolution (`std.perf.now_ns`;
+    // the old SDL_GetTicks64 ms clock read 0 ms per frame above 1000 fps,
+    // pinning dt to 1 ms and running the game 3x fast at 3000 fps) and
+    // Game.step runs at a fixed 100 Hz tick (tick.blood). view_prev/view_cur
+    // are the snapshot views of the last two ticks; the camera renders a blend
+    // of them by the accumulator fraction so motion stays smooth at any fps.
+    let start_ns = std.perf.now_ns()
+    let clock = SimClock.new(start_ns)
+    let view_prev = snap.view
+    let view_cur = snap.view
+    let step_index: u64 = 0
     let running = true
     let first_frame = true
     // R14 console scripting state: alias table, deferred `wait` queue, exec
@@ -2117,7 +2127,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
             keys = PlayKeys {}
             grab_mouse()
             first_frame = true
-            last_ms = Sdl.get_ticks64()
+            clock.reset(std.perf.now_ns())
             out.push_str("console: [close]\n")
         }
 
@@ -2127,7 +2137,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
             keys = PlayKeys {}
             grab_mouse()
             first_frame = true
-            last_ms = Sdl.get_ticks64()
+            clock.reset(std.perf.now_ns())
         } else if pending == ACT_BACK_MAIN {
             screen = MENU_MAIN
             menu_sel = 0
@@ -2161,7 +2171,9 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
             view_angles = start_view
             keys = PlayKeys {}
             pending_impulse = 0
-            last_ms = Sdl.get_ticks64()
+            clock.reset(std.perf.now_ns())
+            view_prev = snap.view
+            view_cur = snap.view
             grab_mouse()
             first_frame = true
             screen = SCREEN_GAME
@@ -2203,7 +2215,9 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
                         Sdl.stop_text_input()
                     }
                     console.print("loaded quicksave.bqs")
-                    last_ms = Sdl.get_ticks64()
+                    clock.reset(std.perf.now_ns())
+                    view_prev = snap.view
+                    view_cur = snap.view
                     grab_mouse()
                     first_frame = true
                     screen = SCREEN_GAME
@@ -2280,7 +2294,9 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
             view_angles = start_view
             keys = PlayKeys {}
             pending_impulse = 0
-            last_ms = Sdl.get_ticks64()
+            clock.reset(std.perf.now_ns())
+            view_prev = snap.view
+            view_cur = snap.view
             grab_mouse()
             first_frame = true
             screen = SCREEN_GAME
@@ -2331,15 +2347,25 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
             }
         }
 
-        let now_ms = Sdl.get_ticks64()
+        let now_ns = std.perf.now_ns()
         // --fixed-dt MS: constant frame delta (frame-deterministic runs for
-        // pixel-exact A/B across builds at different fps); 0 = wall clock.
-        let raw_dt = if opts.fixed_dt > 0.0 { opts.fixed_dt * 0.001 } else { (now_ms - last_ms).to_f32() * 0.001 }
-        let dt = std.f32.clamp(raw_dt, 0.001, 0.1)
-        if raw_dt > 0.1 {
-            dt_clamped += 1
+        // pixel-exact A/B across builds at different fps): one Game.step per
+        // rendered frame with that dt and no view interpolation. Otherwise the
+        // wall clock drives the fixed 100 Hz simulation tick in tick.blood:
+        // `plan.steps` ticks this frame, `plan.alpha` the view interpolation
+        // fraction, `dt` the wall seconds for render-side timers.
+        let plan: TickPlan = if opts.fixed_dt > 0.0 {
+            let raw_dt = opts.fixed_dt * 0.001
+            if raw_dt > 0.1 {
+                dt_clamped += 1
+            }
+            TickPlan.fixed(std.f32.clamp(raw_dt, 0.001, 0.1))
+        } else {
+            let p = clock.frame(now_ns)
+            dt_clamped = clock.clamped_frames
+            p
         }
-        last_ms = now_ms
+        let dt = plan.dt
 
         if screen == SCREEN_GAME && !console.open {
             // Mouse look in Quake convention: mouse up (dy < 0) looks up
@@ -2349,48 +2375,145 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
             view_angles[0] = std.f32.clamp(view_angles[0] + d_pitch, -PLAY_MAX_PITCH, PLAY_MAX_PITCH)
             view_angles[1] += d_yaw
 
-            let cmd = build_play_cmd(keys, script, presented, view_angles, pending_impulse)
-            pending_impulse = 0
-            let t_step0 = std.perf.now_ns()
-            game.step(dt, cmd)
-            let t_step1 = std.perf.now_ns()
-            step_ns = t_step1 - t_step0
-            game.fill_snapshot(mut snap)
-            if opts.debug_powerups.len() > 0 {
-                apply_debug_powerups(mut snap, opts.debug_powerups)
+            // R16 fixed-tick simulation: `plan.steps` 100 Hz ticks this frame
+            // (0 for most frames at 1000+ fps, 1-2 at 60 Hz vsync); --fixed-dt
+            // runs exactly one step with its own dt and no interpolation.
+            // Everything that consumes per-step server state (tempents,
+            // particles, sounds, messages, changelevel) runs inside this loop:
+            // Game.step clears those queues at the start of the next step, so a
+            // second tick in the same frame would otherwise drop the first
+            // tick's events. The render-side timers after the loop (particle
+            // advance, blend timers, bob, lightmaps, audio feed) run once per
+            // rendered frame with `dt` = wall seconds so they stay smooth.
+            let tick_dt = if opts.fixed_dt > 0.0 { plan.dt } else { SIM_TICK }
+            let t_loop0 = std.perf.now_ns()
+            let s = 0u64
+            while s < plan.steps {
+                let cmd = build_play_cmd(keys, script, step_index, view_angles, pending_impulse)
+                pending_impulse = 0
+                step_index += 1
+                view_prev = view_cur
+                let t_st0 = std.perf.now_ns()
+                game.step(tick_dt, cmd)
+                step_ns += std.perf.now_ns() - t_st0
+                game.fill_snapshot(mut snap)
+                view_cur = snap.view
+                if opts.debug_powerups.len() > 0 {
+                    apply_debug_powerups(mut snap, opts.debug_powerups)
+                }
+                if opts.debug_flashes.len() > 0 {
+                    apply_debug_flashes(mut snap, opts.debug_flashes)
+                }
+                // FX: debug demo pushes one TempEnt of every effect + a host
+                // particle burst 60-200 units ahead at frame 20, then this
+                // step's events are consumed (before the dlight pass so both
+                // see the same tempent list). The push rides the last tick of
+                // the frame: the next Game.step would clear it.
+                if opts.fx_demo && !fx_demo_done && presented >= 20 && s + 1 == plan.steps {
+                    fx_demo_done = true
+                    push_fx_demo(mut game.srv, snap.view)
+                }
+                fx.consume(game.srv.tempents.view_of(), game.srv.particles.view_of())
+                // R9 dlights: this step's temp ents (Explosion/LavaSplash/Teleport/
+                // Lightning...), entity EF_* lights (refreshed in place by entity
+                // id), the player muzzle flash on the 0->EF_MUZZLEFLASH edge or on
+                // the weaponframe == 1 edge (the view_effects bit latches in the
+                // shipped progs — game/AGENTS.md Wave 11). Decay/expiry runs once
+                // after the loop (dl_advance) at wall-clock rate.
+                let t_dl0 = std.perf.now_ns()
+                dl_consume_tempents(mut dls, snap.time, game.srv.tempents.view_of())
+                for i in 0..snap.entities.len() {
+                    dl_entity_effects(mut dls, snap.time, snap.entities[i])
+                }
+                let muzzle_now = (snap.view_effects & EF_MUZZLEFLASH) != 0
+                let muzzle_prev = (prev_view_effects & EF_MUZZLEFLASH) != 0
+                let wf_edge = snap.weaponframe == 1.0 && prev_weaponframe != 1.0
+                if (muzzle_now && !muzzle_prev) || wf_edge {
+                    dl_player_muzzle(mut dls, snap.time, snap.view)
+                }
+                prev_view_effects = snap.view_effects
+                prev_weaponframe = snap.weaponframe
+                tm.dlight += std.perf.now_ns() - t_dl0
+                if opts.say_test.len() > 0 && !say_test_done && presented >= 20 {
+                    say_test_done = true
+                    let cp = opts.say_test.clone()
+                    cp.push("\n")
+                    game.srv.messages.push(ScreenMessage { kind: 2, text: cp })
+                    // QC sprint pieces: text fragments ending in '\n' complete a line.
+                    let sp = "You got the "
+                    game.srv.messages.push(ScreenMessage { kind: 1, text: sp })
+                    let sp2 = "shells\n"
+                    game.srv.messages.push(ScreenMessage { kind: 1, text: sp2 })
+                }
+                handle_messages(mut messages, mut console, mut out, game.srv.messages.view_of(), snap.time)
+                messages.expire(snap.time)
+                log_seen = drain_logs(mut out, log_seen, game.srv.log.view_of())
+                // Sound events of this step -> voices. srv.sounds is cleared at
+                // the start of the next step, so this must be per tick; the
+                // audio device is fed once per frame below.
+                if !opts.mute {
+                    mixer.play_events(game.srv.sounds.view_of(), game.srv.sound_data.view_of(), snap.view.origin, snap.view.angles[1])
+                }
+                // Map change: QC changelevel, or the debug --changelevel-after/to hook.
+                let forced = opts.changelevel_to.len() > 0 && !forced_change_done && presented >= opts.changelevel_after
+                let next_map: Option<str> = match game.srv.take_pending_changelevel() {
+                    .Some(m) => .Some(m)
+                    .None => if forced { .Some(opts.changelevel_to.clone()) } else { .None }
+                }
+                match next_map {
+                    .Some(next_raw) => {
+                        forced_change_done = true
+                        let next_level = bqgame.level_name_for(next_raw)
+                        let next_file = bqgame.map_file_for(next_level)
+                        // Carry the player's inventory/health across the level the
+                        // way Quake's changelevel spawn parms do.
+                        let parms = game.changelevel_parms()
+                        clear_play_textures(mut pr)
+                        delete_scene_vbos(scene)
+                        for ti in 0..scene.texture_ids.len() {
+                            delete_texture(scene.texture_ids[ti])
+                        }
+                        let geom2 = load_play_geometry(opts.target, next_file)?
+                        scene = geom2.0
+                        bsp = geom2.3
+                        anim.reset()
+                        vm_anim = AnimEntry {}
+                        dls.reset()
+                        occ.reset()
+                        interp.reset()
+                        prev_view_effects = 0
+                        prev_weaponframe = 0.0
+                        level = next_level.clone()
+                        game = bqgame.load_game_skill_parms(opts.target, next_level, cur_skill, parms)?
+                        snap = Snapshot.empty()
+                        game.fill_snapshot(mut snap)
+                        mixer.reset(game.srv.sound_data.len())
+                        fx.reset()
+                        fx.consume(game.srv.tempents.view_of(), game.srv.particles.view_of())
+                        messages.clear()
+                        handle_messages(mut messages, mut console, mut out, game.srv.messages.view_of(), snap.time)
+                        bob_time = 0.0
+                        log_seen = 0
+                        start_view = view_from_spawn(scene.spawn, look_override)
+                        view_angles = start_view
+                        keys = PlayKeys {}
+                        pending_impulse = 0
+                        clock.reset(std.perf.now_ns())
+                        view_prev = snap.view
+                        view_cur = snap.view
+                        out.push_str("play: changelevel -> $next_level (carried parms: ${parms_summary(parms)})\n")
+                    }
+                    .None => {}
+                }
+                s += 1
             }
-            if opts.debug_flashes.len() > 0 {
-                apply_debug_flashes(mut snap, opts.debug_flashes)
-            }
-            // FX: debug demo pushes one TempEnt of every effect + a host
-            // particle burst 60-200 units ahead at frame 20, then this step's
-            // events are consumed and all live particles advance by dt. Done
-            // before the dlight pass so both see the same tempent list.
-            if opts.fx_demo && !fx_demo_done && presented >= 20 {
-                fx_demo_done = true
-                push_fx_demo(mut game.srv, snap.view)
-            }
-            fx.consume(game.srv.tempents.view_of(), game.srv.particles.view_of())
+            snap_ns = std.perf.now_ns() - t_loop0 - step_ns
+
+            // ---- once per rendered frame: wall-clock (dt) visual timers ----
+            // Particles/beams advance by wall seconds so their motion is smooth
+            // on every rendered frame (the spawns above rode the tick(s)).
             fx.advance(dt)
-            // R9 dlights: this step's temp ents (Explosion/LavaSplash/Teleport/
-            // Lightning...), entity EF_* lights (refreshed in place by entity
-            // id), the player muzzle flash on the 0->EF_MUZZLEFLASH edge or on
-            // the weaponframe == 1 edge (the view_effects bit latches in the
-            // shipped progs — game/AGENTS.md Wave 11), then decay/expiry for
-            // this frame's snap.time.
-            let t_dl0 = std.perf.now_ns()
-            dl_consume_tempents(mut dls, snap.time, game.srv.tempents.view_of())
-            for i in 0..snap.entities.len() {
-                dl_entity_effects(mut dls, snap.time, snap.entities[i])
-            }
-            let muzzle_now = (snap.view_effects & EF_MUZZLEFLASH) != 0
-            let muzzle_prev = (prev_view_effects & EF_MUZZLEFLASH) != 0
-            let wf_edge = snap.weaponframe == 1.0 && prev_weaponframe != 1.0
-            if (muzzle_now && !muzzle_prev) || wf_edge {
-                dl_player_muzzle(mut dls, snap.time, snap.view)
-            }
-            prev_view_effects = snap.view_effects
-            prev_weaponframe = snap.weaponframe
+            let t_dl1 = std.perf.now_ns()
             if opts.debug_dlight {
                 // --debug-dlight: a persistent blue light (0.25, 0.55, 1.0)
                 // radius 260 re-placed 150 units ahead of the view every frame
@@ -2402,7 +2525,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
                 dl_spawn(mut dls, snap.time, DL_DEBUG_KEY, dp, [0.25, 0.55, 1.0], 260.0, 0.2, 0.0, 0.0)
             }
             dl_advance(mut dls, snap.time, dt)
-            tm.dlight += std.perf.now_ns() - t_dl0
+            tm.dlight += std.perf.now_ns() - t_dl1
             // Entity origin interpolation (10 Hz QC steps -> smooth at 120 fps).
             interp.advance(snap.entities.view_of(), dt)
             // Alias frame blend state for this snapshot + the viewmodel.
@@ -2420,21 +2543,6 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
                 }
                 .None => {}
             }
-            if opts.say_test.len() > 0 && !say_test_done && presented >= 20 {
-                say_test_done = true
-                let cp = opts.say_test.clone()
-                cp.push("\n")
-                game.srv.messages.push(ScreenMessage { kind: 2, text: cp })
-                // QC sprint pieces: text fragments ending in '\n' complete a line.
-                let sp = "You got the "
-                game.srv.messages.push(ScreenMessage { kind: 1, text: sp })
-                let sp2 = "shells\n"
-                game.srv.messages.push(ScreenMessage { kind: 1, text: sp2 })
-            }
-            handle_messages(mut messages, mut console, mut out, game.srv.messages.view_of(), snap.time)
-            messages.expire(snap.time)
-            log_seen = drain_logs(mut out, log_seen, game.srv.log.view_of())
-            snap_ns = std.perf.now_ns() - t_step1
 
             // Camera feel: V_CalcBob from snapshot horizontal speed, only while
             // on the ground; shot punch (server punchangle) shows up in
@@ -2497,88 +2605,42 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
                 lm_update_us_max = lm_us
             }
 
-            // Sound: this frame's events -> voices -> mixed chunk -> SDL queue.
+            // Sound: mixed chunk -> SDL queue at wall-clock rate (the voice
+            // events themselves were played per tick above).
             let t_snd0 = std.perf.now_ns()
-            if !opts.mute {
-                mixer.play_events(game.srv.sounds.view_of(), game.srv.sound_data.view_of(), snap.view.origin, snap.view.angles[1])
-                if audio_on {
-                    let queued = Sdl.get_queued_audio_size(audio.device).to_u64()
-                    queued_now = queued
-                    let limit = audio.freq.to_u64() * 4 * SOUND_MAX_QUEUE_MS / 1000
-                    if queued <= limit {
-                        mix_frac += dt * audio.freq.to_f32()
-                        let nf = mix_frac.to_u64()
-                        mix_frac -= nf.to_f32()
-                        let n = if nf > SOUND_MAX_FRAMES_PER_TICK { SOUND_MAX_FRAMES_PER_TICK } else { nf }
-                        if n > 0 {
-                            mixer.mix(n, mut mix_buf)
-                            let nbytes = (mix_buf.len() * 2).to_u32()
-                            let rc = Sdl.queue_audio(audio.device, mix_buf.view_of(), nbytes)
-                            if rc == 0 {
-                                queued_bytes += nbytes.to_u64()
-                            }
+            if !opts.mute && audio_on {
+                let queued = Sdl.get_queued_audio_size(audio.device).to_u64()
+                queued_now = queued
+                let limit = audio.freq.to_u64() * 4 * SOUND_MAX_QUEUE_MS / 1000
+                if queued <= limit {
+                    mix_frac += dt * audio.freq.to_f32()
+                    let nf = mix_frac.to_u64()
+                    mix_frac -= nf.to_f32()
+                    let n = if nf > SOUND_MAX_FRAMES_PER_TICK { SOUND_MAX_FRAMES_PER_TICK } else { nf }
+                    if n > 0 {
+                        mixer.mix(n, mut mix_buf)
+                        let nbytes = (mix_buf.len() * 2).to_u32()
+                        let rc = Sdl.queue_audio(audio.device, mix_buf.view_of(), nbytes)
+                        if rc == 0 {
+                            queued_bytes += nbytes.to_u64()
                         }
                     }
                 }
             }
             tm.sound += std.perf.now_ns() - t_snd0
-
-            // Map change: QC changelevel, or the debug --changelevel-after/to hook.
-            let forced = opts.changelevel_to.len() > 0 && !forced_change_done && presented >= opts.changelevel_after
-            let next_map: Option<str> = match game.srv.take_pending_changelevel() {
-                .Some(m) => .Some(m)
-                .None => if forced { .Some(opts.changelevel_to.clone()) } else { .None }
-            }
-            match next_map {
-                .Some(next_raw) => {
-                    forced_change_done = true
-                    let next_level = bqgame.level_name_for(next_raw)
-                    let next_file = bqgame.map_file_for(next_level)
-                    // Carry the player's inventory/health across the level the
-                    // way Quake's changelevel spawn parms do.
-                    let parms = game.changelevel_parms()
-                    clear_play_textures(mut pr)
-                    delete_scene_vbos(scene)
-                    for ti in 0..scene.texture_ids.len() {
-                        delete_texture(scene.texture_ids[ti])
-                    }
-                    let geom2 = load_play_geometry(opts.target, next_file)?
-                    scene = geom2.0
-                    bsp = geom2.3
-                    anim.reset()
-                    vm_anim = AnimEntry {}
-                    dls.reset()
-                    occ.reset()
-                    interp.reset()
-                    prev_view_effects = 0
-                    prev_weaponframe = 0.0
-                    level = next_level.clone()
-                    game = bqgame.load_game_skill_parms(opts.target, next_level, cur_skill, parms)?
-                    snap = Snapshot.empty()
-                    game.fill_snapshot(mut snap)
-                    mixer.reset(game.srv.sound_data.len())
-                    fx.reset()
-                    fx.consume(game.srv.tempents.view_of(), game.srv.particles.view_of())
-                    messages.clear()
-                    handle_messages(mut messages, mut console, mut out, game.srv.messages.view_of(), snap.time)
-                    bob_time = 0.0
-                    log_seen = 0
-                    start_view = view_from_spawn(scene.spawn, look_override)
-                    view_angles = start_view
-                    keys = PlayKeys {}
-                    pending_impulse = 0
-                    last_ms = Sdl.get_ticks64()
-                    out.push_str("play: changelevel -> $next_level (carried parms: ${parms_summary(parms)})\n")
-                }
-                .None => {}
-            }
         }
 
         let (screen_w, screen_h) = window_drawable_size(window)
+        // R16: the camera renders the view blended between the previous and
+        // the latest tick's snapshot by the accumulator fraction (plan.alpha),
+        // so on a 3000 fps display the camera moves continuously instead of
+        // holding still for 30 frames and then jumping one tick. --fixed-dt
+        // has alpha 1.0 -> `rview` is exactly snap.view (unchanged output).
+        let rview = view_render(view_prev, view_cur, plan.alpha)
         // Quake pitch positive looks down; Camera.pitch positive looks up.
         // V_CalcRoll roll (degrees) is applied around the view forward; it is 0
         // in menus and while the console is open.
-        let camera_base = Camera.at(snap.view.origin[0], snap.view.origin[1], snap.view.origin[2] + bob, snap.view.angles[1] * DEG_TO_RAD, -snap.view.angles[0] * DEG_TO_RAD)
+        let camera_base = Camera.at(rview.origin[0], rview.origin[1], rview.origin[2] + bob, rview.angles[1] * DEG_TO_RAD, -rview.angles[0] * DEG_TO_RAD)
         let camera = camera_base.with_roll(roll * DEG_TO_RAD)
         let t_draw0 = std.perf.now_ns()
         Gl.clear_color(0.05, 0.06, 0.09, 1.0)
@@ -2616,10 +2678,10 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
         // dlights near the eye add per-vertex RGB on the gun.
         let t_vm0 = std.perf.now_ns()
         if !snap.invis && snap.health > 0.0 {
-            let vml = alias_light(bsp, snap.view.origin, scene.lightmaps.styles, true)
-            let vm_dl = dl_alias_set(dls, snap.time, snap.view.origin)
+            let vml = alias_light(bsp, rview.origin, scene.lightmaps.styles, true)
+            let vm_dl = dl_alias_set(dls, snap.time, rview.origin)
             tm.vm_cpu += std.perf.now_ns() - t_vm0
-            draw_viewmodel(mut pr, game.srv.models, snap.view, snap.viewmodel, bob, vml.1, vm_anim, move vm_dl, mut tm)
+            draw_viewmodel(mut pr, game.srv.models, rview, snap.viewmodel, bob, vml.1, vm_anim, move vm_dl, mut tm)
         } else {
             tm.vm_cpu += std.perf.now_ns() - t_vm0
         }
@@ -2812,6 +2874,13 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
     let lm_up_us = if lm.full_rebuilds > 0 { (lm.upload_ns / 1000 / lm.full_rebuilds).to_f32() } else { 0.0 }
     out.push_str("lightmap update: avg_us=${fmt0(lm_avg.to_f32())} max_us=${fmt0(lm_update_us_max.to_f32())} frames=$lm_update_frames full_rebuilds=${lm.full_rebuilds} fill_us=${fmt0(lm_full_us)} upload_us=${fmt0(lm_up_us)}\n")
     out.push_str("perf: fps=${fmt1(perf.fps)} frame_ms=${fmt2(perf.frame_ms)} game_us=${fmt0(perf.step_us)} snap_us=${fmt0(perf.snap_us)} draw_us=${fmt0(perf.draw_us)} swap_us=${fmt0(perf.swap_us)} other_us=${fmt0(perf.other_us)}\n")
+    // R16 fixed-tick simulation: game seconds simulated (steps * 10 ms) vs wall
+    // seconds since the loop started. Without a pause the two agree to within
+    // one tick at any render rate; --fixed-dt steps once per frame at its own
+    // dt and does not use the clock.
+    let sim_mode = if opts.fixed_dt > 0.0 { "fixed-dt" } else { "tick" }
+    let wall_s = (std.perf.now_ns() - start_ns).to_f32() * 1.0e-9
+    out.push_str("sim: mode=$sim_mode tick=${SIM_HZ}hz steps=${clock.steps} game_s=${fmt2(sim_seconds(clock.steps))} wall_s=${fmt2(wall_s)} dropped_ms=${fmt1(clock.dropped_ns.to_f32() * 0.000001)} clamped_frames=${clock.clamped_frames}\n")
     // R13 section timer averages (us/frame over all frames, timings.blood).
     let tn = tm.frames
     out.push_str("draw sections: clear_us=${fmt0(tm_avg_us(tm.clear, tn))} world_us=${fmt0(tm_avg_us(tm.world, tn))} sky_us=${fmt0(tm_avg_us(tm.sky, tn))} turb_us=${fmt0(tm_avg_us(tm.turb, tn))} brush_us=${fmt0(tm_avg_us(tm.brush, tn))} bsp_us=${fmt0(tm_avg_us(tm.bsp, tn))} alias_cpu_us=${fmt0(tm_avg_us(tm.alias_cpu, tn))} alias_gl_us=${fmt0(tm_avg_us(tm.alias_gl, tn))} alias_rebuilds=${pr.alias_rebuilds} alias_reuses=${pr.alias_reuses} sprite_us=${fmt0(tm_avg_us(tm.sprite, tn))} vm_cpu_us=${fmt0(tm_avg_us(tm.vm_cpu, tn))} vm_gl_us=${fmt0(tm_avg_us(tm.vm_gl, tn))} fx_us=${fmt0(tm_avg_us(tm.fx, tn))} halo_us=${fmt0(tm_avg_us(tm.halo, tn))} tint_us=${fmt0(tm_avg_us(tm.tint, tn))} hud_us=${fmt0(tm_avg_us(tm.hud, tn))} msgs_us=${fmt0(tm_avg_us(tm.msgs, tn))} overlay_us=${fmt0(tm_avg_us(tm.overlay, tn))}\n")

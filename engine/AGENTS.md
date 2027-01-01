@@ -1766,3 +1766,97 @@ Run `blood check` and `blood test` after edits (both auto-sync disk).
   force `alpha` -> 1.0 in the FS and diff (backup/restore by absolute path + md5). (5) `let mut`
   is refused; `LiquidParams` 14 floats is Copy; earlier water tint tests broke when tuning —
   assert ratios (b/r up, luma <= base) rather than absolute channel ordering on both textures.
+
+## Scars (blood 0.0.30, R16: fixed-tick simulation — exact game speed and no snagging at any render rate)
+
+- SYMPTOM (user, vsync off at ~3k fps): "everything runs SUPER fast and I get hung up on
+  everything, even just a flat path". CAUSE: play fed the wall delta straight to Game.step as
+  dt, measured with SDL_GetTicks64 (1 ms resolution) and clamped to >= 1 ms
+  (`dt = clamp((now_ms - last_ms) * 0.001, 0.001, 0.1)`, play.blood). Above 1000 rendered fps
+  most frames read 0 ms -> dt pinned to 1 ms -> 3000 one-ms steps per wall second at 3000 fps =
+  3x game speed. Measured on DP-3 novsync (old binary, 640x480): 15000 frames in 7.52 s wall
+  ran 16.15 s of game time (2.15x at ~2065 fps); the same wall time with the fix runs 14.93 s
+  of game. 1 ms steps are also the collision-drift regime the lift bug came from
+  (game/AGENTS.md "Pusher float drift at high fps"), but plain WALKING is not snagging at
+  1 ms in the server: a 3 s e1m1 spawn-corridor walk covers 590.0 units at 10 ms, 588.5 at
+  1/60, 571.5 at 2 ms and 582.4 at 1 ms (within 3%, Quake accel/friction dt-dependence), 0
+  stuck frames — the old high-fps "hung up" was the 3x rate slamming the player into geometry.
+- DESIGN: `tick.blood` (new): `SimClock` accumulates `std.perf.now_ns()` in INTEGER ns and
+  returns a `TickPlan { steps, alpha, dt }` per rendered frame. Fixed 100 Hz tick (`SIM_HZ=100`,
+  `SIM_TICK=0.01`, `SIM_TICK_NS=10_000_000`): at 10 ms a falling player moves g*dt*dt = 0.08
+  units per step, above DIST_EPSILON (0.03125), so SV_FlyMove keeps re-deriving the standing
+  contact each step (the drift regime starts around 160 Hz) and a 320 ups player moves 3.2
+  units/step (no tunnelling). 100 Hz is not tied to any refresh: 60 Hz display -> 1-2 ticks a
+  frame, 144 Hz -> 0-1, 3000 fps -> 0-1 every ~30 frames. `SIM_MAX_STEPS=8` (80 ms of catch-up
+  per frame) and `SIM_MAX_FRAME_NS=100 ms` (a stalled frame credits 100 ms); excess is DROPPED
+  and counted (`dropped_ns`, `clamped_frames`) so a hitch cannot spiral. `view_render` blends
+  the previous tick's snapshot view toward the latest by `alpha` (leftover accumulator / tick)
+  with `interp_lerp`/`interp_angles`; a > VIEW_SNAP_DIST (64 units) origin step
+  (teleport/respawn/changelevel) snaps the origin, angles always blend (shortest arc).
+  `TickPlan.fixed(dt)` is `--fixed-dt`: steps 1, alpha 1.0 (render the latest snapshot
+  untouched), dt = fixed ms clamped to 1 ms..0.1 s.
+- play.blood: loop locals `start_ns`, `clock = SimClock.new(...)`, `view_prev`/`view_cur`
+  (ViewState of the last two ticks), `step_index`; `plan` replaces the old dt computation and
+  `dt = plan.dt` is the wall seconds for render-side timers; every `last_ms = Sdl.get_ticks64()`
+  reset became `clock.reset(std.perf.now_ns())`, and the ones after a `fill_snapshot` also
+  reset `view_prev = view_cur = snap.view`. The playing block is now: mouse look (once) ->
+  `while s < plan.steps { build_play_cmd(keys, script, step_index, ...); game.step(tick_dt,
+  cmd); step_ns += ..; fill_snapshot; view_cur = snap.view; [debug overrides]; [fx-demo /
+  say-test pushes on the LAST tick]; fx.consume; dl_consume_tempents / dl_entity_effects /
+  muzzle edge; handle_messages; messages.expire; drain_logs; mixer.play_events; changelevel }`
+  and then ONCE per rendered frame: `fx.advance(dt)`, debug dlight, `dl_advance(dls,
+  snap.time, dt)`, `interp.advance(entities, dt)`, `anim.advance(entities, dt)`, vm_anim step,
+  bob_time += dt / roll, lightmap + pickup updates + occl, audio mix + queue fill. WHY THE
+  SPLIT: Game.step clears tempents/particles/sounds/messages at the START of the next step, so
+  with 2 ticks in one frame the first tick's events must be consumed before the second step
+  runs (otherwise every other tick's sounds/tempents/muzzle flash are lost); render-side
+  timers advance with wall dt so particles and blend timers stay smooth on frames that ran 0
+  ticks. The camera, viewmodel, viewmodel light and its dlight set use `rview =
+  view_render(view_prev, view_cur, plan.alpha)`; everything else still reads `snap.view`
+  (server truth, overlay, save). `build_play_cmd`'s frame argument is now `step_index`, so
+  `--play-input "walk=N"` = N ticks (10 ms each) in wall-clock play and N rendered frames
+  under `--fixed-dt` (step_index == presented there). USAGE updated.
+- window.blood free-fly: `last_ns = std.perf.now_ns()`, dt = ns * 1e-9 through `clamp_dt`
+  ([0, 0.1], no floor), so `realtime` (sky/turb/liquid animation, camera fly) is ns-smooth at
+  high fps; new line `freefly: realtime_s=<s> wall_s=<s> frames=N` (2419 fps: 1.65 / 1.65;
+  vsync 120: 4.98 / 5.00). Play summary adds `sim: mode=tick|fixed-dt tick=100hz steps=N
+  game_s=<steps*0.01> wall_s=<s since clock start> dropped_ms=.. clamped_frames=..`.
+- --fixed-dt IS UNCHANGED: baseline (0b5f035 build in a worktree) vs new with `--fixed-dt
+  16.6667 --play-input "walk=120,jump=8,fire=20" --frames 400 --screenshot-at 300` on Xvfb:
+  summary identical except the new `sim:` line, frame-300 PNG byte-identical; free-fly
+  `--fixed-dt 16.6667` slime-pit screenshot byte-identical. `--fixed-dt 1` still steps 1 ms
+  per frame (tiny-dt behaviour is deterministic and unchanged; walking is 1.5% slower than
+  10 ms, not snagged).
+- VERIFICATION (DP-3 `--window-pos 3840,0`, never DP-5; Xvfb :98 for fixed-dt):
+  - same args `--play-input "walk=300"`, 640x480, new binary: vsync 120 Hz ends at
+    (480, 268.3653, 46.03125), steps 599, game 5.99 / wall 6.01 s; --novsync ~2100-2200 fps
+    (15000 frames, 6.98 s wall) ends at EXACTLY the same (480, 268.3653, 46.03125), steps 695,
+    game 6.95 / wall 6.96, dropped 0, clamped 0 -> the tick simulation is render-rate
+    independent (same tick script = same end state).
+  - old binary, same args: 16.14872 s game for 7.52 s wall (2.15x), and because the script
+    phases counted rendered FRAMES, walk=300 lasted 0.14 s (ends y -224 instead of 269).
+  - long walk: new `--frames 32000 --play-input "walk=1500"` -> game 14.93 / wall 14.94, ends
+    y 687.97 (the corridor wall); old `--frames 15000 --play-input "walk=15000"` -> 16.09 s
+    game in 7.74 s wall, same end point.
+  - Xvfb smoke `--frames 300 --play-input "walk=60,jump=8,fire=20"`: steps 330, game 3.30 /
+    wall 3.32, ammo 24, fx spawned 120 alive_end 0, interp blends 264, glGetError 0; save/load
+    (`--save-at 120 --load-at 160`) and changelevel (e1m2) reset the clock (game 2.22 / wall
+    2.30 and 2.49 / 2.61 — the loading stall is dropped, not owed).
+  - gates: workspace `blood check` ok, `blood lint` 0, `blood test` 250/250 (engine 71/71),
+    engine `blood build` ok. New tests: tick.blood `sim clock exact ticks at any fps`,
+    `sim clock accumulator carry and alpha`, `sim clock cap drops excess and never spirals`,
+    `sim clock reset drops the pause backlog`, `view render interpolation` (60/144/240/1000/
+    3000/4000 fps: 1000 ticks in 10 s, integer walk_ns - steps*tick < one tick, carry exact);
+    game/phys_tests `bq phys walk at sim tick dt no snag` (e1m1 corridor at 10 ms and 1/60:
+    590.0 vs 588.5 units, 0 stuck frames, within 2%).
+- Friction: (1) The old `--play-input` phases counted rendered frames, so comparing "walk=N"
+  across speeds was apples to oranges — the first old-vs-new run looked like the old build
+  snagged (y -224) when its 300-frame script had simply finished in 0.14 s. Use the same tick
+  count (or a whole-run script) for A/B. (2) Game.step clears per-step queues at the START of
+  the step: anything that pushes into them (fx-demo, say-test) must do so after the last tick
+  of the frame, and every consumer must run inside the tick loop. (3) `fx.advance` was dropped
+  in the first split (fx alive_end=120 at exit) — the fixed-dt summary diff caught it; keep
+  that A/B as the guard. (4) `std.perf.now_ns()` needs no `needs` anywhere; `std.sys.Stdio`
+  inside an engine test needs a layer, so pure tests assert on integer values instead of
+  printing (and keep u64 subtractions non-negative in expected values). (5) `--screenshot-at`
+  /`--frames` stay rendered-frame based; only simulation and script input moved to ticks.

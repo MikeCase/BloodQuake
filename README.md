@@ -39,7 +39,7 @@ and the QuakeC VM doesn't know anything about Quake.
 | `game/` (`bqgame`) | Server: entity spawn from BSP entities, `SV_ClientThink`/`SV_Physics`, touch/think/pusher/toss/step, entity AABB clipping + hitscan/damage, movers, save/load, changelevel parms, snapshot, console commands |
 | `engine/` (`bqengine`) | SDL2 + OpenGL binary: input, world/brush/alias/sprite/viewmodel renderer, per-pixel lightmaps + 64 lightstyles, dlights + occlusion + flashblend, anisotropic filtering, fixed-function GL + a GLSL 1.20 liquid shader, HUD, messages, menus, console, debug overlay, F12 screenshots, audio mixer |
 
-About 45k lines of Blood including tests, 244 tests, `blood check` and `blood lint` clean.
+About 46k lines of Blood including tests, 250 tests, `blood check` and `blood lint` clean.
 
 ## Build and run
 

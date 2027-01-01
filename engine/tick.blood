@@ -1,0 +1,323 @@
+// Copyright (C) 1996-1997 Id Software, Inc.
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License
+// as published by the Free Software Foundation; either version 2
+// of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+//
+// See the GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program; if not, write to the Free Software
+// Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+//
+// R16 fixed-tick simulation scheduler for play mode.
+//
+// The render loop runs as fast as the display allows (60 Hz vsync, 120/144 Hz
+// monitors, 1000-3000+ fps with vsync off) but `Game.step` is called at a
+// FIXED tick so play behaves the same at every render rate:
+//
+//   - Wall-clock game speed is exact. The old loop fed the wall delta straight
+//     to Game.step as dt, measured with SDL_GetTicks64 (1 ms resolution) and
+//     clamped to >= 1 ms: above 1000 rendered fps most frames read 0 ms, so dt
+//     pinned to 1 ms and 3000 fps ran 3000 one-ms steps per wall second = 3x
+//     game speed ("everything runs SUPER fast"). Here the wall clock is
+//     std.perf.now_ns() in integer nanoseconds and only whole 10 ms ticks are
+//     simulated; the leftover fraction stays in the accumulator and is spent
+//     on the next tick, so game time == wall time exactly over any run.
+//   - Collision stays in the regime it was tuned for. At 10 ms a falling player
+//     moves g*dt*dt = 0.08 units per step, above DIST_EPSILON (0.03125), so
+//     SV_FlyMove's floor trace keeps re-deriving the standing contact every
+//     step and origins cannot drift into hulls. At the old 1 ms floor it was
+//     0.0008, the trace fraction clamped to 0 and the player sank a few ulps
+//     per frame until every wall snagged (game/AGENTS.md "Pusher float drift
+//     at high fps"). A 320 ups player moves 3.2 units per step, far below the
+//     16-unit box half-width, so nothing tunnels. 100 Hz is also the highest
+//     rate that stays above that floor (the drift regime starts around 160 Hz).
+//   - The tick is not tied to any display refresh: a 60 Hz display runs 1-2
+//     ticks a frame, a 144 Hz display 0-1, a 3000 fps run 0-1 every ~30
+//     frames. The renderer interpolates the view between the last two tick
+//     snapshots by `alpha` (view_render) and the entity layer already
+//     interpolates, so motion stays smooth at any render rate.
+//
+// `--fixed-dt` bypasses the clock (TickPlan.fixed): exactly one Game.step per
+// rendered frame with the caller's dt and alpha 1.0 (render the latest
+// snapshot, no interpolation), so the frame-deterministic A/B runs keep their
+// exact numbers.
+
+namespace bqengine
+
+/// Simulation tick rate (Hz).
+pub const SIM_HZ: u64 = 100
+/// One tick in nanoseconds.
+pub const SIM_TICK_NS: u64 = 1_000_000_000 / SIM_HZ
+/// One tick in seconds, the dt of every `Game.step` in wall-clock play.
+pub const SIM_TICK: f32 = 0.01
+/// Most ticks a single rendered frame may run (80 ms of catch-up). A longer
+/// hitch keeps this many and the rest of the owed time is dropped, so a slow
+/// frame cannot spiral into a death loop.
+pub const SIM_MAX_STEPS: u64 = 8
+/// Longest wall delta one frame may contribute (100 ms, the old dt clamp):
+/// a stall or debugger pause is treated as 100 ms and stays within the cap.
+pub const SIM_MAX_FRAME_NS: u64 = 100_000_000
+/// View interpolation snap distance: one tick of legit motion is ~3-6 units
+/// (a teleport, respawn or changelevel is far larger; sliding the camera
+/// across the map for a tick looks wrong, so those snap).
+pub const VIEW_SNAP_DIST: f32 = 64.0
+
+/// What the render frame does with the simulation this frame.
+///   steps  - `Game.step(SIM_TICK, ..)` calls to run
+///   alpha  - [0,1) interpolation fraction between the previous and the latest
+///            tick for `view_render` (1.0 = render the latest snapshot as is)
+///   dt     - wall seconds this frame, for render-side timers (fps, bob,
+///            particle advance, blend timers)
+@derive(Copy, Show)
+pub struct TickPlan {
+    pub steps: u64 = 0
+    pub alpha: f32 = 1.0
+    pub dt: f32 = 0.0
+}
+
+/// The `--fixed-dt` plan: one step per rendered frame, no interpolation.
+pub fn TickPlan.fixed(dt: f32) -> TickPlan {
+    TickPlan { steps: 1, alpha: 1.0, dt }
+}
+
+@derive(Copy, Show)
+pub struct SimClock {
+    pub last_ns: u64 = 0
+    /// ns accumulated toward the next tick (always < SIM_TICK_NS).
+    pub acc_ns: u64 = 0
+    /// Total ticks run (game time = steps * SIM_TICK).
+    pub steps: u64 = 0
+    /// Owed time dropped by the per-frame cap.
+    pub dropped_ns: u64 = 0
+    /// Frames whose wall delta exceeded SIM_MAX_FRAME_NS (clamped).
+    pub clamped_frames: u64 = 0
+}
+
+pub fn SimClock.new(now_ns: u64) -> SimClock {
+    SimClock { last_ns: now_ns }
+}
+
+/// Re-base after an idle period (menu resume, console close, load, restart,
+/// changelevel): the time spent there is not owed to the simulation.
+pub fn SimClock.reset(mut c: SimClock, now_ns: u64) {
+    c.last_ns = now_ns
+    c.acc_ns = 0
+}
+
+/// Advance the clock to `now_ns` and plan this frame. Integer nanoseconds:
+/// no rounding drift over any number of frames. A non-advancing or backwards
+/// clock contributes 0 (never underflows).
+pub fn SimClock.frame(mut c: SimClock, now_ns: u64) -> TickPlan {
+    let elapsed = if now_ns > c.last_ns { now_ns - c.last_ns } else { 0 }
+    c.last_ns = now_ns
+    if elapsed > SIM_MAX_FRAME_NS {
+        c.clamped_frames += 1
+    }
+    let frame_ns = if elapsed > SIM_MAX_FRAME_NS { SIM_MAX_FRAME_NS } else { elapsed }
+    c.acc_ns += frame_ns
+    let due = c.acc_ns / SIM_TICK_NS
+    let steps = if due > SIM_MAX_STEPS { SIM_MAX_STEPS } else { due }
+    if due > SIM_MAX_STEPS {
+        let drop_ns = (due - SIM_MAX_STEPS) * SIM_TICK_NS
+        c.dropped_ns += drop_ns
+        c.acc_ns -= drop_ns
+    }
+    c.acc_ns -= steps * SIM_TICK_NS
+    c.steps += steps
+    TickPlan {
+        steps
+        alpha: c.acc_ns.to_f32() / SIM_TICK_NS.to_f32()
+        dt: frame_ns.to_f32() * 1.0e-9
+    }
+}
+
+/// Game seconds the clock has simulated (steps * tick) for `ns` of wall time.
+pub fn sim_seconds(steps: u64) -> f32 {
+    steps.to_f32() * SIM_TICK
+}
+
+/// The view state to render this frame: blend the previous tick's snapshot
+/// view toward the latest one by `alpha` (0 = previous, 1 = latest). `alpha`
+/// is the leftover accumulator fraction, so the camera moves on every rendered
+/// frame and trails the server by less than one tick. `alpha >= 1.0` (the
+/// `--fixed-dt` runs) returns `cur` untouched. A single-tick jump larger than
+/// VIEW_SNAP_DIST (teleport, respawn, changelevel) snaps the origin; angles
+/// always blend along the shortest arc (a fixangle turn simply blends over the
+/// rest of the tick, which is at most 10 ms of frames).
+pub fn view_render(prev: ViewState, cur: ViewState, alpha: f32) -> ViewState {
+    if alpha >= 1.0 {
+        return cur
+    }
+    let a = if alpha < 0.0 { 0.0 } else { alpha }
+    let dx = cur.origin[0] - prev.origin[0]
+    let dy = cur.origin[1] - prev.origin[1]
+    let dz = cur.origin[2] - prev.origin[2]
+    let origin = if dx * dx + dy * dy + dz * dz > VIEW_SNAP_DIST * VIEW_SNAP_DIST {
+        cur.origin
+    } else {
+        interp_lerp(prev.origin, cur.origin, a)
+    }
+    ViewState { origin, angles: interp_angles(prev.angles, cur.angles, a) }
+}
+
+//=============================================================================
+// Tests
+//=============================================================================
+
+priv fn t_bq_tick_near(a: f32, b: f32, eps: f32) -> bool {
+    let d = a - b
+    if d < 0.0 {
+        -d <= eps
+    } else {
+        d <= eps
+    }
+}
+
+/// Run `frames` frames of `frame_ns` each; returns the clock.
+priv fn t_bq_tick_run(clock: SimClock, frame_ns: u64, frames: u64) -> SimClock {
+    let c = clock
+    let now = c.last_ns
+    let f = 0u64
+    while f < frames {
+        now += frame_ns
+        let _ = c.frame(now)
+        f += 1
+    }
+    c
+}
+
+test "sim clock exact ticks at any fps" {
+    // 10 wall seconds of 60 Hz frames (16.666667 ms) = 1000 ticks, exact;
+    // the old ms clock pinned dt to 1 ms and ran 3x fast at 3000 fps.
+    let c60 = t_bq_tick_run(SimClock.new(0), 16_666_667, 600)
+    assert c60.steps == 1000
+    assert c60.dropped_ns == 0 && c60.clamped_frames == 0
+    // 3000 fps (333_333 ns): 30000 frames = 9.99999 s -> 999 ticks, clock left
+    // 999.99 - 999*10 = 0.99999 ms in the accumulator (carried, not lost).
+    let c3k = t_bq_tick_run(SimClock.new(0), 333_333, 30000)
+    assert c3k.steps == 999
+    assert c3k.acc_ns == 333_333 * 30000 - 999 * SIM_TICK_NS
+    assert c3k.acc_ns == 9_990_000
+    // One more frame completes the 1000th tick.
+    let c3k2 = t_bq_tick_run(c3k, 333_333, 1)
+    assert c3k2.steps == 1000
+    // 60, 144, 240, 1000, 3000, 4000 fps all reach 1000 ticks in ~10 s.
+    let fps: Vec<u64> = [60, 144, 240, 1000, 3000, 4000]
+    let fi = 0u64
+    while fi < fps.len() {
+        let ns = 1_000_000_000 / fps[fi]
+        let frames = fps[fi] * 10
+        let c = t_bq_tick_run(SimClock.new(0), ns, frames)
+        // Exact integer check: game time (steps * tick) never runs ahead of
+        // wall time and lags it by less than one tick (the accumulator carry).
+        let wall_ns = ns * frames
+        let game_ns = c.steps * SIM_TICK_NS
+        assert game_ns <= wall_ns
+        assert wall_ns - game_ns < SIM_TICK_NS
+        assert c.acc_ns == wall_ns - game_ns
+        assert c.steps >= 999 && c.steps <= 1000
+        assert c.dropped_ns == 0 && c.clamped_frames == 0
+        fi += 1
+    }
+}
+
+test "sim clock accumulator carry and alpha" {
+    // 1 ms frames: 9 frames owe nothing, the 10th runs one tick.
+    let c = SimClock.new(1_000_000_000)
+    let now = 1_000_000_000u64
+    let i = 0u64
+    while i < 9 {
+        let p = c.frame(now + (i + 1) * 1_000_000)
+        assert p.steps == 0
+        assert t_bq_tick_near(p.alpha, ((i + 1).to_f32() * 0.1), 0.001)
+        i += 1
+    }
+    let p10 = c.frame(now + 10_000_000)
+    assert p10.steps == 1
+    assert p10.alpha < 0.001
+    assert c.steps == 1 && c.acc_ns == 0
+    // 4 ms into the next tick: no step yet, alpha 0.4.
+    let p11 = c.frame(now + 14_000_000)
+    assert p11.steps == 0 && t_bq_tick_near(p11.alpha, 0.4, 0.001)
+    assert t_bq_tick_near(p11.dt, 0.004, 0.0001)
+    // 6 ms more completes it (alpha 0).
+    let p12 = c.frame(now + 20_000_000)
+    assert p12.steps == 1 && p12.alpha < 0.001
+    // The remainder is carried, never dropped: over 3000 one-ms frames the
+    // ticks are exactly 300 and the accumulator ends at 0.
+    let c2 = t_bq_tick_run(SimClock.new(0), 1_000_000, 3000)
+    assert c2.steps == 300 && c2.acc_ns == 0
+}
+
+test "sim clock cap drops excess and never spirals" {
+    // One 500 ms hitch: the frame clamp credits 100 ms, so 10 ticks are owed,
+    // 8 run and the 2 that do not fit (20 ms) are dropped, counted, and the
+    // remainder stays carried.
+    let c = SimClock.new(0)
+    let p = c.frame(500_000_000)
+    assert p.steps == SIM_MAX_STEPS
+    assert c.dropped_ns == 20_000_000 && c.clamped_frames == 1
+    assert c.acc_ns == 0
+    assert t_bq_tick_near(p.dt, 0.1, 0.0001)
+    // A 95 ms stall (under the clamp): 9 owed, 8 run, 10 ms dropped.
+    let c2 = SimClock.new(0)
+    let p2 = c2.frame(95_000_000)
+    assert p2.steps == 8 && c2.dropped_ns == 10_000_000 && c2.clamped_frames == 0
+    assert c2.acc_ns == 5_000_000 && t_bq_tick_near(p2.alpha, 0.5, 0.001)
+    // Sustained 120 Hz-ish load: 12 ms frames -> 1 step and a 2 ms carry, no
+    // drop, and after 100 frames the wall time equals game time + carry.
+    let c3 = t_bq_tick_run(SimClock.new(0), 12_000_000, 100)
+    assert c3.dropped_ns == 0 && c3.clamped_frames == 0
+    assert c3.steps == 120 && c3.acc_ns == 0
+    // A backwards / stalled clock contributes nothing and cannot underflow.
+    let c4 = SimClock.new(1000)
+    let p4 = c4.frame(500)
+    assert p4.steps == 0 && c4.acc_ns == 0 && c4.last_ns == 500
+    let p5 = c4.frame(500)
+    assert p5.steps == 0 && p5.dt == 0.0
+}
+
+test "sim clock reset drops the pause backlog" {
+    let c = SimClock.new(0)
+    // 30 ms pass while paused: would be 3 ticks; reset (menu resume) drops it.
+    c.reset(30_000_000)
+    assert c.acc_ns == 0
+    let p = c.frame(38_000_000)
+    assert p.steps == 0 && t_bq_tick_near(p.alpha, 0.8, 0.001)
+    // fixed-dt plan: one step, no interpolation.
+    let pf = TickPlan.fixed(0.0166667)
+    assert pf.steps == 1 && pf.alpha == 1.0 && t_bq_tick_near(pf.dt, 0.0166667, 0.00001)
+}
+
+test "view render interpolation" {
+    let a = ViewState { origin: [0.0, 0.0, 0.0], angles: [0.0, 90.0, 0.0] }
+    let b = ViewState { origin: [10.0, 0.0, 4.0], angles: [2.0, 90.0, 0.0] }
+    let mid = view_render(a, b, 0.5)
+    assert t_bq_tick_near(mid.origin[0], 5.0, 0.0001) && t_bq_tick_near(mid.origin[2], 2.0, 0.0001)
+    assert t_bq_tick_near(mid.angles[0], 1.0, 0.0001)
+    // alpha 1 (fixed-dt) returns the latest snapshot view untouched.
+    let same = view_render(a, b, 1.0)
+    assert same.origin[0] == 10.0 && same.angles[0] == 2.0
+    // Yaw blends along the shortest arc.
+    let y1 = view_render(ViewState { origin: [0.0, 0.0, 0.0], angles: [0.0, 170.0, 0.0] }, ViewState { origin: [0.0, 0.0, 0.0], angles: [0.0, -170.0, 0.0] }, 0.5)
+    assert t_bq_tick_near(y1.angles[1], 180.0, 0.01)
+    // A teleport-sized origin step snaps the origin but still blends angles.
+    let t1 = view_render(ViewState { origin: [0.0, 0.0, 0.0], angles: [0.0, 0.0, 0.0] }, ViewState { origin: [500.0, 0.0, 0.0], angles: [0.0, 90.0, 0.0] }, 0.5)
+    assert t1.origin[0] == 500.0
+    assert t_bq_tick_near(t1.angles[1], 45.0, 0.01)
+    // A fixangle-sized turn blends along the shortest arc (180 stays 180).
+    let t2 = view_render(ViewState { origin: [0.0, 0.0, 0.0], angles: [0.0, 0.0, 0.0] }, ViewState { origin: [1.0, 0.0, 0.0], angles: [0.0, 180.0, 0.0] }, 0.5)
+    assert t_bq_tick_near(t2.angles[1], 90.0, 0.01)
+    assert t_bq_tick_near(t2.origin[0], 0.5, 0.0001)
+    // A walking step (3.2 units per tick at 320 ups) blends, never snaps.
+    let t3 = view_render(ViewState { origin: [480.0, -352.0, 89.0], angles: [0.0, 90.0, 0.0] }, ViewState { origin: [480.0, -348.8, 89.0], angles: [0.0, 90.0, 0.0] }, 0.25)
+    assert t_bq_tick_near(t3.origin[1], -351.2, 0.001)
+    assert t_bq_tick_near(t3.origin[0], 480.0, 0.0001)
+}

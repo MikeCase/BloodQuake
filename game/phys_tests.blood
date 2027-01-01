@@ -761,3 +761,67 @@ test "bq phys lift crush still fires when deeply blocked" {
         assert game.srv.stats.pushes_touched == 0
     }
 }
+
+test "bq phys walk at sim tick dt no snag" {
+    provide { std.sys.Host } {
+        let maybe = t_bq_p_id1()?
+        let .Some(dir) = maybe else {
+            return
+        }
+        // R16: play steps the server at a fixed 100 Hz (bqengine SIM_TICK =
+        // 0.01 s) instead of the render frame's dt. Walking the e1m1 spawn
+        // corridor at that dt, and at 1/60 s for comparison, must never leave
+        // the player stuck in geometry and must cover the full distance.
+        // (The pusher drift scar is the movers' variant of the same tiny-dt
+        // regime; this pins the plain walking path at the tick the engine uses.)
+        let dts: Vec<f32> = [0.01, 1.0 / 60.0]
+        let dists: Vec<f32> = [0.0, 0.0]
+        let di = 0u64
+        while di < dts.len() {
+            let dt = dts[di]
+            let game = load_game(dir, "e1m1")?
+            let f = game.srv.fields
+            let idle = t_bq_play_cmd(0.0, 0.0, 0.0, 0, 0, 90.0)
+            let f0 = 0u64
+            while f0 < 10 {
+                game.step(dt, idle)
+                f0 += 1
+            }
+            let p0 = t_bq_porg(game.vm, game.srv)
+            let cmd = t_bq_play_cmd(200.0, 0.0, 0.0, 0, 0, 90.0)
+            let frames = (3.0 / dt).to_u64()
+            let stuck = 0u64
+            let minz = p0[2]
+            let fi = 0u64
+            while fi < frames {
+                game.step(dt, cmd)
+                fi += 1
+                let p = t_bq_porg(game.vm, game.srv)
+                if p[2] < minz {
+                    minz = p[2]
+                }
+                if bq_test_entity_position(game.vm, game.srv, PLAYER_EDICT) {
+                    stuck += 1
+                }
+            }
+            let p1 = t_bq_porg(game.vm, game.srv)
+            let hp = bq_ef(game.vm, PLAYER_EDICT, f.health)
+            let dist = p1[1] - p0[1]
+            dists[di] = dist
+            std.sys.Stdio.eprintln("tick walk dt=${dt} frames=${frames}: y ${p0[1]} -> ${p1[1]} dist=${dist} endz=${p1[2]} minz=${minz} stuck=${stuck} hp=${hp} unstuck=${game.srv.stats.unstuck} qcerr=${game.srv.stats.qc_errors}")
+            assert !game.srv.faulted
+            assert game.srv.stats.qc_errors == 0
+            assert stuck == 0
+            assert hp == 100.0
+            // down the spawn ramp and along the corridor, never through the floor
+            assert dist > 500.0
+            assert minz > 23.9 && p1[2] > 23.9 && p1[2] < 47.0
+            di += 1
+        }
+        // the walk speed barely depends on the tick (Quake accel/friction are
+        // dt-scaled): 100 Hz vs 60 Hz within 2%
+        let diff = dists[0] - dists[1]
+        let adiff = if diff < 0.0 { -diff } else { diff }
+        assert adiff < dists[1] * 0.02
+    }
+}
