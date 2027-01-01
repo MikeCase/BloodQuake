@@ -37,14 +37,14 @@ and the QuakeC VM doesn't know anything about Quake.
 | `q1fs/` (`q1fs`) | Data and geometry: PAK/FS, BSP29 + hulls, WAD/MDL/SPR, palette, world/submodel batches, lightmaps + mips, sky/turb classification, `ModelStore` (including standalone BSP pickup models), collision and player-move primitives, `R_LightPoint` sampling |
 | `qc/` (`q1qc`) | QuakeC VM: `progs.dat` loader, all 66 opcodes, edict/global arenas, builtin table, `HostOps` host trait (callbacks get `mut Vm`, `execute` is re-entrant) |
 | `game/` (`bqgame`) | Server: entity spawn from BSP entities, `SV_ClientThink`/`SV_Physics`, touch/think/pusher/toss/step, entity AABB clipping + hitscan/damage, movers, save/load, changelevel parms, snapshot, console commands |
-| `engine/` (`bqengine`) | SDL2 + OpenGL binary: input, world/brush/alias/sprite/viewmodel renderer, per-pixel lightmaps + 64 lightstyles, dlights + occlusion + flashblend, anisotropic filtering, fixed-function GL, HUD, messages, menus, console, debug overlay, F12 screenshots, audio mixer |
+| `engine/` (`bqengine`) | SDL2 + OpenGL binary: input, world/brush/alias/sprite/viewmodel renderer, per-pixel lightmaps + 64 lightstyles, dlights + occlusion + flashblend, anisotropic filtering, fixed-function GL + a GLSL 1.20 liquid shader, HUD, messages, menus, console, debug overlay, F12 screenshots, audio mixer |
 
-About 41k lines of Blood including tests, 241 tests, `blood check` and `blood lint` clean.
+About 44k lines of Blood including tests, 242 tests, `blood check` and `blood lint` clean.
 
 ## Build and run
 
 You need Linux x86-64-v3 (glibc), Clang 16+, the Blood compiler at `~/.blood/bin/blood` (built and
-tested on 0.0.23 through 0.0.30), SDL2 and OpenGL 1.3+ (Mesa or NVIDIA), plus your own `id1` folder
+tested on 0.0.23 through 0.0.30), SDL2 and OpenGL 1.3+ / GLSL 1.20 (Mesa or NVIDIA), plus your own `id1` folder
 from Steam, GOG or retail Quake.
 
 ```bash
@@ -129,7 +129,9 @@ The goal is to behave like id's GPL engine, not to reinvent it.
 - Rendering: per-pixel lightmaps (4,563 faces on e1m1, RGB atlas, multitexture), 64 animated
   lightstyles (`R_AnimateLight`/`R_BuildLightMap`), mipmapped linearly filtered textures with
   anisotropic filtering where the GL extension exists (up to 8×), GLQuake's two-layer scrolling
-  sky, turbulent liquids, entity and pickup lightmap sampling (`R_LightPoint` clamps; pickup boxes
+  sky, shader turbulent liquids (GLSL 1.20 fragment warp on the original un-subdivided turb triangles,
+  falling back to the GLQuake vertex warp when GL 2.0 or the shader is unavailable, or with
+  `--no-shader-liquid`), entity and pickup lightmap sampling (`R_LightPoint` clamps; pickup boxes
   get their own lightmapped atlases), dynamic lights (muzzle flash, explosions,
   lava/teleport/lightning, `EF_BRIGHTLIGHT`/`EF_DIMLIGHT`, `gl_flashblend` halos) with ray-traced
   lightmap occlusion (world hull + brush entities, bilinear lattice masks cached per light) and an
