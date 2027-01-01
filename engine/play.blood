@@ -62,6 +62,14 @@ priv const PLAY_F5: u32 = 62
 priv const PLAY_F9: u32 = 66
 priv const PLAY_LEFT: u32 = 80
 priv const PLAY_RIGHT: u32 = 79
+// R19 automap: Tab (scancode 43) toggles the map overlay in play; the zoom
+// keys are - / = and keypad - / +. SDL_MOUSEWHEEL type id (SDL_events.h).
+priv const PLAY_TAB: u32 = 43
+priv const PLAY_MINUS: u32 = 45
+priv const PLAY_EQUALS: u32 = 46
+priv const PLAY_KP_MINUS: u32 = 86
+priv const PLAY_KP_PLUS: u32 = 87
+priv const PLAY_MOUSEWHEEL: u32 = 0x403
 /// Quicksave slot path, relative to the engine's working directory.
 pub const SAVE_PATH: str = "quicksave.bqs"
 
@@ -1517,6 +1525,10 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
     let wstats = geom.1
     let palette = geom.2
     let bsp = geom.3
+    // R19 automap: top-down wall segments built once per map load from the
+    // world model's faces (skipped entirely with --no-automap so the closed
+    // path costs nothing). Rebuilt on changelevel.
+    let amap = if opts.no_automap { automap_empty() } else { automap_build(bsp) }
     let cur_skill: i32 = 1
     let game = bqgame.load_game_skill(opts.target, level, cur_skill)?
     let t_load2 = std.perf.now_ns()
@@ -1645,6 +1657,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
     out.push_str("lightmaps: faces=${wstats.lightmap_faces} atlases=${wstats.lightmap_atlases} texels=${wstats.lightmap_texels}\n")
     out.push_str(ao_baked_line(scene.ao))
     out.push_byte('\n')
+    out.push_str("automap: ${automap_status_text(amap, opts.no_automap)}\n")
     out.push_str("play: level=$level game_models=${game.srv.models.count()} game_models_version=${game.srv.models.version()} faulted=${faulted_text(game.srv.faulted)}\n")
     out.push_str("snapshot: entities=${snap.entities.len()} brush=$start_brush bsp=$start_bsp alias=$start_alias sprite=$start_sprite placeholder=$start_ph\n")
     append_viewmodel_line(mut out, game.srv.models, snap.viewmodel)
@@ -1673,6 +1686,9 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
     }
     if opts.menu_at > 0 {
         out.push_str("debug: pause menu opens at frame ${opts.menu_at}\n")
+    }
+    if opts.automap_at > 0 {
+        out.push_str("debug: automap opens at frame ${opts.automap_at}\n")
     }
     if opts.toggle_fs_after > 0 {
         out.push_str("debug: fullscreen toggles at frame ${opts.toggle_fs_after}\n")
@@ -1751,7 +1767,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
     // Screen state: SCREEN_GAME, or a MENU_* kind (pause / main / skill /
     // options). Interactive runs start at the main menu; scripted/--frames
     // runs start in game unless --main-menu forces the menu.
-    let start_in_menu = opts.main_menu || (opts.frames == 0 && opts.play_input.len() == 0 && opts.menu_at == 0 && opts.console_cmd.len() == 0)
+    let start_in_menu = opts.main_menu || (opts.frames == 0 && opts.play_input.len() == 0 && opts.menu_at == 0 && opts.automap_at == 0 && opts.console_cmd.len() == 0)
     let screen: u8 = if start_in_menu { MENU_MAIN } else { SCREEN_GAME }
     let menu_sel: u64 = 0
     let menu_mesh = Vec.with_capacity(4096)
@@ -1908,6 +1924,16 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
     // R10 screenshots: F12 / PrintScreen, console `screenshot`, --screenshot-at N.
     let shot_pending = false
     let shot_at_done = false
+    // R19 automap state: open flag (Tab toggles it in play), zoom step index,
+    // toggle count for the summary and the draw cost while the map is shown.
+    // The flag resets to false on every menu/console enter, changelevel, new
+    // game, load and restart; the map is never shown while a menu or the
+    // console is open.
+    let automap_open = false
+    let automap_zoom_idx: u64 = 0
+    let automap_toggles: u64 = 0
+    let automap_frames: u64 = 0
+    let automap_draw_ns: u64 = 0
 
     while running && !frame_done(presented, opts.frames) {
         let frame_t0 = std.perf.now_ns()
@@ -1928,7 +1954,14 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
             menu_sel = 0
             keys = PlayKeys {}
             pending_impulse = 0
+            automap_open = false
             Sdl.set_relative_mouse_mode(0)
+        }
+        // Debug hook: open the automap overlay at frame N while playing (same
+        // state change as pressing Tab; deterministic screenshots).
+        if opts.automap_at > 0 && presented == opts.automap_at && screen == SCREEN_GAME && !console.open && !opts.no_automap && !automap_open {
+            automap_open = true
+            automap_toggles += 1
         }
 
         let t_ev0 = std.perf.now_ns()
@@ -2002,6 +2035,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
                         Sdl.start_text_input()
                         keys = PlayKeys {}
                         pending_impulse = 0
+                        automap_open = false
                         Sdl.set_relative_mouse_mode(0)
                         out.push_str("console: [open]\n")
                         if console.lines.len() == 0 {
@@ -2012,7 +2046,26 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
                         menu_sel = 0
                         keys = PlayKeys {}
                         pending_impulse = 0
+                        automap_open = false
                         Sdl.set_relative_mouse_mode(0)
+                    } else if down && !repeat && sc == PLAY_TAB {
+                        // R19 automap toggle (play only). --no-automap makes Tab
+                        // a no-op. A later lane adds a rebindable action and a
+                        // Settings.no_automap / Options row on top of this.
+                        if !opts.no_automap {
+                            automap_open = !automap_open
+                            automap_toggles += 1
+                        }
+                    } else if down && (sc == PLAY_MINUS || sc == PLAY_KP_MINUS) {
+                        // Zoom out (automap open only).
+                        if automap_open {
+                            automap_zoom_idx = zoom_step(automap_zoom_idx, -1)
+                        }
+                    } else if down && (sc == PLAY_EQUALS || sc == PLAY_KP_PLUS) {
+                        // Zoom in (automap open only).
+                        if automap_open {
+                            automap_zoom_idx = zoom_step(automap_zoom_idx, 1)
+                        }
                     } else if sc == SDL_SCANCODE_W {
                         keys.forward = down
                     } else if sc == SDL_SCANCODE_S {
@@ -2099,6 +2152,17 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
                             }
                             .None => {}
                         }
+                    }
+                }
+            } else if kind == PLAY_MOUSEWHEEL {
+                // SDL_MouseWheelEvent: x int32 at byte 16, y int32 at byte 20
+                // (+y = wheel up). R19: wheel zooms the automap while open.
+                if screen == SCREEN_GAME && !console.open && automap_open {
+                    let wy = event_u32(event, 20).to_i32()
+                    if wy > 0 {
+                        automap_zoom_idx = zoom_step(automap_zoom_idx, 1)
+                    } else if wy < 0 {
+                        automap_zoom_idx = zoom_step(automap_zoom_idx, -1)
                     }
                 }
             } else if kind == SDL_MOUSEMOTION {
@@ -2213,12 +2277,15 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
             menu_sel = 0
             keys = PlayKeys {}
             pending_impulse = 0
+            automap_open = false
             Sdl.set_relative_mouse_mode(0)
         } else if pending == ACT_NEW_GAME {
             screen = MENU_SKILL
             menu_sel = 1
         } else if pending == ACT_START_SKILL {
             cur_skill = menu_sel.to_i32()
+            automap_open = false
+            automap_zoom_idx = 0
             clear_play_textures(mut pr)
             game = bqgame.load_game_skill(opts.target, level, cur_skill)?
             snap = Snapshot.empty()
@@ -2256,6 +2323,8 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
         } else if pending == ACT_LOAD {
             match do_load(opts.target, level, cur_skill, mut out) {
                 .Some(loaded) => {
+                    automap_open = false
+                    automap_zoom_idx = 0
                     clear_play_textures(mut pr)
                     game = loaded
                     snap = Snapshot.empty()
@@ -2342,6 +2411,8 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
             vsync_dirty = true
             apply_vsync(settings, cfg_settings, display_dirty, vsync_dirty, mut out)
         } else if pending == ACT_RESTART {
+            automap_open = false
+            automap_zoom_idx = 0
             clear_play_textures(mut pr)
             game = bqgame.load_game_skill(opts.target, level, cur_skill)?
             snap = Snapshot.empty()
@@ -2438,9 +2509,14 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
             // Mouse look in Quake convention: mouse up (dy < 0) looks up
             // (pitch decreases); mouse right (dx > 0) turns right (yaw
             // decreases). Settings scale the base 0.15 deg/px and can invert Y.
-            let (d_pitch, d_yaw) = look_delta(settings, mouse_dx, mouse_dy)
-            view_angles[0] = std.f32.clamp(view_angles[0] + d_pitch, -PLAY_MAX_PITCH, PLAY_MAX_PITCH)
-            view_angles[1] += d_yaw
+            // R19: the mouse-look delta is ignored while the automap overlay is
+            // open (you are looking at the map, not aiming) — keyboard movement,
+            // firing and the game itself keep running underneath.
+            if !automap_open {
+                let (d_pitch, d_yaw) = look_delta(settings, mouse_dx, mouse_dy)
+                view_angles[0] = std.f32.clamp(view_angles[0] + d_pitch, -PLAY_MAX_PITCH, PLAY_MAX_PITCH)
+                view_angles[1] += d_yaw
+            }
 
             // R16 fixed-tick simulation: `plan.steps` 100 Hz ticks this frame
             // (0 for most frames at 1000+ fps, 1-2 at 60 Hz vsync); --fixed-dt
@@ -2543,6 +2619,9 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
                         let geom2 = load_play_geometry(opts.target, next_file, !opts.no_ao)?
                         scene = geom2.0
                         bsp = geom2.3
+                        amap = if opts.no_automap { automap_empty() } else { automap_build(bsp) }
+                        automap_open = false
+                        automap_zoom_idx = 0
                         anim.reset()
                         vm_anim = AnimEntry {}
                         dls.reset()
@@ -2571,6 +2650,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
                         out.push_str("play: changelevel -> $next_level (carried parms: ${parms_summary(parms)})\n")
                         out.push_str(ao_baked_line(scene.ao))
                         out.push_byte('\n')
+                        out.push_str("automap: ${automap_status_text(amap, opts.no_automap)}\n")
                     }
                     .None => {}
                 }
@@ -2811,6 +2891,17 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
             draw_messages(hud.font_tex, messages, snap.time, screen_w, screen_h, mut menu_mesh)
         }
         tm.msgs += std.perf.now_ns() - t_m0
+        // R19 automap overlay: drawn after the HUD/tint/messages and before the
+        // debug overlay and cursor, so F3, the console and menus stay on top.
+        // Only in active play (the flag is cleared on every menu/console enter).
+        if !opts.no_automap && automap_open && screen == SCREEN_GAME && !console.open {
+            let t_am0 = std.perf.now_ns()
+            let atitle = "AUTOMAP  "
+            atitle.push(level)
+            draw_automap(amap, hud.font_tex, atitle, rview.origin[0], rview.origin[1], rview.angles[1], automap_zoom_idx, screen_w, screen_h, mut menu_mesh)
+            automap_draw_ns += std.perf.now_ns() - t_am0
+            automap_frames += 1
+        }
         let t_ov0 = std.perf.now_ns()
         if overlay_page != OVERLAY_OFF {
             // Poll glGetError while the overlay is visible and latch the first
@@ -2977,6 +3068,11 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
     out.push_str("sound: events=${mixer.events} started=${mixer.started} voices_active=${mixer.voices_active} decoded=${mixer.decoded_ok} failed=${mixer.decoded_fail} decoded_bytes=${mixer.decoded_bytes} mixed_frames=${mixer.mixed_frames} queued_bytes=$queued_bytes audio=$audio_label\n")
     out.push_str("console: commands=${console.commands} history=${console.history.len()} lines=${console.lines.len()} open=${bool_text(console.open)}\n")
     out.push_str("messages: received=${messages.received} center=${messages.center_count} sprint=${messages.line_count} center_open=${bool_text(messages.center_active)} lines=${messages.lines.len()}\n")
+    let am_avg_us: f32 = 0.0
+    if automap_frames > 0 {
+        am_avg_us = (automap_draw_ns / automap_frames / 1000).to_f32()
+    }
+    out.push_str("automap: segments=${amap.segs.len()} liquids=${amap.liquids} toggles=$automap_toggles open_frames=$automap_frames draw_us=${fmt0(am_avg_us)} zoom=${fmt1(automap_zoom(automap_zoom_idx))}\n")
     out.push_str("anim: blends=${anim.blends} blend_frames=${anim.blend_frames} vm_blends=$vm_blends vm_blend_frames=$vm_blend_frames\n")
     let dl_lm_rebuilds = scene.lightmaps.dl_rebuilds
     for m in pr.bsp_lms {

@@ -26,6 +26,8 @@ included or downloaded. You need a copy of the game you already own.
 | Centerprint / pickup text | Display mode, resolution, sensitivity |
 | ![Debug overlay](docs/screenshots/debug-overlay.png) | ![Console](docs/screenshots/console.png) |
 | F3 debug overlay | `~` console |
+| ![Automap](docs/screenshots/automap.png) | ![Automap zoom](docs/screenshots/automap-zoom.png) |
+| Tab automap (e1m1) | Automap zoomed 3× on the player |
 
 ## What's in the repo
 
@@ -37,9 +39,9 @@ and the QuakeC VM doesn't know anything about Quake.
 | `q1fs/` (`q1fs`) | Data and geometry: PAK/FS, BSP29 + hulls, WAD/MDL/SPR, palette, world/submodel batches, lightmaps + mips, sky/turb classification, `ModelStore` (including standalone BSP pickup models), collision and player-move primitives, `R_LightPoint` sampling |
 | `qc/` (`q1qc`) | QuakeC VM: `progs.dat` loader, all 66 opcodes, edict/global arenas, builtin table, `HostOps` host trait (callbacks get `mut Vm`, `execute` is re-entrant) |
 | `game/` (`bqgame`) | Server: entity spawn from BSP entities, `SV_ClientThink`/`SV_Physics`, touch/think/pusher/toss/step, entity AABB clipping + hitscan/damage, movers, save/load, changelevel parms, snapshot, console commands |
-| `engine/` (`bqengine`) | SDL2 + OpenGL binary: input, world/brush/alias/sprite/viewmodel renderer, per-pixel lightmaps + 64 lightstyles, dlights + occlusion + flashblend + entity-cast dlight shadows, anisotropic filtering, fixed-function GL + GLSL 1.20 liquid and per-pixel alias-lighting shaders (both with fixed-function fallback), HUD, messages, menus, console, debug overlay, F12 screenshots, audio mixer |
+| `engine/` (`bqengine`) | SDL2 + OpenGL binary: input, world/brush/alias/sprite/viewmodel renderer, per-pixel lightmaps + 64 lightstyles, dlights + occlusion + flashblend + entity-cast dlight shadows, anisotropic filtering, fixed-function GL + GLSL 1.20 liquid and per-pixel alias-lighting shaders (both with fixed-function fallback), HUD, Tab automap overlay, messages, menus, console, debug overlay, F12 screenshots, audio mixer |
 
-About 48k lines of Blood including tests, 258 tests, `blood check` and `blood lint` clean.
+About 49k lines of Blood including tests, 265 tests, `blood check` and `blood lint` clean.
 
 ## Build and run
 
@@ -71,14 +73,15 @@ invert and VSync go in `bloodquake.cfg` or on the command line (`--fullscreen`, 
 | F5 / F9 | Quicksave / quickload (`quicksave.bqs`) |
 | F11 / Alt+Enter | Windowed ↔ borderless fullscreen |
 | F12 / PrintScreen | Save `screenshots/bloodquake_<ms>.png` |
+| Tab | Automap: top-down line map of the level, on by default. Wheel or `+`/`-` zoom (zoomed steps centre on the player); the game keeps running, keyboard movement works, mouse-look is ignored while it is open |
 | F3 | Debug overlay: off → compact → full (FPS, frame-time split, position, counts, audio/FX, GL errors) |
 | `~` | Console: `help`, `map <name>`, `restart`, `quit`, `resolution 1280x720`, `windowmode exclusive`, `god`, `notarget`, `noclip`, `kill`, `give <item> [n]`, `impulse <n>`, `sensitivity`, `invertmouse`, `save`, `load`, `screenshot` |
 | Esc | Pause menu: Resume, Save Game, Load Game, Restart Map, Options, Fullscreen, Main Menu, Quit |
 
 There are flags for scripted checks and debugging: `--play-input "walk=N,jump=N,fire=N,strafe=N"`,
 `--console-cmd "..."`, `--screenshot-at N`, `--fx-demo`, `--debug-dlight`, `--debug-flashes`,
-`--debug-powerups`, `--mute`, `--no-flashblend`, `--no-ao`, `--no-alias-shader` (legacy per-vertex alias lighting + pre-shadow occlusion, byte-identical to the old path), `--freefly`, `--map e1mN`. `--help` lists the rest.
-`--freefly` is the old noclip world viewer.
+`--debug-powerups`, `--mute`, `--no-flashblend`, `--no-ao`, `--no-alias-shader` (legacy per-vertex alias lighting + pre-shadow occlusion, byte-identical to the old path), `--no-automap` (automap off, Tab does nothing; `--automap` is the explicit on form), `--automap-at N` (debug: open it at frame N), `--freefly`, `--map e1mN`. `--help` lists the rest.
+`--freefly` is the old noclip world viewer (no automap there — the map is a play-mode overlay).
 
 ### Windows (experimental)
 
@@ -148,9 +151,13 @@ The goal is to behave like id's GPL engine, not to reinvent it.
   frame vertex blending, and 10 Hz entity origin + angle interpolation for alias, sprite, pickup and
   brush entities (keyed by edict id, snaps above 128 units or 90°).
 - Front end: HUD sbar (face, health, armor, ammo, red low-ammo/health), crosshair, centerprint and
-  sprint/bprint text, temp-entity particles and beams, SDL audio mixer (spatial falloff/pan, 24
-  voices, ambient loops), pause/main/skill/options menus with keyboard + mouse, save/load,
-  screenshots, debug overlay, resolution/window modes and a persisted VSync toggle.
+  sprint/bprint text, Tab automap overlay (Doom-style top-down line map built from the world BSP
+  faces at map load: vertical walls only, floors/ceilings and sky/sprite faces skipped, liquid-
+  textured walls tinted, deduplicated segments, player arrow rotated by the view yaw, north
+  compass, wheel / `+`/`-` zoom; live — the game keeps running underneath and mouse-look is
+  ignored while it is open), temp-entity particles and beams, SDL audio mixer (spatial
+  falloff/pan, 24 voices, ambient loops), pause/main/skill/options menus with keyboard + mouse,
+  save/load, screenshots, debug overlay, resolution/window modes and a persisted VSync toggle.
 - Console scripting: `;` multi-command lines, `//` comments, `exec <file>`, `autoexec.cfg` at
   startup, `alias`/`unalias` with `$1`..`$9`/`$*` arguments, `wait` (defers the rest of the line to
   the next frame), `echo`. Every console command works from scripts.
@@ -163,6 +170,7 @@ The goal is to behave like id's GPL engine, not to reinvent it.
 | Gap | Why |
 |---|---|
 | Multiplayer / networking | Stub only (`engine/net.blood`; `--listen`/`--connect`/`--net-status` say single-player). The client/server protocol (SVC stream, deltas, prediction) is the biggest piece left and I'm waiting for Blood to settle before writing it. |
+| Automap limits | World model only: brush-entity doors/platforms/buttons and pickup boxes are not drawn (their submodels are outside the world face range), all walls show from the start (no fog of war, no secrets), and the map is a play-mode overlay — free-fly has none. Zoom steps are discrete (1×, 1.5×, 2×, 3×, 4×, 6×, 8×) with no panning; zoomed steps follow the player. |
 | Demo playback/recording | `.dem` files are recorded network message streams. Until the SVC/net layer exists there's nothing to play them through. |
 | Music | Quake's soundtrack is CD audio. It isn't in the `pak` files, so there's nothing to play. |
 | Model shadows | Dlight shadows are per-face lightmap masks driven by entity AABBs (a box-shaped shadow, 16-unit lightmap texels, 12% soft remnant) — no per-triangle silhouette shadows or shadow maps. Screen-space AO and post effects aren't implemented; ambient occlusion is baked into world lightmaps only (world hull occluders, not doors/brush entities). |

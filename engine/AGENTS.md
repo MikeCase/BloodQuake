@@ -2159,3 +2159,142 @@ Run `blood check` and `blood test` after edits (both auto-sync disk).
   forward*DIST − 24z, so large DIST with downward pitch puts the light under the floor; pitch 0
   keeps it at eye-24. (4) `--debug-dlight` re-places a keyed light each frame while the view
   moves -> grid rebuilds every frame (expected debug cost); stationary view rebuilds once.
+
+## Scars (blood 0.0.30, R19: Doom-style automap overlay — Tab, on by default)
+
+- FILES: `engine/automap.blood` new (`LIQ_*`, `AM_WALL_NZ_MAX=0.6`, `AM_MIN_SEG_LEN=2.0`,
+  `AM_ZOOM_LEVELS=7`, `MapSeg`/`MapBounds`/`MapView` (Copy), `Automap`, `automap_empty`,
+  `am_round_i64`, `face_is_wall`, `face_has_surface`, `liquid_kind_name`, `seg_key`,
+  `automap_add_seg`, `automap_build`, `automap_bounds`, `automap_status_text`, `automap_zoom`,
+  `zoom_step`, `automap_margin`, `map_fit`, `map_view`, `map_to_screen`, `arrow_points`,
+  `seg_quad`, `automap_rgb`, `draw_automap`; tests `automap_projection_math`,
+  `automap_zoom_steps`, `automap_arrow_yaw`, `automap_face_filter`, `automap_liquid_kinds`,
+  `automap_segment_dedupe`, `automap_seg_quad_math`); `window.blood` (`Options.no_automap`
+  default false, `Options.automap_at`, `--no-automap` / `--automap` / `--automap-at N`, USAGE
+  lines, `options_args` asserts); `play.blood` (`PLAY_TAB=43`, `PLAY_MINUS=45`, `PLAY_EQUALS=46`,
+  `PLAY_KP_MINUS=86`, `PLAY_KP_PLUS=87`, `PLAY_MOUSEWHEEL=0x403`; `amap` built right after
+  `bsp = geom.3` and rebuilt on changelevel; state `automap_open`, `automap_zoom_idx`,
+  `automap_toggles`, `automap_frames`, `automap_draw_ns`; Tab toggle in the SCREEN_GAME key
+  branch; wheel zoom in the event loop; draw after `draw_messages` and before the F3 overlay;
+  summary line). NO new GL entry points (`gl_loader_win.c` untouched: `draw_mesh`,
+  `draw_solid_quad`, `draw_textured_2d` only). README: engine table, controls table, flags,
+  front-end bullet, Automap limits gap row, screenshot row (`docs/screenshots/automap.png`,
+  `automap-zoom.png`), 265 tests / ~49k lines.
+- EXTRACTION (`automap_build(bsp)`): world model faces only — `submodels[0]`'s
+  `firstface..firstface+numfaces` range (fallback: every face when numfaces == 0);
+  brush submodels (doors/platforms/buttons/pickups) are NOT in that range and are not drawn.
+  Per face: skip `SURF_DRAWSKY` (4) | `SURF_DRAWSPRITE` (8); plane normal flipped when
+  `face.side != 0`, skip when `|nz| > 0.6` (floors/ceilings/sloped floors); remaining faces are
+  walls. Liquid tint = texture name via `texinfos[texinfo].texture` -> `bsp.texture_name` ->
+  `liquid_kind_name` (lower_ascii contains: teleport > lava > slime > water > none). Boundary
+  edges (`face_vertex_index` around the polygon, closing edge included) are projected to XY;
+  edges shorter than 2 units are dropped; dedupe = canonical (rounded-to-unit, ordered-endpoint)
+  string key in a `Map<str, u64>` so an edge shared by two wall faces (or traced backwards) is
+  emitted once. No collinear merging needed — it reads clean. Bounds = min/max of the kept
+  segments (e1m1 x -592..1504 y -416..3064; e1m2 x -784..2144 y -1408..1736; the BSP submodel 0
+  bbox is 15 units wider each side = the hull expansion, so the map covers the level geometry).
+  Counts: e1m1 5059 faces seen / 3013 wall faces -> **3456 segments, 1 liquid** (one short
+  teleport-textured wall); e1m2 4892 / 2888 -> **3917 segments, 10 liquids** (teleport lines
+  visible purple). e1m1 segments >=16 units: 3126 of 3456 (no point raising the min length).
+  Built once at map load (~ms) — skipped entirely with `--no-automap`.
+- MAPPING: `MapView { center_x, center_y, scale, cx, cy }`; `map_fit(b, sw, sh, margin)` =
+  min((sw-2m)/w, (sh-2m)/h) (aspect preserved, 0.01 floor for degenerate bounds);
+  `automap_margin(sw, sh)` = `sh*0.075` clamped to >= 36 px and <= 20% of the width (57.6 px at
+  768, 81 at 1080). `map_view`: zoom step 0 centres the bounds (ignores the player); any zoomed
+  step centres on the player so the arrow stays on screen. `map_to_screen`: +X right, +Y flipped
+  up (screen y down). Zoom levels 1, 1.5, 2, 3, 4, 6, 8 (`automap_zoom(idx)` / `zoom_step(idx,
+  dir)` clamp 0..6). Player arrow `arrow_points(sx, sy, yaw_deg, size)`: Quake yaw 0 = +X (screen
+  right), +90 = +Y (screen up), tip = p + (cos yaw, -sin yaw)*size, base 0.6*size behind,
+  +-0.55*size sideways (tip + 2 tail corners; e1m1 spawn yaw 90 points up, e1m2 spawn yaw 270
+  points down). Segments are quads (`seg_quad`, 4 screen corners, half_px thick and extended
+  half_px at both ends so joints close; half_px = max(0.85, sh*0.0011) = 1.7 px wide at 768).
+- DRAW (`draw_automap(am, font_tex, title, px, py, yaw_deg, zoom_idx, sw, sh, mut mesh)`):
+  `begin_2d_overlay` -> OPAQUE dark backdrop quad (0.015, 0.02, 0.03, alpha 1.0 — tried 0.92 and
+  0.96, the HUD and the "player entered the game" message ghosted through the map lines) -> one
+  untextured 8-float mesh (walls 6 verts each with per-kind colour, yellow arrow (1, 0.85, 0.2),
+  grey north triangle at top centre) drawn with `draw_mesh` -> dark backing strips behind the
+  title / "N" / hint text -> text mesh (conchars scale 2.0: title "AUTOMAP  <level>" top-left,
+  "N" under the compass, "TAB close   wheel / +/- zoom   zoom 1.0x" bottom-left) via
+  `draw_textured_2d` -> `end_2d_overlay`. Colours `automap_rgb`: wall (0.86, 0.88, 0.92), water
+  (0.40, 0.68, 1.0), slime (0.45, 0.85, 0.35), lava (1.0, 0.45, 0.18), teleport (0.78, 0.5, 1.0).
+  Game-state independent: every world wall is always drawn, no fog of war.
+- CONTROLS / STATE: Tab in play (`SCREEN_GAME`, console closed, `!opts.no_automap`) flips
+  `automap_open` (the check is the small `else if down && !repeat && sc == PLAY_TAB` arm in
+  run_play's SCREEN_GAME key branch — a later rebind / Options row replaces it). Mouse wheel
+  (`SDL_MOUSEWHEEL = 0x403`, x int32 @16, y int32 @20, +y = up) and `-`/`=`/KP-`/`+` zoom while
+  open (ignored when closed). Game keeps running underneath (no pause, no cheat, no faked state); mouse
+  LOOK is ignored while open (`if !automap_open { look_delta ... }`), keyboard movement, firing
+  and impulses still work. Resets `automap_open = false` on: Esc pause, `--menu-at` hook,
+  console open (grave), ACT_MAIN_MENU, ACT_START_SKILL, ACT_LOAD, ACT_RESTART, changelevel;
+  `automap_zoom_idx = 0` on new game/load/restart/changelevel (zoom survives a pause). Tab in a
+  menu/console/free-fly does nothing (free-fly has no automap at all). Draw order: HUD -> menus
+  -> console -> messages -> AUTOMAP -> F3 overlay -> cursor -> screenshot, so F3/console/menus
+  stay on top (verified). `--automap-at N` debug hook opens it at frame N (counts as a toggle;
+  also added to the `start_in_menu` condition).
+- LOGS: startup (after the `ao:` line) and changelevel: `automap: on (segments=N, liquids=M)` or
+  `automap: off` (with `--no-automap` the map is not built at all: `segments=0`). Summary line
+  after `messages:`: `automap: segments=N liquids=M toggles=T open_frames=F draw_us=U zoom=Z`
+  (draw_us = average of the automap draw only over frames it was drawn).
+- TESTS (7): projection math (fit height-limited 0.64 for a 1000-unit square at 1024x768 with
+  64 px margin, corners on the margin box, Y flip, +X right, width-limited wide bounds centred
+  vertically, 1920x1080, margin clamp, degenerate bounds), zoom steps + player-centred zoomed
+  view (marker at screen centre), arrow yaw 0/90/180/270 tip + tail corners + 45 deg, face
+  filter (|nz| <= 0.6 boundary, sky/sprite flags vs turb/plane/back bits), liquid name
+  classification + colour separation, segment dedupe (repeat, reversed, sub-unit rounding,
+  < 2 units dropped, bounds growth, liquid counter, status text), seg_quad (horizontal, vertical,
+  diagonal centre/width, zero-length safe).
+- VERIFICATION (Xvfb :99 1024x768 unless noted; Xvfb :98 1920x1080 for the FHD shots; all runs
+  `--mute --fixed-dt 16.6667 --freeze-styles`, glGetError 0 everywhere):
+  - Screenshots: `/tmp/opencode/bq_automap_e1m1_1024.png`, `bq_automap_e1m2_1024.png`,
+    `bq_automap_e1m1_1080.png`, `bq_automap_e1m2_1080.png` (frame 35, `--automap-at 20`):
+    recognizable e1m1/e1m2 layouts filling the margin box, crisp 2 px walls, yellow arrow at the
+    spawn pointing north (e1m1) / south (e1m2), compass + title + hint, purple teleport lines on
+    e1m2, one on e1m1; arrow crop `r19_arrow_e1m1.png`, `r19_arrow_e1m2.png`.
+  - Closed path is PIXEL-IDENTICAL to 2fc6ab2: built the baseline in a worktree
+    (`/tmp/opencode/r19-base`), same args `--frames 70 --fixed-dt 16.6667 --freeze-styles
+    --screenshot-at 50`, md5 equal for e1m1 idle, e1m1 `--play-input "walk=60,jump=8,fire=20"`,
+    e1m2 idle, e1m2 walk — and `--no-automap` gives the same md5s (5 comparisons, 0 differing px).
+  - Live XTest sequence (`/tmp/opencode/r19_live.sh`, `bqkey2.py`, 1500 frames, `--debug-overlay`
+    on): Tab -> map over the frame with the F3 overlay on top; hold W 0.55 s -> arrow moved 40 px
+    up the corridor with the map open (game live, keyboard works); `=` x3 -> ZOOM 3.0X centred on
+    the arrow; Tab -> normal game with HUD at the new position; Tab then Esc -> pause menu drawn
+    normally (no map; Tab while paused ignored); Esc, Tab -> map again; grave -> console open
+    with the map closed (reset), grave -> game. `automap: segments=3456 liquids=1 toggles=4
+    open_frames=370 draw_us=519`. Shots `/tmp/opencode/bq_automap_live_{0..9}_*.png`.
+  - Mouse-look gate: same `rel 200 0` XTest motion with `--automap-at 1` -> `play view end`
+    angles stay (0, 90, 0); without the map the same motion turns the view to yaw -1035 (the
+    usual relative-mode over-accumulation). Wheel: XTest buttons 4,4,5 while open -> zoom 1.5
+    (2 ups, 1 down); while closed -> zoom stays 1.0. `--no-automap`: 3x Tab -> `automap: off`,
+    `toggles=0 open_frames=0`, `--automap-at 5` ignored, frame is the plain game
+    (`/tmp/opencode/bq_automap_noauto.png`). Changelevel (`--automap-at 5 --changelevel-to e1m2
+    --changelevel-after 100`): open for frames 5..99 then closed, second `automap: on (segments=
+    3917, liquids=10)` line, summary segments=3917 open_frames=95. Quickload (`--automap-at 5
+    --save-at 20 --load-at 60`): open_frames=55 (closed by the load).
+  - Perf: closed = zero cost (no build with `--no-automap`; nothing drawn when closed). Open:
+    Xvfb 1024x768 300-frame smoke `walk=60,jump=8,fire=20` off 84.2 fps / 11.90 ms (draw 10.91)
+    -> on 80.9 fps / 12.37 ms (draw 11.16, automap draw_us=623). Omen DP-3 (`--window-pos
+    3840,0`) novsync: off 3281 fps / 0.31 ms (draw 268 us) -> on 1546 fps / 0.65 ms (draw 604 us,
+    automap draw_us=192); vsync 120 fps both (draw 771 -> 891 us, automap 209 us). The cost is
+    the per-frame mesh build (3456 segs x 6 verts = 20,736 `push_vertex` calls) + 20k untextured
+    verts; a cached world-space VBO + GL translate/scale would cut it but adds GL state.
+  - Gates: workspace `blood check` ok, `blood lint` 0 findings, `blood test --engine native`
+    265/265 (258 + 7), `(cd engine && blood build)` ok, `gl_loader_win.c` untouched.
+- CAVEATS: world model only (doors/platforms/buttons/pickups are brush submodels outside the
+  world face range, so e1m2's exit doors and the lifts/doors in general are missing); almost no vertical
+  liquid faces exist in id1 maps (liquids=1 on e1m1, 10 on e1m2), so the liquid tint is a
+  detail, not a feature you see at a glance; the title/hint/compass are covered by the F3
+  overlay when it is on; screen messages (centerprint) drawn before the automap are hidden by
+  the opaque backdrop while the map is open; no panning and no player-centred scroll at zoom 1
+  (step 0 always fits the whole level); the map is not drawn in free-fly; Settings.no_automap /
+  Options row / rebindable action are left for the Enhanced-options lane (this lane has
+  `Options.no_automap` + `--no-automap`/`--automap` + the small Tab check in run_play).
+- FRICTION: (1) `blood check automap.blood` accepts a single file but `Bsp.face_vertex_index`
+  is a method (`bsp.face_vertex_index(fi, c)`); `kind.clone()` on a `u8` is nonsense and the
+  checker refused it before it became a runtime surprise. (2) The USAGE string in window.blood
+  mixes real newlines (first half) with `\n` escapes (second half) — scripted replacements must
+  match whichever the target line uses. (3) Backdrop alpha: 0.92 and 0.96 both ghosted the HUD
+  and the boot message through the walls; opaque is what actually reads as a map. (4) In the
+  XTest wheel test the first wheel event landed before `--automap-at 10` opened the map
+  (`open=false`), so two ups and one down netted zoom 1.0 — use `--automap-at 1` for wheel/key
+  tests. (5) `to_i32()` on a u32 from the event bytes gives the signed y (-1 for wheel down) —
+  the wheel branch works; the only bug in that test was the timing.

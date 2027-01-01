@@ -1,0 +1,747 @@
+// Copyright (C) 1996-1997 Id Software, Inc.
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License
+// as published by the Free Software Foundation; either version 2
+// of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+//
+// See the GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program; if not, write to the Free Software
+// Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+//
+// R19 automap: a Doom-style top-down line map of the loaded BSP level,
+// toggled with Tab in play (Options.no_automap / --no-automap disables it;
+// --automap is the explicit on form). Built once per map load from the world
+// model's faces (submodel 0): every face whose plane is close to vertical
+// (|normal.z| <= AM_WALL_NZ_MAX) becomes its XY boundary edges as line
+// segments; floors/ceilings, sky faces and sprite faces are skipped. Liquid
+// textures (water/slime/lava/teleport, by name) get their own tint. The map is
+// game-state independent (all world walls, no fog of war) and live: the game
+// keeps running underneath, keyboard movement still works and mouse-look is
+// ignored while the map is open. Free-fly has no automap (play only).
+//
+// Pure helpers here are unit-tested: bounds fit / aspect / margin / Y flip,
+// player arrow rotation for yaw 0/90/180/270, segment filter and dedupe,
+// liquid classification, segment->quad screen maths and zoom stepping.
+
+namespace bqengine
+
+/// Liquid classification stored on each map segment (0 = plain world wall).
+pub const LIQ_NONE: u8 = 0
+pub const LIQ_WATER: u8 = 1
+pub const LIQ_SLIME: u8 = 2
+pub const LIQ_LAVA: u8 = 3
+pub const LIQ_TELEPORT: u8 = 4
+
+/// Faces whose |normal.z| exceeds this are floors/ceilings (not map walls).
+pub const AM_WALL_NZ_MAX: f32 = 0.6
+/// Segments shorter than this many world units are dropped (vertex noise /
+/// zero-length closing edges).
+pub const AM_MIN_SEG_LEN: f32 = 2.0
+
+/// Zoom steps: 1.0 fits the level bounds with a margin (the default); higher
+/// steps zoom in around the player so the marker always stays on screen.
+pub const AM_ZOOM_LEVELS: u64 = 7
+
+/// One map line in world XY (units). `kind` is LIQ_*.
+@derive(Copy) pub struct MapSeg {
+    pub x0: f32 = 0.0
+    pub y0: f32 = 0.0
+    pub x1: f32 = 0.0
+    pub y1: f32 = 0.0
+    pub kind: u8 = 0
+}
+
+/// World-space XY bounds of the level geometry the map draws.
+@derive(Copy) pub struct MapBounds {
+    pub min_x: f32 = 0.0
+    pub min_y: f32 = 0.0
+    pub max_x: f32 = 0.0
+    pub max_y: f32 = 0.0
+}
+
+/// World -> screen transform of the current view: world point (center_x,
+/// center_y) sits at screen pixel (cx, cy) and `scale` screen pixels cover one
+/// world unit. Screen +y is down, map +Y is up (Y is flipped).
+@derive(Copy) pub struct MapView {
+    pub center_x: f32 = 0.0
+    pub center_y: f32 = 0.0
+    pub scale: f32 = 0.0
+    pub cx: f32 = 0.0
+    pub cy: f32 = 0.0
+}
+
+/// The built map: wall segments (world XY) + their bounds + counters.
+pub struct Automap {
+    pub segs: Vec<MapSeg>
+    pub min_x: f32
+    pub min_y: f32
+    pub max_x: f32
+    pub max_y: f32
+    /// Segments tinted as liquid (kind != LIQ_NONE).
+    pub liquids: u64
+    /// Faces visited in the world model / kept as walls (for the log).
+    pub faces_seen: u64
+    pub faces_wall: u64
+}
+
+/// Empty map (no segments; 0..0 bounds). Used for --no-automap and tests.
+pub fn automap_empty() -> Automap {
+    Automap { segs: Vec.new<MapSeg>(), min_x: 0.0, min_y: 0.0, max_x: 0.0, max_y: 0.0, liquids: 0, faces_seen: 0, faces_wall: 0 }
+}
+
+//=============================================================================
+// Geometry extraction (BSP world model faces -> top-down wall segments)
+//=============================================================================
+
+/// Round to the nearest integer (half away from zero); used to canonicalise
+/// segment endpoints for dedupe keys.
+pub fn am_round_i64(v: f32) -> i64 {
+    if v >= 0.0 {
+        (v + 0.5).to_i64()
+    } else {
+        (v - 0.5).to_i64()
+    }
+}
+
+/// True when a face normal's Z component makes the face a wall: |nz| <= 0.6.
+/// Floors and ceilings (|nz| ~ 1) and steeply pitched floors (|nz| > 0.6) are
+/// skipped so the map reads as walls.
+pub fn face_is_wall(nz: f32) -> bool {
+    std.f32.abs(nz) <= AM_WALL_NZ_MAX
+}
+
+/// True when a face is worth projecting: sky faces and sprite faces are not
+/// part of the level outline.
+pub fn face_has_surface(flags: u32) -> bool {
+    (flags & (q1fs.SURF_DRAWSKY | q1fs.SURF_DRAWSPRITE)) == 0
+}
+
+/// Liquid kind of a texture name (case-insensitive substring): teleport, lava,
+/// slime, water; anything else is a plain wall.
+pub fn liquid_kind_name(name: str) -> u8 {
+    let n = lower_ascii(name)
+    if n.contains("teleport") {
+        LIQ_TELEPORT
+    } else if n.contains("lava") {
+        LIQ_LAVA
+    } else if n.contains("slime") {
+        LIQ_SLIME
+    } else if n.contains("water") {
+        LIQ_WATER
+    } else {
+        LIQ_NONE
+    }
+}
+
+/// Canonical dedupe key of a segment (endpoints ordered, rounded to units):
+/// the same edge traced in either direction by two faces maps to one key.
+priv fn seg_key(x0: f32, y0: f32, x1: f32, y1: f32) -> str {
+    let ax = am_round_i64(x0)
+    let ay = am_round_i64(y0)
+    let bx = am_round_i64(x1)
+    let by = am_round_i64(y1)
+    let flip = ax > bx || (ax == bx && ay > by)
+    let k = ""
+    if flip {
+        k.push(std.text.show(bx))
+        k.push(",")
+        k.push(std.text.show(by))
+        k.push(",")
+        k.push(std.text.show(ax))
+        k.push(",")
+        k.push(std.text.show(ay))
+    } else {
+        k.push(std.text.show(ax))
+        k.push(",")
+        k.push(std.text.show(ay))
+        k.push(",")
+        k.push(std.text.show(bx))
+        k.push(",")
+        k.push(std.text.show(by))
+    }
+    k
+}
+
+/// Add one XY edge to the map unless it is too short or already present
+/// (same endpoints in either order). Updates the bounds and liquid count.
+pub fn automap_add_seg(mut am: Automap, mut seen: Map<str, u64>, x0: f32, y0: f32, x1: f32, y1: f32, kind: u8) {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    if dx * dx + dy * dy < AM_MIN_SEG_LEN * AM_MIN_SEG_LEN {
+        return
+    }
+    let key = seg_key(x0, y0, x1, y1)
+    let hit = seen.lookup(key)
+    if hit is .Some(_) {
+        return
+    }
+    seen.insert(key, 1)
+    am.segs.push(MapSeg { x0, y0, x1, y1, kind })
+    if am.segs.len() == 1 {
+        am.min_x = x0
+        am.max_x = x0
+        am.min_y = y0
+        am.max_y = y0
+    }
+    if x0 < am.min_x {
+        am.min_x = x0
+    }
+    if x0 > am.max_x {
+        am.max_x = x0
+    }
+    if y0 < am.min_y {
+        am.min_y = y0
+    }
+    if y0 > am.max_y {
+        am.max_y = y0
+    }
+    if x1 < am.min_x {
+        am.min_x = x1
+    }
+    if x1 > am.max_x {
+        am.max_x = x1
+    }
+    if y1 < am.min_y {
+        am.min_y = y1
+    }
+    if y1 > am.max_y {
+        am.max_y = y1
+    }
+    if kind != LIQ_NONE {
+        am.liquids += 1
+    }
+}
+
+/// Build the automap from a parsed BSP: the world model's faces (submodel 0's
+/// face range, or every face when the submodel has no range) -> vertical wall
+/// boundary edges projected to XY. Brush submodels (doors, platforms) are not
+/// part of the world range and are not drawn.
+pub fn automap_build(bsp: q1fs.Bsp) -> Automap {
+    let am = automap_empty()
+    let f_start: u64 = 0
+    let f_end: u64 = bsp.faces.len()
+    if bsp.submodels.len() > 0 {
+        let nf = bsp.submodels[0].numfaces
+        if nf > 0 {
+            f_start = bsp.submodels[0].firstface.to_u64()
+            f_end = f_start + nf.to_u64()
+            if f_end > bsp.faces.len() {
+                f_end = bsp.faces.len()
+            }
+        }
+    }
+    let seen: Map<str, u64> = Map.new<str, u64>()
+    for fi in f_start..f_end {
+        am.faces_seen += 1
+        let f = bsp.faces[fi]
+        if !face_has_surface(f.flags) {
+            continue
+        }
+        let pl = bsp.planes[f.planenum]
+        // Face normal: the plane normal, flipped when the face is on the back
+        // side of the plane (dface_t.side != 0).
+        let nz = if f.side != 0 { -pl.normal[2] } else { pl.normal[2] }
+        if !face_is_wall(nz) {
+            continue
+        }
+        am.faces_wall += 1
+        // Liquid tint by texture name (water/slime/lava/teleport).
+        let kind: u8 = LIQ_NONE
+        match bsp.texinfos[f.texinfo].texture {
+            .Some(tx) => {
+                match bsp.texture_name(tx) {
+                    .Some(nm) => {
+                        kind = liquid_kind_name(nm)
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+        let n = f.numedges.to_u64()
+        if n < 2 {
+            continue
+        }
+        let have_prev = false
+        let prev_x: f32 = 0.0
+        let prev_y: f32 = 0.0
+        let first_x: f32 = 0.0
+        let first_y: f32 = 0.0
+        for c in 0..n {
+            match bsp.face_vertex_index(fi, c) {
+                .Some(vi) => {
+                    let vp = bsp.vertices[vi].position
+                    if !have_prev {
+                        first_x = vp[0]
+                        first_y = vp[1]
+                    } else {
+                        automap_add_seg(mut am, mut seen, prev_x, prev_y, vp[0], vp[1], kind)
+                    }
+                    prev_x = vp[0]
+                    prev_y = vp[1]
+                    have_prev = true
+                }
+                .None => {}
+            }
+        }
+        if have_prev {
+            automap_add_seg(mut am, mut seen, prev_x, prev_y, first_x, first_y, kind)
+        }
+    }
+    am
+}
+
+/// XY bounds of the drawn segments.
+pub fn automap_bounds(am: Automap) -> MapBounds {
+    MapBounds { min_x: am.min_x, min_y: am.min_y, max_x: am.max_x, max_y: am.max_y }
+}
+
+/// Startup / changelevel log text: "on (segments=N, liquids=M)" or "off".
+pub fn automap_status_text(am: Automap, disabled: bool) -> str {
+    if disabled {
+        "off"
+    } else {
+        "on (segments=${am.segs.len()}, liquids=${am.liquids})"
+    }
+}
+
+//=============================================================================
+// World -> screen mapping + zoom
+//=============================================================================
+
+/// Zoom factor of step `idx` (0 = fit the level bounds).
+pub fn automap_zoom(idx: u64) -> f32 {
+    if idx == 1 {
+        1.5
+    } else if idx == 2 {
+        2.0
+    } else if idx == 3 {
+        3.0
+    } else if idx == 4 {
+        4.0
+    } else if idx == 5 {
+        6.0
+    } else if idx >= 6 {
+        8.0
+    } else {
+        1.0
+    }
+}
+
+/// Step the zoom index (dir > 0 = in, dir < 0 = out), clamped to
+/// 0..AM_ZOOM_LEVELS-1.
+pub fn zoom_step(idx: u64, dir: i64) -> u64 {
+    if dir > 0 {
+        if idx + 1 < AM_ZOOM_LEVELS {
+            idx + 1
+        } else {
+            AM_ZOOM_LEVELS - 1
+        }
+    } else if dir < 0 {
+        if idx > 0 {
+            idx - 1
+        } else {
+            0
+        }
+    } else {
+        idx
+    }
+}
+
+/// Screen margin (pixels) kept around the fitted map: 7.5% of the height
+/// (>= 36 px, <= 20% of the width) so the title/compass line has room above.
+pub fn automap_margin(sw: f32, sh: f32) -> f32 {
+    let m = sh * 0.075
+    let mm = if m > 36.0 { m } else { 36.0 }
+    let cap = sw * 0.2
+    if mm > cap {
+        cap
+    } else {
+        mm
+    }
+}
+
+/// Pixels per world unit that fit `b` into (sw - 2*margin) x (sh - 2*margin)
+/// preserving aspect: the smaller of the X and Y scales.
+pub fn map_fit(b: MapBounds, sw: f32, sh: f32, margin: f32) -> f32 {
+    let aw = sw - margin * 2.0
+    let ah = sh - margin * 2.0
+    if aw < 1.0 || ah < 1.0 {
+        return 0.01
+    }
+    let w = b.max_x - b.min_x
+    let h = b.max_y - b.min_y
+    let ww = if w < 1.0 { 1.0 } else { w }
+    let hh = if h < 1.0 { 1.0 } else { h }
+    let sx = aw / ww
+    let sy = ah / hh
+    if sx < sy {
+        sx
+    } else {
+        sy
+    }
+}
+
+/// View for the current frame: zoom step 0 centres the level bounds (fitted
+/// with a margin); any zoomed step centres on the player so the marker stays
+/// visible.
+pub fn map_view(b: MapBounds, sw: f32, sh: f32, margin: f32, zoom_idx: u64, px: f32, py: f32) -> MapView {
+    let z = automap_zoom(zoom_idx)
+    let center_x = if zoom_idx > 0 { px } else { (b.min_x + b.max_x) * 0.5 }
+    let center_y = if zoom_idx > 0 { py } else { (b.min_y + b.max_y) * 0.5 }
+    MapView { center_x, center_y, scale: map_fit(b, sw, sh, margin) * z, cx: sw * 0.5, cy: sh * 0.5 }
+}
+
+/// World XY -> screen pixel: +X right, +Y up (screen Y is flipped).
+pub fn map_to_screen(v: MapView, wx: f32, wy: f32) -> (f32, f32) {
+    (v.cx + (wx - v.center_x) * v.scale, v.cy - (wy - v.center_y) * v.scale)
+}
+
+/// Player arrow triangle in screen pixels, rotated by Quake yaw degrees
+/// (0 = +X east = screen right, +90 = +Y north = screen up, counter-clockwise).
+/// Returns [tip_x, tip_y, left_x, left_y, right_x, right_y].
+pub fn arrow_points(sx: f32, sy: f32, yaw_deg: f32, size: f32) -> [f32; 6] {
+    let (s, c) = std.f32.sin_cos(yaw_deg * DEG_TO_RAD)
+    let dx = c
+    let dy = -s
+    // Perpendicular to the heading on screen.
+    let qx = -dy
+    let qy = dx
+    let tip_x = sx + dx * size
+    let tip_y = sy + dy * size
+    let bx = sx - dx * size * 0.6
+    let by = sy - dy * size * 0.6
+    let w = size * 0.55
+    [tip_x, tip_y, bx + qx * w, by + qy * w, bx - qx * w, by - qy * w]
+}
+
+/// Screen-space quad of one map segment, as [x0,y0, x1,y1, x2,y2, x3,y3]
+/// (p0..p3 around the quad; triangles p0-p1-p2 and p0-p2-p3). The segment is
+/// drawn `half_px` wide on each side and extended by `half_px` at both ends so
+/// neighbouring segments join without gaps.
+pub fn seg_quad(v: MapView, s: MapSeg, half_px: f32) -> [f32; 8] {
+    let (ax0, ay0) = map_to_screen(v, s.x0, s.y0)
+    let (bx0, by0) = map_to_screen(v, s.x1, s.y1)
+    let dx = bx0 - ax0
+    let dy = by0 - ay0
+    let len = std.f32.sqrt(dx * dx + dy * dy)
+    if len < 0.0001 {
+        return [ax0, ay0, ax0, ay0, ax0, ay0, ax0, ay0]
+    }
+    let ux = dx / len
+    let uy = dy / len
+    let ax = ax0 - ux * half_px
+    let ay = ay0 - uy * half_px
+    let bx = bx0 + ux * half_px
+    let by = by0 + uy * half_px
+    let nx = -uy * half_px
+    let ny = ux * half_px
+    [ax + nx, ay + ny, bx + nx, by + ny, bx - nx, by - ny, ax - nx, ay - ny]
+}
+
+//=============================================================================
+// Drawing (2D overlay)
+//=============================================================================
+
+/// Wall colour per liquid kind: plain walls a cool white, liquids tinted.
+pub fn automap_rgb(kind: u8) -> (f32, f32, f32) {
+    if kind == LIQ_WATER {
+        (0.40, 0.68, 1.0)
+    } else if kind == LIQ_SLIME {
+        (0.45, 0.85, 0.35)
+    } else if kind == LIQ_LAVA {
+        (1.0, 0.45, 0.18)
+    } else if kind == LIQ_TELEPORT {
+        (0.78, 0.5, 1.0)
+    } else {
+        (0.86, 0.88, 0.92)
+    }
+}
+
+priv fn am_ndc_x(px: f32, sw: f32) -> f32 {
+    px / sw * 2.0 - 1.0
+}
+
+priv fn am_ndc_y(py: f32, sh: f32) -> f32 {
+    1.0 - py / sh * 2.0
+}
+
+/// Draw the automap over the play frame. `font_tex` = conchars texture (0
+/// skips text); `title` = top-left label (e.g. "AUTOMAP e1m1"); (px, py) and
+/// yaw_deg = the player's map position and Quake view yaw; zoom_idx picks the
+/// zoom step. `mesh` is a caller-owned scratch buffer.
+pub fn draw_automap(am: Automap, font_tex: u32, title: str, px: f32, py: f32, yaw_deg: f32, zoom_idx: u64, screen_w: i32, screen_h: i32, mut mesh: Vec<f32>) needs { Gl } {
+    let sw = screen_w.to_f32()
+    let sh = screen_h.to_f32()
+    let margin = automap_margin(sw, sh)
+    let bounds = automap_bounds(am)
+    let view = map_view(bounds, sw, sh, margin, zoom_idx, px, py)
+    let half_px = if sh * 0.0011 > 0.85 { sh * 0.0011 } else { 0.85 }
+    begin_2d_overlay()
+    // Opaque dark backdrop (Doom's automap screen): the HUD/messages drawn
+    // under it are covered, so nothing ghosts through the map lines.
+    draw_solid_quad(-1.0, -1.0, 1.0, 1.0, 0.015, 0.02, 0.03, 1.0)
+
+    // World lines + player arrow + north compass: one untextured mesh
+    // (x,y,z,u,v,r,g,b; drawn with draw_mesh, texturing off).
+    mesh.clear()
+    let nseg = am.segs.len()
+    for i in 0..nseg {
+        let s = am.segs[i]
+        let rgb = automap_rgb(s.kind)
+        let q = seg_quad(view, s, half_px)
+        let vx0 = am_ndc_x(q[0], sw)
+        let vy0 = am_ndc_y(q[1], sh)
+        let vx1 = am_ndc_x(q[2], sw)
+        let vy1 = am_ndc_y(q[3], sh)
+        let vx2 = am_ndc_x(q[4], sw)
+        let vy2 = am_ndc_y(q[5], sh)
+        let vx3 = am_ndc_x(q[6], sw)
+        let vy3 = am_ndc_y(q[7], sh)
+        push_vertex(mut mesh, vx0, vy0, 0.0, 0.0, 0.0, rgb.0, rgb.1, rgb.2)
+        push_vertex(mut mesh, vx1, vy1, 0.0, 0.0, 0.0, rgb.0, rgb.1, rgb.2)
+        push_vertex(mut mesh, vx2, vy2, 0.0, 0.0, 0.0, rgb.0, rgb.1, rgb.2)
+        push_vertex(mut mesh, vx0, vy0, 0.0, 0.0, 0.0, rgb.0, rgb.1, rgb.2)
+        push_vertex(mut mesh, vx2, vy2, 0.0, 0.0, 0.0, rgb.0, rgb.1, rgb.2)
+        push_vertex(mut mesh, vx3, vy3, 0.0, 0.0, 0.0, rgb.0, rgb.1, rgb.2)
+    }
+    // Player marker: yellow arrow rotated by the view yaw.
+    let (psx, psy) = map_to_screen(view, px, py)
+    let asz = if sh * 0.012 > 9.0 { sh * 0.012 } else { 9.0 }
+    let tri = arrow_points(psx, psy, yaw_deg, asz)
+    push_vertex(mut mesh, am_ndc_x(tri[0], sw), am_ndc_y(tri[1], sh), 0.0, 0.0, 0.0, 1.0, 0.85, 0.2)
+    push_vertex(mut mesh, am_ndc_x(tri[2], sw), am_ndc_y(tri[3], sh), 0.0, 0.0, 0.0, 1.0, 0.85, 0.2)
+    push_vertex(mut mesh, am_ndc_x(tri[4], sw), am_ndc_y(tri[5], sh), 0.0, 0.0, 0.0, 1.0, 0.85, 0.2)
+    // North compass: small up triangle at the top centre (map +Y is up).
+    let ncx = sw * 0.5
+    push_vertex(mut mesh, am_ndc_x(ncx, sw), am_ndc_y(10.0, sh), 0.0, 0.0, 0.0, 0.72, 0.76, 0.82)
+    push_vertex(mut mesh, am_ndc_x(ncx - 6.0, sw), am_ndc_y(22.0, sh), 0.0, 0.0, 0.0, 0.72, 0.76, 0.82)
+    push_vertex(mut mesh, am_ndc_x(ncx + 6.0, sw), am_ndc_y(22.0, sh), 0.0, 0.0, 0.0, 0.72, 0.76, 0.82)
+    draw_mesh(mesh.view_of())
+
+    if font_tex != 0 {
+        // Dark backing strips behind the title / compass / hint text so map
+        // lines (dense walls, zoomed views) never clash with the labels.
+        let hint = "TAB close   wheel / +/- zoom   zoom ${fmt1(automap_zoom(zoom_idx))}x"
+        let back_y0 = am_ndc_y(4.0, sh)
+        let back_y1 = am_ndc_y(44.0, sh)
+        draw_solid_quad(am_ndc_x(4.0, sw), back_y1, am_ndc_x(12.0 + text_width(title, 2.0) + 8.0, sw), back_y0, 0.015, 0.02, 0.03, 0.85)
+        draw_solid_quad(am_ndc_x(ncx - 14.0, sw), am_ndc_y(42.0, sh), am_ndc_x(ncx + 14.0, sw), am_ndc_y(22.0, sh), 0.015, 0.02, 0.03, 0.85)
+        draw_solid_quad(am_ndc_x(4.0, sw), am_ndc_y(sh - 4.0, sh), am_ndc_x(12.0 + text_width(hint, 2.0) + 8.0, sw), am_ndc_y(sh - 34.0, sh), 0.015, 0.02, 0.03, 0.85)
+        mesh.clear()
+        append_text_2d(mut mesh, title, 12.0, 10.0, 2.0, sw, sh)
+        append_text_2d_rgb(mut mesh, "N", ncx - 8.0, 24.0, 2.0, sw, sh, 0.72, 0.76, 0.82)
+        append_text_2d_rgb(mut mesh, hint, 12.0, sh - 26.0, 2.0, sw, sh, 0.66, 0.7, 0.76)
+        draw_textured_2d(font_tex, mesh.view_of())
+    }
+    end_2d_overlay()
+}
+
+//=============================================================================
+// Tests
+//=============================================================================
+
+test "automap_projection_math" {
+    // 1000x1000 world square at 1024x768 with a 64 px margin.
+    let b = MapBounds { min_x: -500.0, min_y: -200.0, max_x: 500.0, max_y: 800.0 }
+    let (sw, sh, margin): (f32, f32, f32) = (1024.0, 768.0, 64.0)
+    let fit = map_fit(b, sw, sh, margin)
+    // Fit is limited by the height: (768 - 128) / 1000 = 0.64.
+    assert std.f32.abs(fit - 0.64) < 0.0001
+    let v = map_view(b, sw, sh, margin, 0, 9999.0, -9999.0)
+    // Zoom step 0 ignores the player and centres the bounds.
+    assert std.f32.abs(v.center_x - 0.0) < 0.001 && std.f32.abs(v.center_y - 300.0) < 0.001
+    assert v.cx == 512.0 && v.cy == 384.0
+    // The bounds' corners land exactly on the margin box (aspect preserved,
+    // wide in X because height was the limit).
+    let (x0, y0) = map_to_screen(v, -500.0, -200.0)
+    let (x1, y1) = map_to_screen(v, 500.0, 800.0)
+    // Height was the limiting dimension: Y spans exactly margin..sh-margin
+    // and X is centred (512 +- 320 = 192..832).
+    assert std.f32.abs(y0 - 704.0) < 0.01 && std.f32.abs(y1 - 64.0) < 0.01
+    assert std.f32.abs(x0 - 192.0) < 0.01 && std.f32.abs(x1 - 832.0) < 0.01
+    // Y flip: map +Y (north) is screen up (smaller y).
+    let (_, yn) = map_to_screen(v, 0.0, 400.0)
+    let (_, ys) = map_to_screen(v, 0.0, 200.0)
+    assert yn < ys && std.f32.abs((ys - yn) - 200.0 * 0.64) < 0.01
+    // +X is screen right.
+    let (xe, _) = map_to_screen(v, 100.0, 300.0)
+    let (xw, _) = map_to_screen(v, -100.0, 300.0)
+    assert xe > xw && std.f32.abs((xe - xw) - 200.0 * 0.64) < 0.01
+    // Aspect: a very wide map is limited by width and vertically centred.
+    let wide = MapBounds { min_x: -2000.0, min_y: -100.0, max_x: 2000.0, max_y: 100.0 }
+    let fw = map_fit(wide, sw, sh, margin)
+    assert std.f32.abs(fw - 896.0 / 4000.0) < 0.0001
+    let vw = map_view(wide, sw, sh, margin, 0, 0.0, 0.0)
+    let (wx0, _) = map_to_screen(vw, -2000.0, 0.0)
+    let (wx1, _) = map_to_screen(vw, 2000.0, 0.0)
+    assert std.f32.abs(wx0 - margin) < 0.01 && std.f32.abs(wx1 - (sw - margin)) < 0.01
+    let (_, wy_top) = map_to_screen(vw, 0.0, 100.0)
+    let (_, wy_bot) = map_to_screen(vw, 0.0, -100.0)
+    assert std.f32.abs((wy_top + wy_bot) * 0.5 - 384.0) < 0.01
+    // 1920x1080 keeps the same aspect fit rule.
+    let fhd = map_fit(b, 1920.0, 1080.0, automap_margin(1920.0, 1080.0))
+    assert std.f32.abs(fhd - (1080.0 - 2.0 * 81.0) / 1000.0) < 0.001
+    // Margin: 7.5% of height, never below 36 px, capped at 20% of width.
+    assert std.f32.abs(automap_margin(1024.0, 768.0) - 57.6) < 0.001
+    assert automap_margin(1024.0, 200.0) == 36.0
+    assert std.f32.abs(automap_margin(200.0, 768.0) - 40.0) < 0.001
+    // Degenerate bounds never divide by zero.
+    let deg = MapBounds {}
+    assert map_fit(deg, 1024.0, 768.0, 64.0) > 0.0
+}
+
+test "automap_zoom_steps" {
+    assert automap_zoom(0) == 1.0 && automap_zoom(1) == 1.5 && automap_zoom(2) == 2.0
+    assert automap_zoom(3) == 3.0 && automap_zoom(4) == 4.0 && automap_zoom(5) == 6.0 && automap_zoom(6) == 8.0
+    assert zoom_step(0, 1) == 1 && zoom_step(1, 1) == 2 && zoom_step(2, -1) == 1
+    assert zoom_step(0, -1) == 0 && zoom_step(6, 1) == 6 && zoom_step(3, 0) == 3
+    // Zoomed steps centre on the player and scale by the zoom factor.
+    let b = MapBounds { min_x: -500.0, min_y: -500.0, max_x: 500.0, max_y: 500.0 }
+    let v0 = map_view(b, 1024.0, 768.0, 64.0, 0, 120.0, -300.0)
+    let v2 = map_view(b, 1024.0, 768.0, 64.0, 2, 120.0, -300.0)
+    assert v0.center_x == 0.0 && v0.center_y == 0.0
+    assert v2.center_x == 120.0 && v2.center_y == -300.0
+    assert std.f32.abs(v2.scale - v0.scale * 2.0) < 0.0001
+    // The player's own marker is always at screen centre when zoomed.
+    let (mx, my) = map_to_screen(v2, 120.0, -300.0)
+    assert mx == 512.0 && my == 384.0
+}
+
+test "automap_arrow_yaw" {
+    // Quake yaw: 0 = +X (east, screen right), 90 = +Y (north, screen up),
+    // 180 = west (left), 270 = south (down). The tip sits `size` from the base.
+    let size: f32 = 10.0
+    let a0 = arrow_points(512.0, 384.0, 0.0, size)
+    assert std.f32.abs(a0[0] - 522.0) < 0.001 && std.f32.abs(a0[1] - 384.0) < 0.001
+    let a90 = arrow_points(512.0, 384.0, 90.0, size)
+    assert std.f32.abs(a90[0] - 512.0) < 0.001 && std.f32.abs(a90[1] - 374.0) < 0.001
+    let a180 = arrow_points(512.0, 384.0, 180.0, size)
+    assert std.f32.abs(a180[0] - 502.0) < 0.0007 && std.f32.abs(a180[1] - 384.0) < 0.0007
+    let a270 = arrow_points(512.0, 384.0, 270.0, size)
+    assert std.f32.abs(a270[0] - 512.0) < 0.0007 && std.f32.abs(a270[1] - 394.0) < 0.0007
+    // The two tail corners sit 0.6*size behind the centre, symmetric about the
+    // heading axis: for yaw 0 at x = 512 - 6, y = 384 +- 5.5.
+    assert std.f32.abs(a0[2] - 506.0) < 0.001 && std.f32.abs(a0[4] - 506.0) < 0.001
+    assert std.f32.abs(a0[3] - 389.5) < 0.001 && std.f32.abs(a0[5] - 378.5) < 0.001
+    // For yaw 90 the tail corners are left/right of the vertical heading.
+    assert std.f32.abs(a90[2] - 517.5) < 0.001 && std.f32.abs(a90[4] - 506.5) < 0.001
+    assert std.f32.abs(a90[3] - 390.0) < 0.001 && std.f32.abs(a90[5] - 390.0) < 0.001
+    // 45 degrees points up-right on screen (x up, y down from centre).
+    let a45 = arrow_points(512.0, 384.0, 45.0, size)
+    let c = 10.0 * 0.70710678
+    assert a45[0] > 512.0 + c - 0.01 && a45[1] < 384.0 - c + 0.01
+}
+
+test "automap_face_filter" {
+    // Walls are near-vertical faces; floors and ceilings (|nz| > 0.6) are not.
+    assert face_is_wall(0.0) && face_is_wall(0.5) && face_is_wall(-0.5) && face_is_wall(0.6) && face_is_wall(-0.6)
+    assert !face_is_wall(0.61) && !face_is_wall(-0.61) && !face_is_wall(1.0) && !face_is_wall(-1.0)
+    // Sky and sprite faces are skipped; liquid (turb) and plain faces kept.
+    assert face_has_surface(0)
+    assert face_has_surface(q1fs.SURF_DRAWTURB)
+    assert face_has_surface(q1fs.SURF_PLANEBACK | q1fs.SURF_DRAWTILED)
+    assert !face_has_surface(q1fs.SURF_DRAWSKY)
+    assert !face_has_surface(q1fs.SURF_DRAWSPRITE)
+    assert !face_has_surface(q1fs.SURF_DRAWSKY | q1fs.SURF_PLANEBACK)
+}
+
+test "automap_liquid_kinds" {
+    assert liquid_kind_name("*04water1") == LIQ_WATER
+    assert liquid_kind_name("*water1") == LIQ_WATER
+    assert liquid_kind_name("WATER0") == LIQ_WATER
+    assert liquid_kind_name("*slime1") == LIQ_SLIME
+    assert liquid_kind_name("*lava1") == LIQ_LAVA
+    assert liquid_kind_name("*teleport") == LIQ_TELEPORT
+    assert liquid_kind_name("*TELEPORT") == LIQ_TELEPORT
+    assert liquid_kind_name("wbrick1_5") == LIQ_NONE
+    assert liquid_kind_name("sky4") == LIQ_NONE
+    assert liquid_kind_name("") == LIQ_NONE
+    // Liquids are tinted differently from the plain wall colour and from each
+    // other (wall stays a neutral cool white; liquids are saturated).
+    let w = automap_rgb(LIQ_NONE)
+    let wa = automap_rgb(LIQ_WATER)
+    let sl = automap_rgb(LIQ_SLIME)
+    let la = automap_rgb(LIQ_LAVA)
+    let tp = automap_rgb(LIQ_TELEPORT)
+    assert wa.2 > wa.0 + 0.3 && wa.0 != w.0
+    assert sl.1 > sl.0 + 0.2 && sl.0 != w.0
+    assert la.0 > la.2 + 0.4 && la.0 != w.0
+    assert tp.2 > tp.1 + 0.2 && tp.0 != w.0
+    assert wa.1 != sl.1 && sl.2 != la.2 && la.1 != tp.1 && tp.1 != wa.1
+    assert w.0 > 0.8 && w.1 > 0.8 && w.2 > 0.8
+}
+
+test "automap_segment_dedupe" {
+    let am = automap_empty()
+    let seen: Map<str, u64> = Map.new<str, u64>()
+    // First edge: accepted, bounds set.
+    automap_add_seg(mut am, mut seen, 0.0, 0.0, 10.0, 0.0, LIQ_NONE)
+    assert am.segs.len() == 1 && am.liquids == 0
+    // Same edge again, and reversed: deduped.
+    automap_add_seg(mut am, mut seen, 0.0, 0.0, 10.0, 0.0, LIQ_NONE)
+    automap_add_seg(mut am, mut seen, 10.0, 0.0, 0.0, 0.0, LIQ_NONE)
+    assert am.segs.len() == 1
+    // Sub-unit rounding collisions dedupe too (0.2 vs 0.4 rounds to 0).
+    automap_add_seg(mut am, mut seen, 0.2, 0.0, 10.0, 0.4, LIQ_NONE)
+    assert am.segs.len() == 1
+    // Too short (< 2 units): dropped.
+    automap_add_seg(mut am, mut seen, 0.0, 0.0, 1.5, 0.0, LIQ_NONE)
+    assert am.segs.len() == 1
+    // A distinct liquid edge: added, counted, bounds extended.
+    automap_add_seg(mut am, mut seen, 0.0, 0.0, 0.0, 20.0, LIQ_WATER)
+    assert am.segs.len() == 2 && am.liquids == 1
+    assert am.segs[1].kind == LIQ_WATER
+    let b = automap_bounds(am)
+    assert b.min_x == 0.0 && b.max_x == 10.0 && b.min_y == 0.0 && b.max_y == 20.0
+    // A second liquid edge in another direction extends the negative side.
+    automap_add_seg(mut am, mut seen, -30.0, 5.0, -30.0, 40.0, LIQ_LAVA)
+    let b2 = automap_bounds(am)
+    assert b2.min_x == -30.0 && b2.max_y == 40.0 && am.liquids == 2
+    // Status text used by the startup log / summary.
+    assert automap_status_text(am, false).eq("on (segments=3, liquids=2)")
+    assert automap_status_text(am, true).eq("off")
+    let empty = automap_empty()
+    assert automap_status_text(empty, false).eq("on (segments=0, liquids=0)")
+    assert automap_status_text(empty, true).eq("off")
+}
+
+test "automap_seg_quad_math" {
+    // Identity-ish view: scale 1, centre (0,0) at screen (100,100), half 2 px.
+    let v = MapView { center_x: 0.0, center_y: 0.0, scale: 1.0, cx: 100.0, cy: 100.0 }
+    // Horizontal segment (0,0)-(200,0): on screen (100,100)-(300,100) after the
+    // Y flip maps (0,0) to (100,100).
+    let q = seg_quad(v, MapSeg { x0: 0.0, y0: 0.0, x1: 200.0, y1: 0.0, kind: LIQ_NONE }, 2.0)
+    // Extended by half_px at both ends: x 98..302; 4 px thick: y 98 and 102.
+    assert std.f32.abs(q[0] - 98.0) < 0.001 && std.f32.abs(q[1] - 102.0) < 0.001
+    assert std.f32.abs(q[2] - 302.0) < 0.001 && std.f32.abs(q[3] - 102.0) < 0.001
+    assert std.f32.abs(q[4] - 302.0) < 0.001 && std.f32.abs(q[5] - 98.0) < 0.001
+    assert std.f32.abs(q[6] - 98.0) < 0.001 && std.f32.abs(q[7] - 98.0) < 0.001
+    // Vertical segment: thickness in X, length in Y.
+    let qv = seg_quad(v, MapSeg { x0: 0.0, y0: 0.0, x1: 0.0, y1: 100.0, kind: LIQ_NONE }, 2.0)
+    // World +Y is up: (0,100) -> screen y 0. Extended: y -2..102; x 98..102.
+    assert std.f32.abs(qv[0] - 102.0) < 0.001 && std.f32.abs(qv[1] - 102.0) < 0.001
+    assert std.f32.abs(qv[2] - 102.0) < 0.001 && std.f32.abs(qv[3] - (-2.0)) < 0.001
+    assert std.f32.abs(qv[4] - 98.0) < 0.001 && std.f32.abs(qv[5] - (-2.0)) < 0.001
+    assert std.f32.abs(qv[6] - 98.0) < 0.001 && std.f32.abs(qv[7] - 102.0) < 0.001
+    // Diagonal 45 deg: the quad is 2*half wide across the line, so its four
+    // corners are half*sqrt(2) from the line.
+    let qd = seg_quad(v, MapSeg { x0: -50.0, y0: -50.0, x1: 50.0, y1: 50.0, kind: LIQ_NONE }, 2.0)
+    let dcx = (qd[0] + qd[2] + qd[4] + qd[6]) * 0.25
+    let dcy = (qd[1] + qd[3] + qd[5] + qd[7]) * 0.25
+    assert std.f32.abs(dcx - 100.0) < 0.001 && std.f32.abs(dcy - 100.0) < 0.001
+    // Across the line (p0 to p3) the quad is exactly 2*half_px = 4 px wide.
+    let wd = qd[0] - qd[6]
+    let hd = qd[1] - qd[7]
+    assert std.f32.abs(std.f32.sqrt(wd * wd + hd * hd) - 4.0) < 0.001
+    // Zero-length segment: degenerate but safe (no NaN/inf).
+    let qz = seg_quad(v, MapSeg { x0: 5.0, y0: 5.0, x1: 5.0, y1: 5.0, kind: LIQ_NONE }, 2.0)
+    assert qz[0] == 105.0 && qz[1] == 95.0
+}

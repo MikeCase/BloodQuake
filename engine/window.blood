@@ -137,12 +137,13 @@ pub const DEFAULT_FRAMES: u64 = 0
 pub const USAGE: str = "usage: bqengine <id1-dir|pak> [--map e1m1] [--frames N] [--novsync] [--fullscreen] [--play-input \"walk=N,jump=N,fire=N\"]\n       bqengine <id1-dir|pak> --freefly [--map e1m1] [--spawn x,y,z,yaw[,pitch]] [--frames N] [--novsync] [--fullscreen]\n       bqengine [--demo-3d | --demo-triangle] [--frames N] [--novsync] [--fullscreen] [--demo-grid N]\n  <id1-dir|pak> plays Quake (QuakeC game + player) by default\n  --freefly    noclip world viewer instead of playing (no weapons, no game logic)\n  --play       explicit form of the default playable mode\n  --width W --height H  window size and exclusive-fullscreen resolution (320..7680; default\n               1024x768, or bloodquake.cfg width=/height=)\n  --window-mode MODE  windowed | borderless | exclusive; \"fullscreen\" is an alias for borderless\n               (borderless = fullscreen desktop at the monitor's native resolution;\n               exclusive = real fullscreen at the closest display mode to WxH)\n  --fullscreen start in borderless fullscreen desktop (same as --window-mode borderless;\n               F11 or Alt+Enter toggles windowed <-> borderless, resizable window)\n  --play-look \"pitch,yaw\"  start play looking at these Quake view angles (degrees, pitch negative = up)\n  --spawn x,y,z,yaw[,pitch]  free-fly start pose; optional 5th value = camera pitch in degrees\n               (positive = look up, -30 = look down 30; default 0)\n  --main-menu  start at the main menu even with --frames/--play-input (New Game -> skill)\n  --mute       disable audio (events are not processed)\n  --changelevel-to MAP --changelevel-after N  debug: changelevel to MAP at frame N\n  --window-pos x,y  place the window at desktop pixel x,y right after creation (e.g. 3840,0 for a\n               second monitor; fullscreen then lands on that monitor too)\n  --console-cmd \"cmd1,cmd2\"  debug: run console commands one per frame from frame 2 (play mode)\n  --listen [PORT]  networking STUB: request a Quake listen server (default port 26000); prints a\n               notice and exits 1 — netplay is not implemented in this build\n  --connect HOST[:PORT]  networking STUB: request a client connection (default port 26000);\n               prints a notice and exits 1\n  --net-status print the networking stub status line and exit 0\n  --debug-overlay  start with the F3 debug overlay on (compact page; F3 cycles compact/full/off)\n  --debug-powerups \"god,biosuit,quad,invuln,invis\"  debug: force snapshot powerup flags on\n               (tint + HUD labels) for screenshots; names not listed stay as the game set them\n  --debug-dlight [DIST]  debug: keep a blue dlight (0.25,0.55,1.0) radius 260 DIST units ahead\n               of the view (default 150)\n  --no-flashblend  disable the additive dlight halo quads (gl_flashblend 0; lightmap dlight adds only)
   --no-dlight-occl  debug: dlights ignore world shadows (distance falloff only, pre-R12 look)
   --no-ao      disable baked world ambient occlusion (lightmap AO multiply; default on, --ao = on)
+  --no-automap  disable the Tab automap overlay (default on, --automap = on; play only)
   --no-shader-liquid  debug: use the fixed-function vertex-warp liquid (turb) path instead of
                the GLSL fragment-shader liquid
   --no-alias-shader  debug: legacy lighting — fixed-function per-vertex alias lighting (old
                occlusion, no entity shadows) instead of the GLSL per-pixel alias shader
   --freeze-styles  debug: pin lightstyles to 'm' (no 10 Hz flicker) for deterministic A/B shots
-  --fixed-dt MS  debug: constant frame delta in ms instead of wall clock (frame-deterministic A/B; one Game.step per frame, no view interpolation)\n  --screenshot-at N  debug: save a PNG screenshot when frame N is drawn\n  --debug-flashes \"damage=0.6,bonus=0.2,water=water|slime|lava\"  debug: force snapshot cshift\n               fields on (damage/bonus/contents tint screenshots; water sets waterlevel 3)\n  --say-test \"TEXT\"  debug: at frame 20 emit a centerprint + a sprint message with TEXT\n  --fx-demo    debug: fire one of every TempEnt + a particle burst ahead at frame 20 (play mode)\n  --save-at N  debug: write quicksave.bqs at frame N (play mode)\n  --load-at N  debug: load quicksave.bqs at frame N (play mode)\n  --play-input scripted input for automated checks, fixed order: walk N (forwardmove=200),\n               jump N (jump button), fire N (attack button), strafe N; N counts 100 Hz sim ticks\n               (10 ms each) in wall-clock play and rendered frames under --fixed-dt;\n               e.g. \"walk=120,jump=8,fire=20\"\n  --menu-at N  debug: open the pause menu at frame N (play mode)\n  --toggle-fullscreen-after N  debug: toggle fullscreen once at frame N and print sizes (play mode)\n  --frames N   quit after N frames (default: run until window close / menu Quit)\n  play controls: WASD move, mouse look, Space jump, LMB fire/use, 1..8 impulse, Shift run\n               ` console, F3 debug overlay, Esc pause menu, F5 quicksave, F9 quickload,\n               F11 / Alt+Enter fullscreen, F12 / PrintScreen screenshot\n  --novsync    start with vertical sync off for this session (overrides bloodquake.cfg\n               vsync=; never written back)\n  --vsync      start with vertical sync on for this session (overrides cfg vsync=)\n  console: ` or ~ opens/closes; type a command (help, map e1m2, give shells, god, sensitivity 1.2,\n           invertmouse, vsync on|off, resolution 1280x720, windowmode exclusive, save, load,\n           fullscreen, screenshot, restart, quit); Up/Down history\n  options: Esc/menu -> Options: Mouse Sensitivity, Invert Mouse Y, Display Mode (Windowed /\n           Borderless / Exclusive), Resolution (Left/Right cycles presets), VSync (On/Off),\n           Back; saved to bloodquake.cfg (width=, height=, windowmode=, vsync=) in the working\n           directory\n  scripting: autoexec.cfg in the working directory runs once at startup; console commands\n           `exec <file>`, `echo <text>`, `alias [name] [value]`, `unalias <name>`, `wait`\n           (defers the rest of the line to the next frame); `;` separates commands, `//` starts\n           a comment, quotes group arguments, `$1`..`$9` / `$*` substitute alias arguments\n  free-fly controls: WASD move, mouse look, Space/Ctrl up/down, Shift fast, Esc quit,\n               F11 / Alt+Enter fullscreen, F12 / PrintScreen screenshot\n  screenshots: F12 (or PrintScreen) in play, free-fly, demos, menus and the console saves\n               screenshots/bloodquake_<unix_ms>.png next to the engine and prints\n               \"screenshot: saved <path> (WxH, N bytes)\"\n"
+  --fixed-dt MS  debug: constant frame delta in ms instead of wall clock (frame-deterministic A/B; one Game.step per frame, no view interpolation)\n  --screenshot-at N  debug: save a PNG screenshot when frame N is drawn\n  --debug-flashes \"damage=0.6,bonus=0.2,water=water|slime|lava\"  debug: force snapshot cshift\n               fields on (damage/bonus/contents tint screenshots; water sets waterlevel 3)\n  --say-test \"TEXT\"  debug: at frame 20 emit a centerprint + a sprint message with TEXT\n  --fx-demo    debug: fire one of every TempEnt + a particle burst ahead at frame 20 (play mode)\n  --save-at N  debug: write quicksave.bqs at frame N (play mode)\n  --load-at N  debug: load quicksave.bqs at frame N (play mode)\n  --play-input scripted input for automated checks, fixed order: walk N (forwardmove=200),\n               jump N (jump button), fire N (attack button), strafe N; N counts 100 Hz sim ticks\n               (10 ms each) in wall-clock play and rendered frames under --fixed-dt;\n               e.g. \"walk=120,jump=8,fire=20\"\n  --menu-at N  debug: open the pause menu at frame N (play mode)\n  --automap-at N  debug: open the automap overlay at frame N (play mode)\n  --toggle-fullscreen-after N  debug: toggle fullscreen once at frame N and print sizes (play mode)\n  --frames N   quit after N frames (default: run until window close / menu Quit)\n  play controls: WASD move, mouse look, Space jump, LMB fire/use, 1..8 impulse, Shift run\n               Tab automap (wheel or +/- zoom), ` console, F3 debug overlay, Esc pause menu,\n               F5 quicksave, F9 quickload, F11 / Alt+Enter fullscreen, F12 / PrintScreen shot\n  --novsync    start with vertical sync off for this session (overrides bloodquake.cfg\n               vsync=; never written back)\n  --vsync      start with vertical sync on for this session (overrides cfg vsync=)\n  console: ` or ~ opens/closes; type a command (help, map e1m2, give shells, god, sensitivity 1.2,\n           invertmouse, vsync on|off, resolution 1280x720, windowmode exclusive, save, load,\n           fullscreen, screenshot, restart, quit); Up/Down history\n  options: Esc/menu -> Options: Mouse Sensitivity, Invert Mouse Y, Display Mode (Windowed /\n           Borderless / Exclusive), Resolution (Left/Right cycles presets), VSync (On/Off),\n           Back; saved to bloodquake.cfg (width=, height=, windowmode=, vsync=) in the working\n           directory\n  scripting: autoexec.cfg in the working directory runs once at startup; console commands\n           `exec <file>`, `echo <text>`, `alias [name] [value]`, `unalias <name>`, `wait`\n           (defers the rest of the line to the next frame); `;` separates commands, `//` starts\n           a comment, quotes group arguments, `$1`..`$9` / `$*` substitute alias arguments\n  free-fly controls: WASD move, mouse look, Space/Ctrl up/down, Shift fast, Esc quit,\n               F11 / Alt+Enter fullscreen, F12 / PrintScreen screenshot\n  screenshots: F12 (or PrintScreen) in play, free-fly, demos, menus and the console saves\n               screenshots/bloodquake_<unix_ms>.png next to the engine and prints\n               \"screenshot: saved <path> (WxH, N bytes)\"\n"
 
 // SDL2 constants (SDL_init.h / SDL_video.h / SDL_events.h / SDL_keycode.h / SDL_scancode.h).
 priv const SDL_INIT_VIDEO: u32 = 0x20
@@ -238,6 +239,14 @@ pub struct Options {
     /// `--no-ao`: disable baked world ambient occlusion (R18). Default on;
     /// `--ao` is the explicit form. Off = lightmaps exactly as before R18.
     pub no_ao: bool = false
+    /// `--no-automap`: disable the Tab automap overlay (R19). Default on
+    /// (automap built when the map loads, Tab toggles it in play); `--automap`
+    /// is the explicit on form. Off = no map built, Tab does nothing.
+    /// (A Settings.no_automap / Options menu row lands in a later lane.)
+    pub no_automap: bool = false
+    /// `--automap-at N`: debug — open the automap overlay at frame N (same as
+    /// pressing Tab in play at that frame), for deterministic screenshots.
+    pub automap_at: u64 = 0
     /// `--no-shader-liquid`: debug/diagnostic — force the fixed-function
     /// vertex-warp liquid path (the R13 subdivided UV rewrite) instead of the
     /// GLSL fragment-shader liquid (R15).
@@ -426,6 +435,15 @@ pub fn parse_options(args: [str]) -> Options {
         } else if a == "--ao" {
             opts.no_ao = false
             i += 1
+        } else if a == "--no-automap" {
+            opts.no_automap = true
+            i += 1
+        } else if a == "--automap" {
+            opts.no_automap = false
+            i += 1
+        } else if a == "--automap-at" && i + 1 < args.len() {
+            opts.automap_at = std.num.parse_u64(args[i + 1]) ?? 0
+            i += 2
         } else if a == "--no-shader-liquid" {
             opts.no_shader_liquid = true
             i += 1
@@ -1496,6 +1514,20 @@ test "options_args" {
     assert parse_options(f_ao0.view_of()).no_ao
     let f_ao1: Vec<str> = ["id1", "--no-ao", "--ao"]
     assert !parse_options(f_ao1.view_of()).no_ao
+    // R19: automap on by default; --no-automap turns it off, --automap back on;
+    // --automap-at N opens it at frame N (debug screenshots).
+    let am0 = parse_options([])
+    assert !am0.no_automap && am0.automap_at == 0
+    let f_am0: Vec<str> = ["id1", "--no-automap"]
+    let oam0 = parse_options(f_am0.view_of())
+    assert oam0.no_automap && oam0.mode is .Play && oam0.automap_at == 0
+    let f_am1: Vec<str> = ["id1", "--no-automap", "--automap"]
+    assert !parse_options(f_am1.view_of()).no_automap
+    let f_am2: Vec<str> = ["id1", "--automap-at", "30"]
+    let oam2 = parse_options(f_am2.view_of())
+    assert oam2.automap_at == 30 && !oam2.no_automap && oam2.target == "id1" && oam2.frames == 0
+    let f_am3: Vec<str> = ["id1", "--automap-at"]
+    assert parse_options(f_am3.view_of()).automap_at == 0
     // R18: --no-alias-shader (fixed-function legacy alias lighting).
     let f11a: Vec<str> = ["id1", "--no-alias-shader"]
     assert parse_options(f11a.view_of()).no_alias_shader && !parse_options([]).no_alias_shader
