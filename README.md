@@ -40,7 +40,8 @@ About 41k lines of Blood (including tests) across 231 tests; `blood check` and `
 
 ## Build and run
 
-Requirements: Linux x86-64-v3 (glibc), Clang 16+, the Blood 0.0.23 compiler (`~/.blood/bin/blood`),
+Requirements: Linux x86-64-v3 (glibc), Clang 16+, the Blood compiler (`~/.blood/bin/blood`;
+verified on 0.0.23 through 0.0.30),
 SDL2 and OpenGL 1.3+ (Mesa or NVIDIA), and your own Quake data (Steam `Quake/id1`, GOG, or retail).
 
 ```bash
@@ -150,7 +151,7 @@ The target is behavioural parity with id's GPL engine, not a reimagining.
 | Save format | `quicksave.bqs` is our own compact VM/server dump (not WinQuake `.sav` compatible); same-map only. |
 | Console scripting | No `exec`/autoconfig/aliases; command set covers gameplay/debug needs only. |
 | PNG size | Screenshots are uncompressed PNGs (2.3 MB at 1024×768). |
-| Blood language caveats | Blood is v0.0.23 pre-alpha: no `let mut`, shared file namespace, strict `needs`/`fails` ordering; several WinQuake quirks had to be preserved deliberately (sky/turb mapping, lightstyle math, `anorm_dots`, `SetChangeParms`, …). |
+| Blood language caveats | Blood is 0.x pre-alpha (built and tested on 0.0.23 and 0.0.30): no `let mut`, shared file namespace, strict `needs`/`fails` ordering; several WinQuake quirks had to be preserved deliberately (sky/turb mapping, lightstyle math, `anorm_dots`, `SetChangeParms`, …). |
 
 ## Project docs
 
