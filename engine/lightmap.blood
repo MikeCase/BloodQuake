@@ -171,6 +171,10 @@ pub struct LightmapSet {
     /// and faces refilled by style changes over the whole run.
     pub dirty: Vec<DirtyBlock>
     pub style_faces_total: u64
+    /// R20: live "Ambient Occlusion" toggle. Faces keep their baked `ao` bytes
+    /// when present; `ao_on = false` makes lm_eval_face take the no-AO path
+    /// (exactly like faces loaded with `--no-ao`, which have empty ao).
+    pub ao_on: bool = true
 }
 
 /// One dirty atlas block (atlas slot + block origin/size in atlas texels)
@@ -362,6 +366,7 @@ pub fn lm_build_set_sized(lightmaps: [q1fs.FaceLightmap], atlas_size: u64) -> Li
         dl_faces_total: 0
         dirty: []
         style_faces_total: 0
+        ao_on: true
     }
 }
 
@@ -461,7 +466,7 @@ pub fn lm_face_aabb(f: LmFace) -> ([f32; 3], [f32; 3]) {
 /// face's occlusion mask `occ.masks[fi]` (w*h bytes, 255 = visible; an empty
 /// or missing mask = fully lit — R12 dlight shadowing, occlusion.blood).
 /// Returns true when any texel received a dlight add.
-priv fn lm_eval_face(f: LmFace, fi: u64, vals: [i32], dls: DlightState, now: f32, near: [u8; 32], count: u64, occ: OcclCache, mut buf: Vec<u8>) -> bool {
+priv fn lm_eval_face(f: LmFace, fi: u64, vals: [i32], dls: DlightState, now: f32, near: [u8; 32], count: u64, occ: OcclCache, ao_on: bool, mut buf: Vec<u8>) -> bool {
     let w = f.w.to_u64()
     let h = f.h.to_u64()
     let samples = f.samples.view_of()
@@ -484,7 +489,7 @@ priv fn lm_eval_face(f: LmFace, fi: u64, vals: [i32], dls: DlightState, now: f32
     let have_mask = count > 0 && fi < occ.masks.len() && occ.masks[fi].len() == w * h
     // R18: baked AO multiplies the base intensity only (dlight adds below are
     // layered on top un-darkened); empty ao = no occlusion on this face.
-    let have_ao = f.ao.len() == w * h
+    let have_ao = ao_on && f.ao.len() == w * h
     // R18 entity-box shadow overlay (monster shadows cast by dlights): a second
     // per-texel visibility byte mask, combined with the world mask by min so a
     // textured texel shadowed by either keeps the same soft remnant.
@@ -595,7 +600,7 @@ pub fn LightmapSet.fill(mut lms: LightmapSet) {
         let bw = w + 2
         let bh = h + 2
         buf.clear()
-        lm_eval_face(f, fi, vals, no_dl, 0.0, near, 0, no_occ, mut buf)
+        lm_eval_face(f, fi, vals, no_dl, 0.0, near, 0, no_occ, lms.ao_on, mut buf)
         lm_blit_block(mut lms, f.atlas.to_u64(), f.x.to_u64() - 1, f.y.to_u64() - 1, bw, bh, buf.view_of())
         lms.faces[fi].lit = false
     }
@@ -622,11 +627,32 @@ pub fn LightmapSet.fill_lit(mut lms: LightmapSet, dls: DlightState, now: f32, oc
         let bw = w + 2
         let bh = h + 2
         buf.clear()
-        let was = lm_eval_face(f, fi, vals, dls, now, near, n, occ, mut buf)
+        let was = lm_eval_face(f, fi, vals, dls, now, near, n, occ, lms.ao_on, mut buf)
         lm_blit_block(mut lms, f.atlas.to_u64(), f.x.to_u64() - 1, f.y.to_u64() - 1, bw, bh, buf.view_of())
         lms.faces[fi].lit = was
     }
     lm_white_texel(mut lms)
+}
+
+/// R20 live toggles (AO / dlight shadows): refill every face with the current
+/// lightstyles, dlights and occlusion masks, and re-upload each existing atlas
+/// texture in place (glTexImage2D, same texture id). Offsets `rebuilds` and
+/// records `dl_version` so the next update_lit does not refill again.
+pub fn LightmapSet.refresh_lit(mut lms: LightmapSet, dls: DlightState, now: f32, occ: OcclCache) needs { Gl } {
+    lms.fill_lit(dls, now, occ)
+    let size = lms.size
+    for ai in 0..lms.atlases.len() {
+        let tex = lms.atlases[ai].tex
+        if tex != 0 {
+            let px = lms.atlases[ai].pixels.view_of()
+            lm_upload_pixels(tex, size, size, px)
+        }
+    }
+    if lms.atlases.len() > 0 {
+        Gl.bind_texture(LM_GL_TEXTURE_2D, 0)
+    }
+    lms.dl_version = dls.version
+    lms.rebuilds += 1
 }
 
 /// True when any of the face's styles is in `mask` (changed lightstyles).
@@ -683,7 +709,7 @@ priv fn lm_update_faces(mut lms: LightmapSet, dls: DlightState, now: f32, occ: O
         let bh = h + 2
         let fatlas = f.atlas
         buf.clear()
-        let was = lm_eval_face(f, fi, vals, dls, now, near, n, occ, mut buf)
+        let was = lm_eval_face(f, fi, vals, dls, now, near, n, occ, lms.ao_on, mut buf)
         let ai = fatlas.to_u64()
         let bx = f.x.to_u64() - 1
         let by = f.y.to_u64() - 1

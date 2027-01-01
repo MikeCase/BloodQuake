@@ -63,6 +63,247 @@ pub const RES_PRESETS: [(u32, u32); 12] = [
     /// `vsync=1|0`; the CLI `--novsync` / `--vsync` override it for one session
     /// only (see effective_settings).
     pub vsync: bool = true
+    /// R20 Enhanced options (Options -> Enhanced page): every beyond-1:1-parity
+    /// feature as a persisted live toggle. Persisted as `shaderliquid=1|0`,
+    /// `aliaslight=1|0`, `ao=1|0`, `dlightoccl=1|0`, `flashblend=1|0`,
+    /// `aniso=0|2|4|8`, `smooth=1|0`, `crosshair=1|0`, `automap=1|0`. CLI
+    /// overrides are session-only (see effective_settings + persist_settings).
+    pub shader_liquid: bool = true
+    pub alias_light: bool = true
+    pub ao: bool = true
+    pub dlight_occl: bool = true
+    pub flashblend: bool = true
+    /// Anisotropic filtering preset: 0 (off), 2, 4 or 8 (default 8).
+    pub aniso: u8 = 8
+    pub smooth: bool = true
+    pub crosshair: bool = true
+    pub automap: bool = true
+}
+
+/// Session-only "user changed this in-game" bits for `persist_settings`: a
+/// CLI override is never written back to bloodquake.cfg unless the user
+/// changed that setting in the Options menu / console.
+pub const DIRTY_DISPLAY: u32 = 1
+pub const DIRTY_VSYNC: u32 = 2
+pub const DIRTY_SHADERLIQUID: u32 = 4
+pub const DIRTY_ALIASLIGHT: u32 = 8
+pub const DIRTY_AO: u32 = 16
+pub const DIRTY_DLIGHT_OCCL: u32 = 32
+pub const DIRTY_FLASHBLEND: u32 = 64
+pub const DIRTY_ANISO: u32 = 128
+pub const DIRTY_SMOOTH: u32 = 256
+pub const DIRTY_CROSSHAIR: u32 = 512
+pub const DIRTY_AUTOMAP: u32 = 1024
+
+/// Anisotropic filtering presets cycled by the Enhanced page / console.
+pub const ANISO_PRESETS: [u8; 4] = [0, 2, 4, 8]
+
+/// Parse an aniso token: off/0/no/false -> 0, 2/2x -> 2, 4/4x -> 4,
+/// 8/8x -> 8 (case-insensitive); anything else -> None.
+pub fn parse_aniso_token(s: str) -> Option<u8> {
+    let t = lower_ascii(s.trim())
+    if t == "off" || t == "0" || t == "no" || t == "false" {
+        .Some(0)
+    } else if t == "2" || t == "2x" {
+        .Some(2)
+    } else if t == "4" || t == "4x" {
+        .Some(4)
+    } else if t == "8" || t == "8x" {
+        .Some(8)
+    } else {
+        .None
+    }
+}
+
+/// Normalize an aniso value to one of the presets (anything unknown -> 8).
+pub fn normalize_aniso(v: u8) -> u8 {
+    if v == 0 || v == 2 || v == 4 || v == 8 {
+        v
+    } else {
+        8
+    }
+}
+
+/// Menu/console label: "Off", "2x", "4x", "8x".
+pub fn aniso_label(v: u8) -> str {
+    let n = normalize_aniso(v)
+    if n == 0 {
+        "Off"
+    } else if n == 2 {
+        "2x"
+    } else if n == 4 {
+        "4x"
+    } else {
+        "8x"
+    }
+}
+
+/// Standalone aniso text: "0", "2", "4", "8" (cfg / log token).
+pub fn aniso_cfg_text(v: u8) -> str {
+    std.text.show(normalize_aniso(v).to_u64())
+}
+
+/// Cycle the aniso preset by `dir` (+1 / -1) with wrap-around
+/// Off -> 2x -> 4x -> 8x -> Off.
+pub fn cycle_aniso(v: u8, dir: i64) -> u8 {
+    let n = normalize_aniso(v)
+    let idx: u64 = 0
+    for i in 0..4u64 {
+        if ANISO_PRESETS[i] == n {
+            idx = i
+        }
+    }
+    let raw = idx.to_i64() + dir
+    let wrapped = ((raw % 4) + 4) % 4
+    ANISO_PRESETS[wrapped.to_u64()]
+}
+
+/// Persisted cfg value of one Enhanced boolean key by console/settings name
+/// ("" for an unknown key). Used by the console dispatcher.
+pub fn bool_setting_value(s: Settings, name: str) -> bool {
+    if name == "shaderliquid" {
+        s.shader_liquid
+    } else if name == "aliaslight" {
+        s.alias_light
+    } else if name == "ao" {
+        s.ao
+    } else if name == "dlightoccl" {
+        s.dlight_occl
+    } else if name == "flashblend" {
+        s.flashblend
+    } else if name == "smooth" {
+        s.smooth
+    } else if name == "crosshair" {
+        s.crosshair
+    } else if name == "automap" {
+        s.automap
+    } else {
+        false
+    }
+}
+
+/// Settings with the Enhanced boolean key `name` set to `value`.
+pub fn set_bool_setting(s: Settings, name: str, value: bool) -> Settings {
+    let o = s
+    if name == "shaderliquid" {
+        o.shader_liquid = value
+    } else if name == "aliaslight" {
+        o.alias_light = value
+    } else if name == "ao" {
+        o.ao = value
+    } else if name == "dlightoccl" {
+        o.dlight_occl = value
+    } else if name == "flashblend" {
+        o.flashblend = value
+    } else if name == "smooth" {
+        o.smooth = value
+    } else if name == "crosshair" {
+        o.crosshair = value
+    } else if name == "automap" {
+        o.automap = value
+    }
+    o
+}
+
+/// DIRTY_* bit for the Enhanced boolean key `name` (0 for unknown).
+pub fn bool_setting_dirty(name: str) -> u32 {
+    if name == "shaderliquid" {
+        DIRTY_SHADERLIQUID
+    } else if name == "aliaslight" {
+        DIRTY_ALIASLIGHT
+    } else if name == "ao" {
+        DIRTY_AO
+    } else if name == "dlightoccl" {
+        DIRTY_DLIGHT_OCCL
+    } else if name == "flashblend" {
+        DIRTY_FLASHBLEND
+    } else if name == "smooth" {
+        DIRTY_SMOOTH
+    } else if name == "crosshair" {
+        DIRTY_CROSSHAIR
+    } else if name == "automap" {
+        DIRTY_AUTOMAP
+    } else {
+        0
+    }
+}
+
+/// Enhanced menu row index (0..8) of a boolean key's command name: the
+/// Enhanced page rows are in the order shaderliquid, aliaslight, ao,
+/// dlightoccl, flashblend, aniso (5), smooth (6), crosshair (7), automap (8).
+pub const ENH_ROW_SHADERLIQUID: u64 = 0
+pub const ENH_ROW_ALIASLIGHT: u64 = 1
+pub const ENH_ROW_AO: u64 = 2
+pub const ENH_ROW_DLIGHT_OCCL: u64 = 3
+pub const ENH_ROW_FLASHBLEND: u64 = 4
+pub const ENH_ROW_ANISO: u64 = 5
+pub const ENH_ROW_SMOOTH: u64 = 6
+pub const ENH_ROW_CROSSHAIR: u64 = 7
+pub const ENH_ROW_AUTOMAP: u64 = 8
+pub const ENH_ROW_BACK: u64 = 9
+
+/// Apply an Enhanced page row action on `s`: rows 0..4, 6, 7, 8 toggle their
+/// boolean (any `dir`), row 5 cycles the aniso preset by `dir` (+1 / -1);
+/// row 9 (Back) and out-of-range rows change nothing. Returns the new Settings
+/// and the DIRTY_* bit of the changed key (0 = nothing changed).
+pub fn enhanced_adjust(s: Settings, row: u64, dir: i64) -> (Settings, u32) {
+    let o = s
+    if row == ENH_ROW_SHADERLIQUID {
+        o.shader_liquid = !o.shader_liquid
+        (o, DIRTY_SHADERLIQUID)
+    } else if row == ENH_ROW_ALIASLIGHT {
+        o.alias_light = !o.alias_light
+        (o, DIRTY_ALIASLIGHT)
+    } else if row == ENH_ROW_AO {
+        o.ao = !o.ao
+        (o, DIRTY_AO)
+    } else if row == ENH_ROW_DLIGHT_OCCL {
+        o.dlight_occl = !o.dlight_occl
+        (o, DIRTY_DLIGHT_OCCL)
+    } else if row == ENH_ROW_FLASHBLEND {
+        o.flashblend = !o.flashblend
+        (o, DIRTY_FLASHBLEND)
+    } else if row == ENH_ROW_ANISO {
+        o.aniso = cycle_aniso(o.aniso, dir)
+        (o, DIRTY_ANISO)
+    } else if row == ENH_ROW_SMOOTH {
+        o.smooth = !o.smooth
+        (o, DIRTY_SMOOTH)
+    } else if row == ENH_ROW_CROSSHAIR {
+        o.crosshair = !o.crosshair
+        (o, DIRTY_CROSSHAIR)
+    } else if row == ENH_ROW_AUTOMAP {
+        o.automap = !o.automap
+        (o, DIRTY_AUTOMAP)
+    } else {
+        (s, 0)
+    }
+}
+
+/// Persisted Settings for `bloodquake.cfg`: live mouse settings; the display,
+/// vsync and Enhanced fields only when the user changed them in-game (`dirty`
+/// bits), else the cfg's own values — so CLI overrides (--width, --height,
+/// --window-mode, --fullscreen, --novsync, --vsync, --no-ao, --no-automap,
+/// --no-shader-liquid, --no-alias-shader, --no-flashblend, --no-dlight-occl,
+/// --aniso, --no-aniso, --no-smooth, --no-crosshair) stay session-only.
+pub fn persist_settings(s: Settings, cfg: Settings, dirty: u32) -> Settings {
+    Settings {
+        sens: s.sens
+        invert: s.invert
+        width: if (dirty & DIRTY_DISPLAY) != 0 { s.width } else { cfg.width }
+        height: if (dirty & DIRTY_DISPLAY) != 0 { s.height } else { cfg.height }
+        window_mode: if (dirty & DIRTY_DISPLAY) != 0 { s.window_mode } else { cfg.window_mode }
+        vsync: if (dirty & DIRTY_VSYNC) != 0 { s.vsync } else { cfg.vsync }
+        shader_liquid: if (dirty & DIRTY_SHADERLIQUID) != 0 { s.shader_liquid } else { cfg.shader_liquid }
+        alias_light: if (dirty & DIRTY_ALIASLIGHT) != 0 { s.alias_light } else { cfg.alias_light }
+        ao: if (dirty & DIRTY_AO) != 0 { s.ao } else { cfg.ao }
+        dlight_occl: if (dirty & DIRTY_DLIGHT_OCCL) != 0 { s.dlight_occl } else { cfg.dlight_occl }
+        flashblend: if (dirty & DIRTY_FLASHBLEND) != 0 { s.flashblend } else { cfg.flashblend }
+        aniso: if (dirty & DIRTY_ANISO) != 0 { s.aniso } else { cfg.aniso }
+        smooth: if (dirty & DIRTY_SMOOTH) != 0 { s.smooth } else { cfg.smooth }
+        crosshair: if (dirty & DIRTY_CROSSHAIR) != 0 { s.crosshair } else { cfg.crosshair }
+        automap: if (dirty & DIRTY_AUTOMAP) != 0 { s.automap } else { cfg.automap }
+    }
 }
 
 /// Clamp a dimension to DIM_MIN..DIM_MAX.
@@ -317,7 +558,9 @@ pub fn look_delta(s: Settings, dx: f32, dy: f32) -> (f32, f32) {
 }
 
 /// Serialize settings to the `bloodquake.cfg` text: sensitivity=,
-/// invertmouse=, width=, height=, windowmode=, vsync= (one per line).
+/// invertmouse=, width=, height=, windowmode=, vsync=, shaderliquid=,
+/// aliaslight=, ao=, dlightoccl=, flashblend=, aniso=, smooth=, crosshair=,
+/// automap= (one per line).
 pub fn settings_text(s: Settings) -> str {
     let t = "sensitivity="
     t.push(fmt_sens(s.sens))
@@ -339,8 +582,34 @@ pub fn settings_text(s: Settings) -> str {
     } else {
         t.push("0")
     }
+    t.push("\nshaderliquid=")
+    t.push(bool_digit(s.shader_liquid))
+    t.push("\naliaslight=")
+    t.push(bool_digit(s.alias_light))
+    t.push("\nao=")
+    t.push(bool_digit(s.ao))
+    t.push("\ndlightoccl=")
+    t.push(bool_digit(s.dlight_occl))
+    t.push("\nflashblend=")
+    t.push(bool_digit(s.flashblend))
+    t.push("\naniso=")
+    t.push(aniso_cfg_text(s.aniso))
+    t.push("\nsmooth=")
+    t.push(bool_digit(s.smooth))
+    t.push("\ncrosshair=")
+    t.push(bool_digit(s.crosshair))
+    t.push("\nautomap=")
+    t.push(bool_digit(s.automap))
     t.push("\n")
     t
+}
+
+priv fn bool_digit(b: bool) -> str {
+    if b {
+        "1"
+    } else {
+        "0"
+    }
 }
 
 /// Parse `bloodquake.cfg` text. Unknown keys and malformed values are ignored;
@@ -402,6 +671,36 @@ pub fn parse_settings(text: str) -> Settings {
                         }
                         .None => {}
                     }
+                } else if key == "shaderliquid" || key == "aliaslight" || key == "ao" || key == "dlightoccl" || key == "flashblend" || key == "smooth" || key == "crosshair" || key == "automap" {
+                    match parse_bool_token(val) {
+                        .Some(v) => {
+                            if key == "shaderliquid" {
+                                s.shader_liquid = v
+                            } else if key == "aliaslight" {
+                                s.alias_light = v
+                            } else if key == "ao" {
+                                s.ao = v
+                            } else if key == "dlightoccl" {
+                                s.dlight_occl = v
+                            } else if key == "flashblend" {
+                                s.flashblend = v
+                            } else if key == "smooth" {
+                                s.smooth = v
+                            } else if key == "crosshair" {
+                                s.crosshair = v
+                            } else {
+                                s.automap = v
+                            }
+                        }
+                        .None => {}
+                    }
+                } else if key == "aniso" {
+                    match parse_aniso_token(val) {
+                        .Some(v) => {
+                            s.aniso = v
+                        }
+                        .None => {}
+                    }
                 }
             }
         }
@@ -454,6 +753,24 @@ pub fn settings_line(s: Settings) -> str {
     t.push(window_mode_text(s.window_mode))
     t.push(" vsync=")
     t.push(on_off_text(s.vsync))
+    t.push(" shaderliquid=")
+    t.push(on_off_text(s.shader_liquid))
+    t.push(" aliaslight=")
+    t.push(on_off_text(s.alias_light))
+    t.push(" ao=")
+    t.push(on_off_text(s.ao))
+    t.push(" dlightoccl=")
+    t.push(on_off_text(s.dlight_occl))
+    t.push(" flashblend=")
+    t.push(on_off_text(s.flashblend))
+    t.push(" aniso=")
+    t.push(aniso_label(s.aniso))
+    t.push(" smooth=")
+    t.push(on_off_text(s.smooth))
+    t.push(" crosshair=")
+    t.push(on_off_text(s.crosshair))
+    t.push(" automap=")
+    t.push(on_off_text(s.automap))
     t
 }
 
@@ -464,7 +781,7 @@ test "settings_parse_format" {
     // Round trip.
     let s0 = Settings { sens: 1.35, invert: true, width: 1280, height: 720, window_mode: .Exclusive, vsync: false }
     let txt = settings_text(s0)
-    assert txt == "sensitivity=1.35\ninvertmouse=1\nwidth=1280\nheight=720\nwindowmode=exclusive\nvsync=0\n"
+    assert txt == "sensitivity=1.35\ninvertmouse=1\nwidth=1280\nheight=720\nwindowmode=exclusive\nvsync=0\nshaderliquid=1\naliaslight=1\nao=1\ndlightoccl=1\nflashblend=1\naniso=8\nsmooth=1\ncrosshair=1\nautomap=1\n"
     let p = parse_settings(txt)
     assert p.sens == 1.35 && p.invert && !p.vsync
     assert p.width == 1280 && p.height == 720 && p.window_mode == .Exclusive
@@ -501,8 +818,8 @@ test "settings_parse_format" {
     assert fmt_sens(1.0) == "1.00" && fmt_sens(0.05) == "0.05" && fmt_sens(1.35) == "1.35" && fmt_sens(2.0) == "2.00"
     // clamp_sens rounds to hundredths.
     assert clamp_sens(1.234) == 1.23 && clamp_sens(1.236) == 1.24 && clamp_sens(0.0) == 0.05
-    assert settings_line(Settings { sens: 0.5, invert: true, width: 800, height: 600, window_mode: .Borderless }) == "sensitivity=0.50 invertmouse=true size=800x600 mode=borderless vsync=on"
-    assert settings_line(Settings { sens: 1.0, invert: false, width: 1024, height: 768, window_mode: .Windowed, vsync: false }) == "sensitivity=1.00 invertmouse=false size=1024x768 mode=windowed vsync=off"
+    assert settings_line(Settings { sens: 0.5, invert: true, width: 800, height: 600, window_mode: .Borderless }) == "sensitivity=0.50 invertmouse=true size=800x600 mode=borderless vsync=on shaderliquid=on aliaslight=on ao=on dlightoccl=on flashblend=on aniso=8x smooth=on crosshair=on automap=on"
+    assert settings_line(Settings { sens: 1.0, invert: false, width: 1024, height: 768, window_mode: .Windowed, vsync: false }) == "sensitivity=1.00 invertmouse=false size=1024x768 mode=windowed vsync=off shaderliquid=on aliaslight=on ao=on dlightoccl=on flashblend=on aniso=8x smooth=on crosshair=on automap=on"
     assert invert_label(true) == "On" && invert_label(false) == "Off"
     // Bool token + log text helpers.
     assert parse_bool_token("1") is .Some(v) && v
@@ -579,4 +896,122 @@ test "settings_look_delta" {
     // Pure horizontal motion never changes pitch.
     let (dp4, dy4) = look_delta(s3, 4.0, 0.0)
     assert dp4 == 0.0 && dy4 == -0.6
+}
+
+test "enhanced_settings_parse_format" {
+    // Defaults: every Enhanced feature on, aniso 8x.
+    let d = Settings {}
+    assert d.shader_liquid && d.alias_light && d.ao && d.dlight_occl && d.flashblend
+    assert d.aniso == 8 && d.smooth && d.crosshair && d.automap
+    // Old cfg with only the pre-R20 keys -> all Enhanced defaults.
+    let old = parse_settings("sensitivity=0.8\ninvertmouse=1\nvsync=0\n")
+    assert old.shader_liquid && old.alias_light && old.ao && old.dlight_occl && old.flashblend
+    assert old.aniso == 8 && old.smooth && old.crosshair && old.automap
+    // Round trip of non-default values.
+    let s0 = Settings { shader_liquid: false, alias_light: false, ao: false, dlight_occl: false, flashblend: false, aniso: 4, smooth: false, crosshair: false, automap: false }
+    let txt = settings_text(s0)
+    assert txt == "sensitivity=1.00\ninvertmouse=0\nwidth=1024\nheight=768\nwindowmode=windowed\nvsync=1\nshaderliquid=0\naliaslight=0\nao=0\ndlightoccl=0\nflashblend=0\naniso=4\nsmooth=0\ncrosshair=0\nautomap=0\n"
+    let p = parse_settings(txt)
+    assert !p.shader_liquid && !p.alias_light && !p.ao && !p.dlight_occl && !p.flashblend
+    assert p.aniso == 4 && !p.smooth && !p.crosshair && !p.automap
+    // Tolerant tokens: 1/0/true/false/on/off/yes/no, case-insensitive.
+    let pt = parse_settings("shaderliquid=off\naliaslight=TRUE\nao=0\ndlightoccl=no\nflashblend=Yes\nsmooth=0\ncrosshair=0\nautomap=0\n")
+    assert !pt.shader_liquid && pt.alias_light && !pt.ao && !pt.dlight_occl && pt.flashblend
+    assert !pt.smooth && !pt.crosshair && !pt.automap
+    // Garbage/blank values keep the default (on / 8x).
+    let pg = parse_settings("shaderliquid=maybe\naliaslight=\nao=2\ndlightoccl=xyz\nflashblend=1.5\nsmooth=bogus\ncrosshair=\nautomap=?\n")
+    assert pg.shader_liquid && pg.alias_light && pg.ao && pg.dlight_occl && pg.flashblend && pg.smooth && pg.crosshair && pg.automap
+    // Aniso tokens: 0/2/4/8 and off/2x/4x/8x; garbage keeps the default 8.
+    assert parse_aniso_token("0") is .Some(v0) && v0 == 0
+    assert parse_aniso_token("off") is .Some(v1) && v1 == 0
+    assert parse_aniso_token(" 2x ") is .Some(v2) && v2 == 2
+    assert parse_aniso_token("4") is .Some(v4) && v4 == 4
+    assert parse_aniso_token("8X") is .Some(v8) && v8 == 8
+    assert parse_aniso_token("3").is_none() && parse_aniso_token("16").is_none() && parse_aniso_token("").is_none()
+    assert parse_settings("aniso=0\n").aniso == 0
+    assert parse_settings("aniso=2\n").aniso == 2
+    assert parse_settings("aniso=4\n").aniso == 4
+    assert parse_settings("aniso=8\n").aniso == 8
+    assert parse_settings("aniso=off\n").aniso == 0
+    assert parse_settings("aniso=garbage\n").aniso == 8
+    assert parse_settings("aniso=16\n").aniso == 8
+    // Cycle / labels / cfg text.
+    assert aniso_label(0) == "Off" && aniso_label(2) == "2x" && aniso_label(4) == "4x" && aniso_label(8) == "8x"
+    assert aniso_cfg_text(0) == "0" && aniso_cfg_text(8) == "8"
+    assert cycle_aniso(0, 1) == 2 && cycle_aniso(2, 1) == 4 && cycle_aniso(4, 1) == 8 && cycle_aniso(8, 1) == 0
+    assert cycle_aniso(0, -1) == 8 && cycle_aniso(8, -1) == 4 && cycle_aniso(4, -1) == 2 && cycle_aniso(2, -1) == 0
+    assert normalize_aniso(7) == 8 && normalize_aniso(0) == 0
+    // settings_line carries the new keys too.
+    let line_s = Settings { aniso: 2, crosshair: false }
+    let line = settings_line(line_s)
+    assert line.contains("shaderliquid=on") && line.contains("aliaslight=on") && line.contains("ao=on")
+    assert line.contains("dlightoccl=on") && line.contains("flashblend=on") && line.contains("aniso=2x")
+    assert line.contains("smooth=on") && line.contains("crosshair=off") && line.contains("automap=on")
+}
+
+test "enhanced_menu_adjust_and_persist" {
+    // Enhanced page rows 0..8 toggle their boolean (any dir), row 5 cycles
+    // aniso, row 9 (Back) changes nothing.
+    let base = Settings {}
+    let (a0, b0) = enhanced_adjust(base, 0, 1)
+    assert !a0.shader_liquid && b0 == DIRTY_SHADERLIQUID && base.shader_liquid
+    let (a1, b1) = enhanced_adjust(base, 1, -1)
+    assert !a1.alias_light && b1 == DIRTY_ALIASLIGHT
+    let (a2, b2) = enhanced_adjust(base, 2, 1)
+    assert !a2.ao && b2 == DIRTY_AO
+    let (a3, b3) = enhanced_adjust(base, 3, 1)
+    assert !a3.dlight_occl && b3 == DIRTY_DLIGHT_OCCL
+    let (a4, b4) = enhanced_adjust(base, 4, 1)
+    assert !a4.flashblend && b4 == DIRTY_FLASHBLEND
+    let (a6, b6) = enhanced_adjust(base, 6, 1)
+    assert !a6.smooth && b6 == DIRTY_SMOOTH
+    let (a7, b7) = enhanced_adjust(base, 7, 1)
+    assert !a7.crosshair && b7 == DIRTY_CROSSHAIR
+    let (a8, b8) = enhanced_adjust(base, 8, 1)
+    assert !a8.automap && b8 == DIRTY_AUTOMAP
+    // Aniso row 5: +1 8x -> Off, -1 8x -> 4x.
+    let (c1, d1) = enhanced_adjust(base, 5, 1)
+    assert c1.aniso == 0 && d1 == DIRTY_ANISO
+    let (c2, d2) = enhanced_adjust(base, 5, -1)
+    assert c2.aniso == 4 && d2 == DIRTY_ANISO
+    let (c3, d3) = enhanced_adjust(base, 5, 1)
+    assert c3.aniso == 0 && d3 == DIRTY_ANISO
+    let (c4, d4) = enhanced_adjust(c2, 5, 1)
+    assert c4.aniso == 8 && d4 == DIRTY_ANISO
+    let (bk, dbk) = enhanced_adjust(base, 9, 1)
+    assert dbk == 0 && bk.smooth && bk.aniso == 8
+    let (ox, dox) = enhanced_adjust(base, 42, 1)
+    assert dox == 0 && ox.ao
+    // Console key helpers: every command name maps to a field + dirty bit.
+    let names: Vec<str> = ["shaderliquid", "aliaslight", "ao", "dlightoccl", "flashblend", "smooth", "crosshair", "automap"]
+    let bits: Vec<u32> = [DIRTY_SHADERLIQUID, DIRTY_ALIASLIGHT, DIRTY_AO, DIRTY_DLIGHT_OCCL, DIRTY_FLASHBLEND, DIRTY_SMOOTH, DIRTY_CROSSHAIR, DIRTY_AUTOMAP]
+    for i in 0..names.len() {
+        let n = names[i]
+        assert bool_setting_dirty(n) == bits[i] && bool_setting_value(base, n)
+        let off = set_bool_setting(base, n, false)
+        assert !bool_setting_value(off, n)
+        let on = set_bool_setting(off, n, true)
+        assert bool_setting_value(on, n)
+    }
+    assert bool_setting_dirty("nope") == 0 && !bool_setting_value(base, "nope")
+    // Persist precedence: CLI override in `s` is NOT written unless its dirty
+    // bit is set; a dirty key takes the live value, others keep cfg.
+    let cfg = Settings { ao: true, automap: true, aniso: 8, crosshair: true }
+    // Session overrides: --no-ao, --aniso 2, --no-crosshair.
+    let live = Settings { ao: false, automap: true, aniso: 2, crosshair: false }
+    let o1 = persist_settings(live, cfg, 0)
+    assert o1.ao && o1.aniso == 8 && o1.crosshair
+    // User toggled only aniso in-game -> only aniso written, --no-ao and
+    // --no-crosshair overrides stay session-only.
+    let o2 = persist_settings(live, cfg, DIRTY_ANISO)
+    assert o2.ao && o2.aniso == 2 && o2.crosshair
+    // User toggled ao + crosshair too -> all three follow the live values.
+    let o3 = persist_settings(live, cfg, DIRTY_ANISO | DIRTY_AO | DIRTY_CROSSHAIR)
+    assert !o3.ao && o3.aniso == 2 && !o3.crosshair && o3.automap
+    // Display/vsync bits still behave as before.
+    let live2 = Settings { width: 800, height: 600, window_mode: .Borderless, vsync: false }
+    let o4 = persist_settings(live2, Settings {}, DIRTY_DISPLAY)
+    assert o4.width == 800 && o4.height == 600 && o4.window_mode == .Borderless && o4.vsync
+    let o5 = persist_settings(live2, Settings {}, DIRTY_VSYNC)
+    assert o5.width == 1024 && !o5.vsync
 }

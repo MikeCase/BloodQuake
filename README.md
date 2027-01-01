@@ -41,7 +41,7 @@ and the QuakeC VM doesn't know anything about Quake.
 | `game/` (`bqgame`) | Server: entity spawn from BSP entities, `SV_ClientThink`/`SV_Physics`, touch/think/pusher/toss/step, entity AABB clipping + hitscan/damage, movers, save/load, changelevel parms, snapshot, console commands |
 | `engine/` (`bqengine`) | SDL2 + OpenGL binary: input, world/brush/alias/sprite/viewmodel renderer, per-pixel lightmaps + 64 lightstyles, dlights + occlusion + flashblend + entity-cast dlight shadows, anisotropic filtering, fixed-function GL + GLSL 1.20 liquid and per-pixel alias-lighting shaders (both with fixed-function fallback), HUD, Tab automap overlay, messages, menus, console, debug overlay, F12 screenshots, audio mixer |
 
-About 49k lines of Blood including tests, 265 tests, `blood check` and `blood lint` clean.
+About 50k lines of Blood including tests, 267 tests, `blood check` and `blood lint` clean.
 
 ## Build and run
 
@@ -59,7 +59,8 @@ blood build
 It drops you at the main menu. New Game, pick a skill, e1m1. Window size, mode, mouse sensitivity,
 invert and VSync go in `bloodquake.cfg` or on the command line (`--fullscreen`, `--width`,
 `--height`, `--window-mode windowed|borderless|exclusive`, `--window-pos x,y` to pick a monitor,
-`--novsync` for one session).
+`--novsync` for one session). Options → Enhanced exposes every beyond-parity feature as a live,
+persisted toggle (see [Options → Enhanced](#options--enhanced)).
 
 ### Controls
 
@@ -73,14 +74,14 @@ invert and VSync go in `bloodquake.cfg` or on the command line (`--fullscreen`, 
 | F5 / F9 | Quicksave / quickload (`quicksave.bqs`) |
 | F11 / Alt+Enter | Windowed ↔ borderless fullscreen |
 | F12 / PrintScreen | Save `screenshots/bloodquake_<ms>.png` |
-| Tab | Automap: top-down line map of the level, on by default. Wheel or `+`/`-` zoom (zoomed steps centre on the player); the game keeps running, keyboard movement works, mouse-look is ignored while it is open |
+| Tab | Automap: top-down line map of the level, on by default (Enhanced → Automap). Wheel or `+`/`-` zoom (zoomed steps centre on the player); the game keeps running, keyboard movement works, mouse-look is ignored while it is open. Off: Tab does nothing and an open map closes |
 | F3 | Debug overlay: off → compact → full (FPS, frame-time split, position, counts, audio/FX, GL errors) |
-| `~` | Console: `help`, `map <name>`, `restart`, `quit`, `resolution 1280x720`, `windowmode exclusive`, `god`, `notarget`, `noclip`, `kill`, `give <item> [n]`, `impulse <n>`, `sensitivity`, `invertmouse`, `save`, `load`, `screenshot` |
+| `~` | Console: `help`, `map <name>`, `restart`, `quit`, `resolution 1280x720`, `windowmode exclusive`, `god`, `notarget`, `noclip`, `kill`, `give <item> [n]`, `impulse <n>`, `sensitivity`, `invertmouse`, `save`, `load`, `screenshot`, and the Enhanced toggles `shaderliquid`, `aliaslight`, `ao`, `dlightoccl`, `flashblend`, `aniso`, `smooth`, `crosshair`, `automap` (no argument toggles; `aniso <off|2|4|8>`) |
 | Esc | Pause menu: Resume, Save Game, Load Game, Restart Map, Options, Fullscreen, Main Menu, Quit |
 
 There are flags for scripted checks and debugging: `--play-input "walk=N,jump=N,fire=N,strafe=N"`,
 `--console-cmd "..."`, `--screenshot-at N`, `--fx-demo`, `--debug-dlight`, `--debug-flashes`,
-`--debug-powerups`, `--mute`, `--no-flashblend`, `--no-ao`, `--no-alias-shader` (legacy per-vertex alias lighting + pre-shadow occlusion, byte-identical to the old path), `--no-automap` (automap off, Tab does nothing; `--automap` is the explicit on form), `--automap-at N` (debug: open it at frame N), `--freefly`, `--map e1mN`. `--help` lists the rest.
+`--debug-powerups`, `--mute`, `--no-flashblend`, `--no-dlight-occl`, `--no-ao` / `--ao`, `--no-alias-shader` (legacy per-vertex alias lighting + pre-shadow occlusion, byte-identical to the old path), `--no-shader-liquid`, `--aniso off|2|4|8` / `--no-aniso`, `--no-smooth` (alias `--no-interp`), `--no-crosshair`, `--no-automap` / `--automap`, `--automap-at N` (debug: open it at frame N), `--freefly`, `--map e1mN`. The `--no-*` / `--aniso` flags override `bloodquake.cfg` for the session only and are never written back; `--help` lists the rest.
 `--freefly` is the old noclip world viewer (no automap there — the map is a play-mode overlay).
 
 ### Windows (experimental)
@@ -158,6 +159,41 @@ The goal is to behave like id's GPL engine, not to reinvent it.
   ignored while it is open), temp-entity particles and beams, SDL audio mixer (spatial
   falloff/pan, 24 voices, ambient loops), pause/main/skill/options menus with keyboard + mouse,
   save/load, screenshots, debug overlay, resolution/window modes and a persisted VSync toggle.
+- Options → Enhanced (every non-parity feature as a live, persisted toggle — applies immediately,
+  no restart):
+  - **Shader Liquids** — GLSL fragment-shader liquids vs the fixed-function vertex-warp path.
+    Toggling re-inits/frees the shader program; if GLSL is unavailable the menu value reverts to
+    Off honestly and the fixed path stays.
+  - **Per-Pixel Models** — per-pixel alias lighting shader + entity box shadows vs legacy
+    fixed-function per-vertex alias lighting and pre-R18 occlusion (same semantics as
+    `--no-alias-shader`). Alias mesh caches are invalidated on switch (the shader mesh also
+    carries a normal array).
+  - **Ambient Occlusion** — baked world AO in lightmaps; off strips the AO multiply and refills +
+    re-uploads the world atlases; on re-attaches the cached bake (~1 ms, computes + caches on a
+    miss) — matches a `--no-ao` startup frame pixel for pixel.
+  - **Dlight Shadows** — world/brush dlight occlusion + monster/entity box shadows. Off resets the
+    occlusion caches (distance falloff only) and refills; on rebuilds the masks next frame.
+    Alias and viewmodel dlight occlusion are bypassed while off.
+  - **Dlight Halos** — additive halo quads and the inside-light screen blend (`gl_flashblend`
+    equivalent); off leaves the capped lightmap dlight adds only.
+  - **Anisotropic Filtering** — Off / 2× / 4× / 8× (default 8×, capped by the GL maximum, up to
+    8×). Re-applies `GL_TEXTURE_MAX_ANISOTROPY_EXT` to the already-uploaded world textures, alias
+    skins and pickup textures; new uploads use the new level. No-op when
+    `GL_EXT_texture_filter_anisotropic` is missing.
+  - **Smooth Animation** — 10 Hz alias frame blending + entity origin/angle interpolation + tick
+    view interpolation; off is GLQuake-style 10 Hz stepping (current frame only, snapshot
+    origins/angles, latest-tick view) and freezes the blend timers; the `anim:` / `entity interp:`
+    summary counters read zero while off.
+  - **Crosshair** — centre crosshair draw on/off (sbar/menus unaffected).
+  - **Automap** — Tab overlay on/off; off closes any open map and ignores Tab / `--automap-at`,
+    on builds the map lazily.
+  Keyboard (Up/Down, Enter/Left/Right, Esc) and mouse (hover/click) both work; changes are saved
+  to `bloodquake.cfg` immediately (`shaderliquid=`, `aliaslight=`, `ao=`, `dlightoccl=`,
+  `flashblend=`, `aniso=`, `smooth=`, `crosshair=`, `automap=`), and CLI flags override the cfg
+  for one session without ever being written back (per-key dirty tracking, like `--novsync`).
+  Console equivalents: `shaderliquid`, `aliaslight`, `ao`, `dlightoccl`, `flashblend`,
+  `aniso <off|2|4|8>`, `smooth`, `crosshair`, `automap` (no argument toggles; bad token prints a
+  usage line). Free-fly (no menu/console) honours the cfg keys and the CLI flags.
 - Console scripting: `;` multi-command lines, `//` comments, `exec <file>`, `autoexec.cfg` at
   startup, `alias`/`unalias` with `$1`..`$9`/`$*` arguments, `wait` (defers the rest of the line to
   the next frame), `echo`. Every console command works from scripts.
@@ -175,6 +211,7 @@ The goal is to behave like id's GPL engine, not to reinvent it.
 | Music | Quake's soundtrack is CD audio. It isn't in the `pak` files, so there's nothing to play. |
 | Model shadows | Dlight shadows are per-face lightmap masks driven by entity AABBs (a box-shaped shadow, 16-unit lightmap texels, 12% soft remnant) — no per-triangle silhouette shadows or shadow maps. Screen-space AO and post effects aren't implemented; ambient occlusion is baked into world lightmaps only (world hull occluders, not doors/brush entities). |
 | Interpolation limits | Origins and angles interpolate for alias, sprite, pickup and brush entities (snaps above 128 units / 90°). Brush doors trail their collision position by about 0.1 s while moving. The viewmodel follows the camera every frame. |
+| Enhanced toggle limits | Ambient Occlusion covers world lightmaps only (pickup BSP atlases get none); anisotropic filtering only touches mipmapped textures (world, alias skins, pickups), never HUD/menus/sky/lightmap atlases; toggling Shader Liquids or Per-Pixel Models on when GLSL is unavailable reverts the setting to Off instead of claiming On; free-fly has no menu/console so it takes the cfg values for the session. |
 | Save format | `quicksave.bqs` is my own compact VM/server dump, not WinQuake `.sav`, and it's same-map only. |
 | PNG size | Screenshots are uncompressed PNGs (2.3 MB at 1024×768). |
 | Blood language caveats | Blood is 0.x pre-alpha (built and tested on 0.0.23 and 0.0.30): no `let mut`, one shared namespace per package, strict `needs`/`fails` ordering. Plenty of WinQuake quirks had to be kept on purpose: sky/turb mapping, lightstyle math, `anorm_dots`, `SetChangeParms`, and so on. |

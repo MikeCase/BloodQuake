@@ -279,22 +279,26 @@ pub fn hud_face_tier(health: f32) -> u64 {
 /// health digits at native x=136 (red when <= 25), armor digits at x=24 (only
 /// when armor > 0) and ammo digits at x=248 (red when <= 10), exactly the
 /// Quake sbar.c positions at 320x24 native scale.
-pub fn draw_hud(hud: Hud, health: f32, armor: f32, ammo: f32, screen_w: i32, screen_h: i32) needs { Gl } {
+pub fn draw_hud(hud: Hud, health: f32, armor: f32, ammo: f32, screen_w: i32, screen_h: i32, crosshair: bool) needs { Gl } {
     let sw = screen_w.to_f32()
     let sh = screen_h.to_f32()
     begin_2d_overlay()
 
     // Crosshair: four arms leaving a 2px centre gap, white 70% alpha.
-    let cx = sw * 0.5
-    let cy = sh * 0.5
-    let arm = if sh * 0.009 > 4.0 { sh * 0.009 } else { 4.0 }
-    let th = if sh * 0.0026 > 1.5 { sh * 0.0026 } else { 1.5 }
-    let half = th * 0.5
-    let gap = th * 0.7
-    hud_solid_px(cx - gap - arm, cy - half, cx - gap, cy + half, sw, sh, 1.0, 1.0, 1.0, 0.7)
-    hud_solid_px(cx + gap, cy - half, cx + gap + arm, cy + half, sw, sh, 1.0, 1.0, 1.0, 0.7)
-    hud_solid_px(cx - half, cy - gap - arm, cx + half, cy - gap, sw, sh, 1.0, 1.0, 1.0, 0.7)
-    hud_solid_px(cx - half, cy + gap, cx + half, cy + gap + arm, sw, sh, 1.0, 1.0, 1.0, 0.7)
+    // R20 Enhanced -> Crosshair Off skips only the crosshair; the sbar and
+    // every other HUD element still draw.
+    if crosshair {
+        let cx = sw * 0.5
+        let cy = sh * 0.5
+        let arm = if sh * 0.009 > 4.0 { sh * 0.009 } else { 4.0 }
+        let th = if sh * 0.0026 > 1.5 { sh * 0.0026 } else { 1.5 }
+        let half = th * 0.5
+        let gap = th * 0.7
+        hud_solid_px(cx - gap - arm, cy - half, cx - gap, cy + half, sw, sh, 1.0, 1.0, 1.0, 0.7)
+        hud_solid_px(cx + gap, cy - half, cx + gap + arm, cy + half, sw, sh, 1.0, 1.0, 1.0, 0.7)
+        hud_solid_px(cx - half, cy - gap - arm, cx + half, cy - gap, sw, sh, 1.0, 1.0, 1.0, 0.7)
+        hud_solid_px(cx - half, cy + gap, cx + half, cy + gap + arm, sw, sh, 1.0, 1.0, 1.0, 0.7)
+    }
 
     if hud.loaded && hud.sbar_tex != 0 {
         let scale = sw / SBAR_W

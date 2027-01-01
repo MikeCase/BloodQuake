@@ -462,17 +462,18 @@ pub fn aniso_clamp(max_supported: f32) -> f32 {
     }
 }
 
-/// Anisotropy level to apply: 0.0 when GL_EXT_texture_filter_anisotropic is
-/// absent (no-op, nothing is set), else min(ANISO_MAX, the driver maximum)
-/// (>= 1.0; 1.0 means the extension exists but anisotropic filtering is off).
-/// One glGetString(GL_EXTENSIONS) + one glGetFloatv — called at startup for the
-/// `aniso:` log line and per mipmapped texture upload (load-time only).
-pub fn aniso_level() -> f32 needs { Gl } {
-    let have = match Gl.get_string(GL_EXTENSIONS) {
+/// True when GL_EXT_texture_filter_anisotropic is advertised.
+pub fn aniso_ext_present() -> bool needs { Gl } {
+    match Gl.get_string(GL_EXTENSIONS) {
         .Some(s) => ascii_contains(s.to_str() ?? "", "GL_EXT_texture_filter_anisotropic")
         .None => false
     }
-    if !have {
+}
+
+/// Driver maximum anisotropy clamped to ANISO_MAX (8); 0 when the extension is
+/// absent or the driver reports <= 1.
+pub fn aniso_max_level() -> f32 needs { Gl } {
+    if !aniso_ext_present() {
         return 0.0
     }
     let v: [f32; 1] = [1.0]
@@ -485,9 +486,44 @@ pub fn aniso_level() -> f32 needs { Gl } {
     }
 }
 
-/// `aniso: off` / `aniso: on(8x)` text for the startup log.
-pub fn aniso_text() -> str needs { Gl } {
-    let lvl = aniso_level()
+/// Pure: effective anisotropy for a settings preset (0/2/4/8) given the
+/// extension flag and the driver maximum. 0.0 = anisotropic filtering off (or
+/// unavailable: no GL call). Otherwise min(preset, clamp(driver max)).
+pub fn aniso_setting_level(setting: u8, max_supported: f32, have_ext: bool) -> f32 {
+    if !have_ext || setting <= 1 || max_supported <= 1.0 {
+        return 0.0
+    }
+    let cap = aniso_clamp(max_supported)
+    let s = setting.to_f32()
+    let l = if s > cap { cap } else { s }
+    if l <= 1.0 {
+        0.0
+    } else {
+        l
+    }
+}
+
+/// Effective anisotropy for a settings preset on this GL: 0.0 = off.
+pub fn aniso_effective(setting: u8) -> f32 needs { Gl } {
+    let have = aniso_ext_present()
+    if !have {
+        return 0.0
+    }
+    let v: [f32; 1] = [1.0]
+    Gl.get_floatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, mut v)
+    aniso_setting_level(setting, v[0], true)
+}
+
+/// Anisotropy level at the maximum preset (8x, driver-capped): 0.0 when the
+/// extension is absent or unusable. Kept for the default upload paths.
+pub fn aniso_level() -> f32 needs { Gl } {
+    aniso_effective(8)
+}
+
+/// `aniso: off` / `aniso: on(8x)` text for a settings preset (the effective
+/// level after the driver cap).
+pub fn aniso_setting_text(setting: u8) -> str needs { Gl } {
+    let lvl = aniso_effective(setting)
     if lvl <= 1.0 {
         "off"
     } else {
@@ -496,6 +532,11 @@ pub fn aniso_text() -> str needs { Gl } {
         out.push("x)")
         out
     }
+}
+
+/// `aniso: off` / `aniso: on(8x)` text for the default (max preset) probe.
+pub fn aniso_text() -> str needs { Gl } {
+    aniso_setting_text(8)
 }
 
 /// Apply the extension to the CURRENTLY BOUND texture: sets
@@ -509,6 +550,41 @@ pub fn apply_aniso() needs { Gl } {
     if lvl > 1.0 {
         Gl.tex_parameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, lvl)
     }
+}
+
+/// Set GL_TEXTURE_MAX_ANISOTROPY_EXT on one texture to the effective level of
+/// `setting` (1.0 = anisotropic filtering off when the extension exists; no GL
+/// call at all when the extension is absent). Restores texture binding 0.
+pub fn aniso_apply_one(tex: u32, setting: u8) needs { Gl } {
+    if tex == 0 {
+        return
+    }
+    if !aniso_ext_present() {
+        return
+    }
+    let lvl = aniso_effective(setting)
+    let v: f32 = if lvl > 1.0 { lvl } else { 1.0 }
+    Gl.bind_texture(GL_TEXTURE_2D, tex)
+    Gl.tex_parameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, v)
+    Gl.bind_texture(GL_TEXTURE_2D, 0)
+}
+
+/// Re-apply an anisotropy setting to already-uploaded mipmapped textures
+/// (world textures, alias skins, pickup model textures). No-op when the GL
+/// extension is absent; sets 1.0 (off) when `setting` is off.
+pub fn aniso_apply_ids(ids: [u32], setting: u8) needs { Gl } {
+    if !aniso_ext_present() {
+        return
+    }
+    let lvl = aniso_effective(setting)
+    let v: f32 = if lvl > 1.0 { lvl } else { 1.0 }
+    for i in 0..ids.len() {
+        if ids[i] != 0 {
+            Gl.bind_texture(GL_TEXTURE_2D, ids[i])
+            Gl.tex_parameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, v)
+        }
+    }
+    Gl.bind_texture(GL_TEXTURE_2D, 0)
 }
 
 pub fn upload_texture_mips(width: u64, height: u64, mips: [Vec<u8>]) -> u32 needs { Gl } {
@@ -1172,6 +1248,19 @@ test "aniso_helpers" {
     assert aniso_clamp(1.0) == 1.0 && aniso_clamp(0.0) == 1.0 && aniso_clamp(-3.0) == 1.0
     assert GL_TEXTURE_MAX_ANISOTROPY_EXT == 0x84FE && GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT == 0x84FF
     assert GL_EXTENSIONS == 0x1F03
+    // Settings preset -> effective level (pure): off stays 0, presets capped by
+    // the driver max clamped to 8, no extension always 0.
+    assert aniso_setting_level(0, 16.0, true) == 0.0
+    assert aniso_setting_level(8, 16.0, true) == 8.0
+    assert aniso_setting_level(4, 16.0, true) == 4.0
+    assert aniso_setting_level(2, 16.0, true) == 2.0
+    assert aniso_setting_level(8, 4.0, true) == 4.0
+    assert aniso_setting_level(2, 4.0, true) == 2.0
+    assert aniso_setting_level(4, 2.0, true) == 2.0
+    assert aniso_setting_level(8, 1.0, true) == 0.0
+    assert aniso_setting_level(8, 0.0, true) == 0.0
+    assert aniso_setting_level(8, 16.0, false) == 0.0
+    assert aniso_setting_level(4, 16.0, false) == 0.0
 }
 
 test "sphere_cull" {

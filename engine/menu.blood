@@ -26,20 +26,28 @@ pub const MENU_PAUSE: u8 = 0
 pub const MENU_MAIN: u8 = 1
 pub const MENU_SKILL: u8 = 2
 pub const MENU_OPTIONS: u8 = 3
+/// R20 Enhanced options page (opened from Options row 5).
+pub const MENU_ENHANCED: u8 = 4
+/// Options page row indices (returning from Enhanced selects the Enhanced row).
+pub const OPT_ROW_ENHANCED: u64 = 5
+pub const OPT_ROW_BACK: u64 = 6
 /// Number of skill entries (0 Easy, 1 Medium, 2 Hard, 3 Nightmare).
 pub const SKILL_COUNT: u64 = 4
 
 /// Number of items in menu `kind`: pause 8 (Resume, Save Game, Load Game,
 /// Restart Map, Options, Fullscreen, Main Menu, Quit), main 4 (New Game,
-/// Options, Fullscreen, Quit), options 6 (Mouse Sensitivity, Invert Mouse Y,
-/// Display Mode, Resolution, VSync, Back), skill 4.
+/// Options, Fullscreen, Quit), options 7 (Mouse Sensitivity, Invert Mouse Y,
+/// Display Mode, Resolution, VSync, Enhanced, Back), enhanced 10 (the nine
+/// R20 toggles + Back), skill 4.
 pub fn menu_count(kind: u8) -> u64 {
     if kind == MENU_PAUSE {
         8
     } else if kind == MENU_MAIN {
         4
     } else if kind == MENU_OPTIONS {
-        6
+        7
+    } else if kind == MENU_ENHANCED {
+        10
     } else {
         SKILL_COUNT
     }
@@ -91,6 +99,32 @@ pub fn menu_label(kind: u8, i: u64) -> str {
         } else if i == 4 {
             "VSync"
         } else if i == 5 {
+            "Enhanced"
+        } else if i == 6 {
+            "Back"
+        } else {
+            ""
+        }
+    } else if kind == MENU_ENHANCED {
+        if i == 0 {
+            "Shader Liquids"
+        } else if i == 1 {
+            "Per-Pixel Models"
+        } else if i == 2 {
+            "Ambient Occlusion"
+        } else if i == 3 {
+            "Dlight Shadows"
+        } else if i == 4 {
+            "Dlight Halos"
+        } else if i == 5 {
+            "Anisotropic Filtering"
+        } else if i == 6 {
+            "Smooth Animation"
+        } else if i == 7 {
+            "Crosshair"
+        } else if i == 8 {
+            "Automap"
+        } else if i == 9 {
             "Back"
         } else {
             ""
@@ -110,6 +144,35 @@ pub fn menu_label(kind: u8, i: u64) -> str {
     }
 }
 
+/// R20 Enhanced-page values shown by `enhanced_value` / `menu_row_label` /
+/// `draw_menu`.
+@derive(Copy) pub struct EnhancedView {
+    pub shader_liquid: bool = true
+    pub alias_light: bool = true
+    pub ao: bool = true
+    pub dlight_occl: bool = true
+    pub flashblend: bool = true
+    pub aniso: u8 = 8
+    pub smooth: bool = true
+    pub crosshair: bool = true
+    pub automap: bool = true
+}
+
+/// EnhancedView for a Settings value.
+pub fn enhanced_view(s: Settings) -> EnhancedView {
+    EnhancedView {
+        shader_liquid: s.shader_liquid
+        alias_light: s.alias_light
+        ao: s.ao
+        dlight_occl: s.dlight_occl
+        flashblend: s.flashblend
+        aniso: s.aniso
+        smooth: s.smooth
+        crosshair: s.crosshair
+        automap: s.automap
+    }
+}
+
 /// Options-menu state shown by `options_value` / `menu_row_label` /
 /// `draw_menu` (one Copy struct instead of loose scalars and two bool flags).
 @derive(Copy) pub struct OptionsView {
@@ -119,17 +182,18 @@ pub fn menu_label(kind: u8, i: u64) -> str {
     pub width: u32 = 1024
     pub height: u32 = 768
     pub vsync: bool = true
+    pub enh: EnhancedView = EnhancedView {}
 }
 
 /// OptionsView for a Settings value.
 pub fn options_view(s: Settings) -> OptionsView {
-    OptionsView { sens: s.sens, invert: s.invert, mode: s.window_mode, width: s.width, height: s.height, vsync: s.vsync }
+    OptionsView { sens: s.sens, invert: s.invert, mode: s.window_mode, width: s.width, height: s.height, vsync: s.vsync, enh: enhanced_view(s) }
 }
 
 /// Current value text shown after an Options item label ("" for plain items):
 /// "1.00" for Mouse Sensitivity, "On"/"Off" for Invert Mouse Y, the mode label
 /// ("Windowed"/"Borderless"/"Exclusive") for Display Mode, "WxH" for
-/// Resolution, "On"/"Off" for VSync (R14).
+/// Resolution, "On"/"Off" for VSync (R14). "Enhanced" and "Back" have none.
 pub fn options_value(i: u64, v: OptionsView) -> str {
     if i == 0 {
         fmt_sens(v.sens)
@@ -146,9 +210,36 @@ pub fn options_value(i: u64, v: OptionsView) -> str {
     }
 }
 
+/// Current value text for an Enhanced page row: "On"/"Off" for the boolean
+/// toggles (rows 0..4, 6..8), the aniso label ("Off"/"2x"/"4x"/"8x") for
+/// Anisotropic Filtering (row 5), "" for Back (row 9).
+pub fn enhanced_value(i: u64, e: EnhancedView) -> str {
+    if i == 0 {
+        invert_label(e.shader_liquid)
+    } else if i == 1 {
+        invert_label(e.alias_light)
+    } else if i == 2 {
+        invert_label(e.ao)
+    } else if i == 3 {
+        invert_label(e.dlight_occl)
+    } else if i == 4 {
+        invert_label(e.flashblend)
+    } else if i == 5 {
+        aniso_label(e.aniso)
+    } else if i == 6 {
+        invert_label(e.smooth)
+    } else if i == 7 {
+        invert_label(e.crosshair)
+    } else if i == 8 {
+        invert_label(e.automap)
+    } else {
+        ""
+    }
+}
+
 /// Label of menu `kind` item `i`, with the live value appended for Options
-/// rows ("Mouse Sensitivity: 1.00", "Invert Mouse Y: Off", "Display Mode:
-/// Windowed", "Resolution: 1024x768", "VSync: On").
+/// rows ("Mouse Sensitivity: 1.00", ..., "VSync: On") and Enhanced rows
+/// ("Shader Liquids: On", "Anisotropic Filtering: 8x", "Back").
 pub fn menu_row_label(kind: u8, i: u64, v: OptionsView) -> str {
     let l = menu_label(kind, i)
     if kind == MENU_OPTIONS {
@@ -156,6 +247,12 @@ pub fn menu_row_label(kind: u8, i: u64, v: OptionsView) -> str {
         if ov.len() > 0 {
             l.push(": ")
             l.push(ov)
+        }
+    } else if kind == MENU_ENHANCED {
+        let ev = enhanced_value(i, v.enh)
+        if ev.len() > 0 {
+            l.push(": ")
+            l.push(ev)
         }
     }
     l
@@ -169,6 +266,8 @@ pub fn menu_subtitle(kind: u8) -> str {
         "Main Menu"
     } else if kind == MENU_OPTIONS {
         "Options"
+    } else if kind == MENU_ENHANCED {
+        "Enhanced"
     } else {
         "Select Skill"
     }
@@ -235,22 +334,66 @@ pub fn append_text_centered(mut mesh: Vec<f32>, text: str, cx_center: f32, y: f3
 
 /// Shared menu layout (draw + mouse hit-testing): item text scale 3.0 and
 /// row pitch `MENU_ITEM_SCALE*8 + 18` = 42 drawable px; first item row top at
-/// `sh * MENU_ITEMS_Y0F`.
+/// `sh * MENU_ITEMS_Y0F`. The 10-row Enhanced page has its own page layout
+/// (smaller scale + pitch + higher start) so all rows plus the hint line fit
+/// at 1024x768 and 1920x1080.
 pub const MENU_ITEM_SCALE: f32 = 3.0
 pub const MENU_ITEM_STEP: f32 = 42.0
 pub const MENU_ITEMS_Y0F: f32 = 0.38
 
-/// Top pixel of menu row 0.
+/// Enhanced page layout: 10 rows at scale 2.5 (20 px glyphs) with a 30 px
+/// pitch starting at 30% of the drawable height. At 768 px: rows 230..520,
+/// hint at 688; at 1080 px: rows 324..614, hint at 1000 — no overlap.
+pub const ENH_ITEM_SCALE: f32 = 2.5
+pub const ENH_ITEM_STEP: f32 = 30.0
+pub const ENH_ITEMS_Y0F: f32 = 0.30
+
+/// Top pixel of menu row 0 (generic layout).
 pub fn menu_items_y0(sh: f32) -> f32 {
     sh * MENU_ITEMS_Y0F
 }
 
-/// Hit rectangle of item `i` in drawable pixels: the centred label band
-/// (cx +- max(0.30*sw, 220px) so longer Options rows are covered) and one full
-/// row slot (row top - 8 .. top + 34).
+/// Item text scale for menu `kind`.
+pub fn menu_row_scale(kind: u8) -> f32 {
+    if kind == MENU_ENHANCED {
+        ENH_ITEM_SCALE
+    } else {
+        MENU_ITEM_SCALE
+    }
+}
+
+/// Row pitch in drawable pixels for menu `kind`.
+pub fn menu_row_step(kind: u8) -> f32 {
+    if kind == MENU_ENHANCED {
+        ENH_ITEM_STEP
+    } else {
+        MENU_ITEM_STEP
+    }
+}
+
+/// Top pixel of row 0 for menu `kind`.
+pub fn menu_row_y0(kind: u8, sh: f32) -> f32 {
+    if kind == MENU_ENHANCED {
+        sh * ENH_ITEMS_Y0F
+    } else {
+        menu_items_y0(sh)
+    }
+}
+
+/// Hit rectangle of item `i` in the generic layout, in drawable pixels: the
+/// centred label band (cx +- max(0.30*sw, 220px) so longer Options rows are
+/// covered) and one full row slot (row top - 8 .. top + 34).
 pub fn menu_item_hit(i: u64, sw: f32, sh: f32, mx: f32, my: f32) -> bool {
-    let y0 = menu_items_y0(sh) + i.to_f32() * MENU_ITEM_STEP - 8.0
-    let y1 = y0 + MENU_ITEM_STEP
+    menu_item_hit_kind(MENU_MAIN, i, sw, sh, mx, my)
+}
+
+/// Hit rectangle of item `i` of menu `kind` (shares the draw layout of
+/// `draw_menu`: y0 = menu_row_y0(kind, sh) + i * menu_row_step(kind), slot
+/// top - 8 .. top + step, centred band cx +- max(0.30*sw, 220)).
+pub fn menu_item_hit_kind(kind: u8, i: u64, sw: f32, sh: f32, mx: f32, my: f32) -> bool {
+    let step = menu_row_step(kind)
+    let y0 = menu_row_y0(kind, sh) + i.to_f32() * step - 8.0
+    let y1 = y0 + step
     let cx = sw * 0.5
     let half = if sw * 0.30 > 220.0 { sw * 0.30 } else { 220.0 }
     mx >= cx - half && mx <= cx + half && my >= y0 && my <= y1
@@ -260,7 +403,7 @@ pub fn menu_item_hit(i: u64, sw: f32, sh: f32, mx: f32, my: f32) -> bool {
 pub fn menu_hit_item(kind: u8, sw: f32, sh: f32, mx: f32, my: f32) -> Option<u64> {
     let n = menu_count(kind)
     for i in 0..n {
-        if menu_item_hit(i, sw, sh, mx, my) {
+        if menu_item_hit_kind(kind, i, sw, sh, mx, my) {
             return .Some(i)
         }
     }
@@ -320,11 +463,11 @@ pub fn draw_menu(font_tex: u32, kind: u8, selected: u64, screen_w: i32, screen_h
     draw_solid_quad(-1.0, -1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.55)
 
     let title_scale: f32 = 4.0
-    let item_scale: f32 = MENU_ITEM_SCALE
+    let item_scale: f32 = menu_row_scale(kind)
     let hint_scale: f32 = 2.0
     let title_y = sh * 0.16
-    let items_y0 = menu_items_y0(sh)
-    let item_step = MENU_ITEM_STEP
+    let items_y0 = menu_row_y0(kind, sh)
+    let item_step = menu_row_step(kind)
     let count = menu_count(kind)
     let sel_y = items_y0 + selected.to_f32() * item_step
     let half_w = sw * 0.18
@@ -349,6 +492,8 @@ pub fn draw_menu(font_tex: u32, kind: u8, selected: u64, screen_w: i32, screen_h
             append_text_centered(mut mesh, "Up/Down or mouse   Enter/click   F11 fullscreen   F12 screenshot", cx, sh - 80.0, hint_scale, sw, sh)
         } else if kind == MENU_OPTIONS {
             append_text_centered(mut mesh, "Up/Down select   Left/Right adjust   Esc back", cx, sh - 80.0, hint_scale, sw, sh)
+        } else if kind == MENU_ENHANCED {
+            append_text_centered(mut mesh, "Up/Down select   Left/Right/Enter/click toggle   Esc back", cx, sh - 80.0, hint_scale, sw, sh)
         } else {
             append_text_centered(mut mesh, "Esc back   Up/Down select   Enter start", cx, sh - 80.0, hint_scale, sw, sh)
         }
@@ -358,7 +503,7 @@ pub fn draw_menu(font_tex: u32, kind: u8, selected: u64, screen_w: i32, screen_h
 }
 
 test "menu_math" {
-    assert menu_count(MENU_PAUSE) == 8 && menu_count(MENU_MAIN) == 4 && menu_count(MENU_OPTIONS) == 6 && menu_count(MENU_SKILL) == 4
+    assert menu_count(MENU_PAUSE) == 8 && menu_count(MENU_MAIN) == 4 && menu_count(MENU_OPTIONS) == 7 && menu_count(MENU_ENHANCED) == 10 && menu_count(MENU_SKILL) == 4
     assert menu_label(MENU_PAUSE, 0).eq("Resume") && menu_label(MENU_PAUSE, 1).eq("Save Game") && menu_label(MENU_PAUSE, 2).eq("Load Game")
     assert menu_label(MENU_PAUSE, 3).eq("Restart Map") && menu_label(MENU_PAUSE, 4).eq("Options") && menu_label(MENU_PAUSE, 5).eq("Fullscreen")
     assert menu_label(MENU_PAUSE, 6).eq("Main Menu") && menu_label(MENU_PAUSE, 7).eq("Quit")
@@ -366,10 +511,17 @@ test "menu_math" {
     assert menu_label(MENU_MAIN, 3).eq("Quit")
     assert menu_label(MENU_OPTIONS, 0).eq("Mouse Sensitivity") && menu_label(MENU_OPTIONS, 1).eq("Invert Mouse Y")
     assert menu_label(MENU_OPTIONS, 2).eq("Display Mode") && menu_label(MENU_OPTIONS, 3).eq("Resolution")
-    assert menu_label(MENU_OPTIONS, 4).eq("VSync") && menu_label(MENU_OPTIONS, 5).eq("Back")
-    assert menu_label(MENU_OPTIONS, 6).eq("")
+    assert menu_label(MENU_OPTIONS, 4).eq("VSync") && menu_label(MENU_OPTIONS, 5).eq("Enhanced") && menu_label(MENU_OPTIONS, 6).eq("Back")
+    assert menu_label(MENU_OPTIONS, 7).eq("")
+    // Enhanced page labels, in order (0..8 toggles + Back).
+    assert menu_label(MENU_ENHANCED, 0).eq("Shader Liquids") && menu_label(MENU_ENHANCED, 1).eq("Per-Pixel Models")
+    assert menu_label(MENU_ENHANCED, 2).eq("Ambient Occlusion") && menu_label(MENU_ENHANCED, 3).eq("Dlight Shadows")
+    assert menu_label(MENU_ENHANCED, 4).eq("Dlight Halos") && menu_label(MENU_ENHANCED, 5).eq("Anisotropic Filtering")
+    assert menu_label(MENU_ENHANCED, 6).eq("Smooth Animation") && menu_label(MENU_ENHANCED, 7).eq("Crosshair")
+    assert menu_label(MENU_ENHANCED, 8).eq("Automap") && menu_label(MENU_ENHANCED, 9).eq("Back")
+    assert menu_label(MENU_ENHANCED, 10).eq("")
     assert menu_label(MENU_SKILL, 0).eq("Easy") && menu_label(MENU_SKILL, 3).eq("Nightmare")
-    assert menu_subtitle(MENU_SKILL).eq("Select Skill") && menu_subtitle(MENU_OPTIONS).eq("Options")
+    assert menu_subtitle(MENU_SKILL).eq("Select Skill") && menu_subtitle(MENU_OPTIONS).eq("Options") && menu_subtitle(MENU_ENHANCED).eq("Enhanced")
     assert options_value(0, OptionsView { sens: 1.0, invert: false, mode: .Windowed, width: 1024, height: 768, vsync: true }).eq("1.00")
     assert options_value(1, OptionsView { sens: 1.0, invert: true, mode: .Windowed, width: 1024, height: 768, vsync: true }).eq("On") && options_value(1, OptionsView { sens: 1.0, invert: false, mode: .Windowed, width: 1024, height: 768, vsync: true }).eq("Off")
     assert options_value(2, OptionsView { sens: 1.0, invert: true, mode: .Borderless, width: 1024, height: 768, vsync: true }).eq("Borderless")
@@ -377,13 +529,40 @@ test "menu_math" {
     assert options_value(3, OptionsView { sens: 1.0, invert: true, mode: .Windowed, width: 1280, height: 720, vsync: true }).eq("1280x720")
     assert options_value(4, OptionsView { sens: 1.0, invert: true, mode: .Windowed, width: 1024, height: 768, vsync: true }).eq("On") && options_value(4, OptionsView { sens: 1.0, invert: true, mode: .Windowed, width: 1024, height: 768, vsync: false }).eq("Off")
     assert options_value(5, OptionsView { sens: 1.0, invert: true, mode: .Windowed, width: 1024, height: 768, vsync: true }).eq("")
+    assert options_value(6, OptionsView { sens: 1.0, invert: true, mode: .Windowed, width: 1024, height: 768, vsync: true }).eq("")
+    // Enhanced values: On/Off booleans, aniso label, Back empty.
+    let e0 = EnhancedView {}
+    assert enhanced_value(0, e0).eq("On") && enhanced_value(1, e0).eq("On") && enhanced_value(2, e0).eq("On")
+    assert enhanced_value(3, e0).eq("On") && enhanced_value(4, e0).eq("On") && enhanced_value(5, e0).eq("8x")
+    assert enhanced_value(6, e0).eq("On") && enhanced_value(7, e0).eq("On") && enhanced_value(8, e0).eq("On")
+    assert enhanced_value(9, e0).eq("")
+    let e1 = EnhancedView { shader_liquid: false, alias_light: false, ao: false, dlight_occl: false, flashblend: false, aniso: 0, smooth: false, crosshair: false, automap: false }
+    assert enhanced_value(0, e1).eq("Off") && enhanced_value(4, e1).eq("Off") && enhanced_value(5, e1).eq("Off")
+    assert enhanced_value(6, e1).eq("Off") && enhanced_value(7, e1).eq("Off") && enhanced_value(8, e1).eq("Off")
+    assert enhanced_value(5, EnhancedView { aniso: 2 }).eq("2x") && enhanced_value(5, EnhancedView { aniso: 4 }).eq("4x")
     assert menu_row_label(MENU_OPTIONS, 0, OptionsView { sens: 0.5, invert: false, mode: .Windowed, width: 1024, height: 768, vsync: true }).eq("Mouse Sensitivity: 0.50")
     assert menu_row_label(MENU_OPTIONS, 1, OptionsView { sens: 0.5, invert: true, mode: .Windowed, width: 1024, height: 768, vsync: true }).eq("Invert Mouse Y: On")
     assert menu_row_label(MENU_OPTIONS, 2, OptionsView { sens: 0.5, invert: true, mode: .Exclusive, width: 1280, height: 720, vsync: true }).eq("Display Mode: Exclusive")
     assert menu_row_label(MENU_OPTIONS, 3, OptionsView { sens: 0.5, invert: true, mode: .Exclusive, width: 1280, height: 720, vsync: true }).eq("Resolution: 1280x720")
     assert menu_row_label(MENU_OPTIONS, 4, OptionsView { sens: 0.5, invert: true, mode: .Windowed, width: 1024, height: 768, vsync: true }).eq("VSync: On")
     assert menu_row_label(MENU_OPTIONS, 4, OptionsView { sens: 0.5, invert: true, mode: .Windowed, width: 1024, height: 768, vsync: false }).eq("VSync: Off")
-    assert menu_row_label(MENU_OPTIONS, 5, OptionsView { sens: 0.5, invert: true, mode: .Windowed, width: 1024, height: 768, vsync: true }).eq("Back")
+    assert menu_row_label(MENU_OPTIONS, 5, OptionsView { sens: 0.5, invert: true, mode: .Windowed, width: 1024, height: 768, vsync: true }).eq("Enhanced")
+    assert menu_row_label(MENU_OPTIONS, 6, OptionsView { sens: 0.5, invert: true, mode: .Windowed, width: 1024, height: 768, vsync: true }).eq("Back")
+    // Enhanced row labels with live values.
+    let eov = OptionsView { enh: EnhancedView { ao: false, aniso: 2 } }
+    assert menu_row_label(MENU_ENHANCED, 0, eov).eq("Shader Liquids: On")
+    assert menu_row_label(MENU_ENHANCED, 1, eov).eq("Per-Pixel Models: On")
+    assert menu_row_label(MENU_ENHANCED, 2, eov).eq("Ambient Occlusion: Off")
+    assert menu_row_label(MENU_ENHANCED, 3, eov).eq("Dlight Shadows: On")
+    assert menu_row_label(MENU_ENHANCED, 4, eov).eq("Dlight Halos: On")
+    assert menu_row_label(MENU_ENHANCED, 5, eov).eq("Anisotropic Filtering: 2x")
+    assert menu_row_label(MENU_ENHANCED, 6, eov).eq("Smooth Animation: On")
+    assert menu_row_label(MENU_ENHANCED, 7, eov).eq("Crosshair: On")
+    assert menu_row_label(MENU_ENHANCED, 8, eov).eq("Automap: On")
+    assert menu_row_label(MENU_ENHANCED, 9, eov).eq("Back")
+    // options_view carries the Enhanced settings.
+    let ovs = options_view(Settings { ao: false, aniso: 4, crosshair: false })
+    assert !ovs.enh.ao && ovs.enh.aniso == 4 && !ovs.enh.crosshair && ovs.enh.smooth
     assert menu_row_label(MENU_MAIN, 1, OptionsView { sens: 0.5, invert: true, mode: .Windowed, width: 1024, height: 768, vsync: true }).eq("Options")
     assert menu_move(0, -1, 8) == 7 && menu_move(7, 1, 8) == 0 && menu_move(1, 1, 8) == 2
     assert menu_move(0, -1, 4) == 3 && menu_move(3, 1, 4) == 0
@@ -404,10 +583,34 @@ test "menu_math" {
     assert menu_hit_item(MENU_OPTIONS, sw, sh, 512.0, y0 + 3.0 * 42.0 + 10.0) is .Some(3)
     assert menu_hit_item(MENU_OPTIONS, sw, sh, 512.0, y0 + 4.0 * 42.0 + 10.0) is .Some(4)
     assert menu_hit_item(MENU_OPTIONS, sw, sh, 512.0, y0 + 5.0 * 42.0 + 10.0) is .Some(5)
-    assert menu_hit_item(MENU_OPTIONS, sw, sh, 512.0, y0 + 6.0 * 42.0 + 10.0).is_none()
-    // 6 options rows at 42 px still fit above the hint line (sh - 80).
-    let last_bottom = y0 + 5.0 * 42.0 + 24.0
+    assert menu_hit_item(MENU_OPTIONS, sw, sh, 512.0, y0 + 6.0 * 42.0 + 10.0) is .Some(6)
+    assert menu_hit_item(MENU_OPTIONS, sw, sh, 512.0, y0 + 7.0 * 42.0 + 10.0).is_none()
+    // 7 options rows at 42 px fit above the hint line (sh - 80).
+    let last_bottom = y0 + 6.0 * 42.0 + 24.0
     assert last_bottom < sh - 80.0
+    // Enhanced page layout at 1024x768 and 1920x1080: 10 rows stay above the
+    // hint line (sh - 80) and hit-testing uses the same page-specific y0/step.
+    for ri in 0..2u64 {
+        let esw: f32 = if ri == 0 { 1024.0 } else { 1920.0 }
+        let esh: f32 = if ri == 0 { 768.0 } else { 1080.0 }
+        let ey0 = menu_row_y0(MENU_ENHANCED, esh)
+        let estep = menu_row_step(MENU_ENHANCED)
+        let escale = menu_row_scale(MENU_ENHANCED)
+        assert ey0 == esh * ENH_ITEMS_Y0F && estep == 30.0 && escale == 2.5
+        let eb = ey0 + 9.0 * estep + escale * 8.0
+        assert eb < esh - 80.0
+        // Each row centre hits its own row; the row after Back misses.
+        for i in 0..10u64 {
+            let hit = menu_hit_item(MENU_ENHANCED, esw, esh, esw * 0.5, ey0 + i.to_f32() * estep + 10.0)
+            assert hit is .Some(v) && v == i
+        }
+        assert menu_hit_item(MENU_ENHANCED, esw, esh, esw * 0.5, ey0 + 10.0 * estep + 10.0).is_none()
+        // Hit band uses the same width rule; far left misses.
+        assert menu_hit_item(MENU_ENHANCED, esw, esh, 20.0, ey0 + 10.0).is_none()
+        // Options (7 rows) still fit above the hint line at both sizes.
+        let ob = menu_row_y0(MENU_OPTIONS, esh) + 6.0 * menu_row_step(MENU_OPTIONS) + menu_row_scale(MENU_OPTIONS) * 8.0
+        assert ob < esh - 80.0
+    }
     // Left/right half for the sensitivity/display-mode/resolution rows.
     assert menu_click_left(200.0, sw) && !menu_click_left(800.0, sw) && !menu_click_left(512.0, sw)
     assert text_width("AB", 3.0) == 48.0

@@ -96,6 +96,40 @@ pub fn ao_summary_line(s: AoStats) -> str {
     "ao summary: faces=${s.faces} luxels=${s.luxels} min=${fmt2(s.min_factor)} mean=${fmt2(s.mean_factor)} samples=${s.samples} strength=${fmt2(s.strength)} cache=$cache ms=${fmt2(s.ms)}"
 }
 
+/// Project a packed LightmapSet's faces back onto the q1fs.FaceLightmap layout
+/// the AO cache checksum/decoder and `ao_compute` use (width/height/styles/
+/// num_styles/origin/s_step/t_step are identical to the map's faces; samples
+/// are not needed for AO). Used by `ao_apply_lms` for the live AO toggle.
+pub fn ao_faces_of_lms(faces: [LmFace]) -> Vec<q1fs.FaceLightmap> {
+    let out: Vec<q1fs.FaceLightmap> = Vec.with_capacity(faces.len())
+    for i in 0..faces.len() {
+        let f = faces[i]
+        out.push(q1fs.FaceLightmap {
+            width: f.w.to_u64()
+            height: f.h.to_u64()
+            styles: f.styles
+            num_styles: f.num_styles
+            samples: []
+            origin: f.origin
+            s_step: f.s_step
+            t_step: f.t_step
+        })
+    }
+    out
+}
+
+/// R20 live AO toggle: (re)attach baked AO bytes to an already-built
+/// LightmapSet from the per-map cache (or compute + write the cache on a
+/// miss). Checksum/layout come from the packed faces, so a map loaded with
+/// `ao` off still hits the same cache file (`--no-ao` earlier run) in ~1 ms.
+pub fn ao_apply_lms(mut lms: LightmapSet, bsp: q1fs.Bsp, map_file: str, enabled: bool) -> AoStats needs { std.sys.Fs, std.sys.Env } {
+    if !enabled {
+        return AoStats {}
+    }
+    let faces = ao_faces_of_lms(lms.faces.view_of())
+    ao_apply(mut lms, bsp, faces.view_of(), map_file, true)
+}
+
 //=============================================================================
 // AO math (pure)
 //=============================================================================

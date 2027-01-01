@@ -51,6 +51,12 @@ priv const ACT_OPT_DEC: u8 = 13
 priv const ACT_OPT_INC: u8 = 14
 priv const ACT_OPT_INVERT: u8 = 15
 priv const ACT_OPT_VSYNC: u8 = 16
+// R20 Enhanced page actions.
+priv const ACT_OPEN_ENHANCED: u8 = 17
+priv const ACT_ENH_TOGGLE: u8 = 18
+priv const ACT_ENH_DEC: u8 = 19
+priv const ACT_ENH_INC: u8 = 20
+priv const ACT_ENH_BACK: u8 = 21
 
 // SDL scancodes (SDL_scancode.h): Backspace 42, Grave 53, F5 62, F9 66,
 // Right 79, Left 80 (Up 81 / Down 82 / Return 40 / Escape 41 / KP_Enter 88 are
@@ -74,8 +80,9 @@ priv const PLAY_MOUSEWHEEL: u32 = 0x403
 pub const SAVE_PATH: str = "quicksave.bqs"
 
 // Screen ids: MENU_PAUSE / MENU_MAIN / MENU_SKILL (0..2, doubles as the
-// draw_menu kind), and SCREEN_GAME for active play.
-priv const SCREEN_GAME: u8 = 4
+// draw_menu kind), MENU_OPTIONS = 3, MENU_ENHANCED = 4, and SCREEN_GAME = 5
+// for active play.
+priv const SCREEN_GAME: u8 = 5
 
 /// Enter action for menu `kind` item `sel`.
 /// Pause: 0 Resume, 1 Save Game, 2 Load Game, 3 Restart Map, 4 Options,
@@ -83,7 +90,9 @@ priv const SCREEN_GAME: u8 = 4
 /// Main: 0 New Game, 1 Options, 2 Fullscreen, 3 Quit.
 /// Options: 0 Mouse Sensitivity (no-op on Enter; Left/Right adjust),
 /// 1 Invert Mouse Y (toggle), 2 Display Mode (Enter/Right cycles forward),
-/// 3 Resolution (Enter/Right cycles presets), 4 VSync (toggle), 5 Back.
+/// 3 Resolution (Enter/Right cycles presets), 4 VSync (toggle), 5 Enhanced
+/// (opens the Enhanced page), 6 Back.
+/// Enhanced: rows 0..8 toggle/cycle their setting, 9 Back returns to Options.
 /// Skill: the selected skill starts a new game.
 pub fn menu_enter(kind: u8, sel: u64) -> u8 {
     if kind == MENU_PAUSE {
@@ -122,7 +131,17 @@ pub fn menu_enter(kind: u8, sel: u64) -> u8 {
         } else if sel == 4 {
             ACT_OPT_VSYNC
         } else if sel == 5 {
+            ACT_OPEN_ENHANCED
+        } else if sel == 6 {
             ACT_OPT_BACK
+        } else {
+            ACT_NONE
+        }
+    } else if kind == MENU_ENHANCED {
+        if sel == ENH_ROW_BACK {
+            ACT_ENH_BACK
+        } else if sel <= ENH_ROW_AUTOMAP {
+            ACT_ENH_TOGGLE
         } else {
             ACT_NONE
         }
@@ -471,6 +490,12 @@ priv struct PlayRender {
     entity_alias: u64
     entity_sprite: u64
     entity_placeholder: u64
+    /// R20: current anisotropic filtering preset, applied to newly uploaded
+    /// mipmapped textures (alias skins, pickup model textures).
+    aniso_setting: u8 = 8
+    /// R20: ids of the mipmapped textures whose anisotropy changed live
+    /// (alias skins + pickup textures; world textures come from scene ids).
+    aniso_ids: Vec<u32> = []
 }
 
 /// Upload (or reuse) the RGB skin texture for alias model `id` (skin `skin_req`;
@@ -504,6 +529,8 @@ priv fn alias_tex(mut pr: PlayRender, store: q1fs.ModelStore, id: q1fs.ModelId, 
     }
     pr.tex_cache.insert(key, tex)
     pr.texture_ids.push(tex)
+    aniso_apply_one(tex, pr.aniso_setting)
+    pr.aniso_ids.push(tex)
     tex
 }
 
@@ -625,6 +652,10 @@ priv fn bsp_model_batches(mut pr: PlayRender, store: q1fs.ModelStore, ent: u32, 
         }
         if tex != 0 {
             pr.texture_ids.push(tex)
+            if data.textures[ti].mips.len() > 0 {
+                aniso_apply_one(tex, pr.aniso_setting)
+                pr.aniso_ids.push(tex)
+            }
         }
         tids.push(tex)
     }
@@ -1009,6 +1040,7 @@ priv fn clear_play_textures(mut pr: PlayRender) needs { Gl } {
     pr.light_cache.clear()
     pr.alias_mesh.clear()
     pr.vm_mesh = AliasCacheEntry {}
+    pr.aniso_ids.clear()
 }
 
 /// Append any new `game.srv.log` lines to `out`; returns the new seen count.
@@ -1041,6 +1073,8 @@ priv fn menu_open_text(screen: u8) -> str {
         "main"
     } else if screen == MENU_OPTIONS {
         "options"
+    } else if screen == MENU_ENHANCED {
+        "enhanced"
     } else {
         "skill"
     }
@@ -1075,25 +1109,12 @@ priv fn console_out(mut c: Console, mut out: std.bytes.Bytes, text: str) {
     out.push_byte('\n')
 }
 
-/// What gets written to bloodquake.cfg: live mouse settings; display fields
-/// and vsync only when the user changed them in-game (`display_dirty` /
-/// `vsync_dirty`), else the cfg's own values — so CLI overrides (--width,
-/// --height, --window-mode, --fullscreen, --novsync, --vsync) stay session-only.
-priv fn persist_settings(s: Settings, cfg: Settings, display_dirty: bool, vsync_dirty: bool) -> Settings {
-    Settings {
-        sens: s.sens
-        invert: s.invert
-        width: if display_dirty { s.width } else { cfg.width }
-        height: if display_dirty { s.height } else { cfg.height }
-        window_mode: if display_dirty { s.window_mode } else { cfg.window_mode }
-        vsync: if vsync_dirty { s.vsync } else { cfg.vsync }
-    }
-}
-
-/// Persist settings after a change (see `persist_settings`) and log
-/// `settings: <line> (saved=ok|fail)` with the live/effective values.
-priv fn settings_changed(s: Settings, cfg: Settings, display_dirty: bool, vsync_dirty: bool, mut out: std.bytes.Bytes) needs { std.sys.Fs } {
-    let ok = save_settings(persist_settings(s, cfg, display_dirty, vsync_dirty))
+/// Persist settings after a change (see settings.blood `persist_settings`: a
+/// dirty bit per user-changed key, CLI overrides for untouched keys never
+/// written back) and log `settings: <line> (saved=ok|fail)` with the
+/// live/effective values.
+priv fn settings_changed(s: Settings, cfg: Settings, dirty: u32, mut out: std.bytes.Bytes) needs { std.sys.Fs } {
+    let ok = save_settings(persist_settings(s, cfg, dirty))
     out.push_str("settings: ")
     out.push_str(settings_line(s))
     out.push_str(" (saved=")
@@ -1106,11 +1127,11 @@ priv fn settings_changed(s: Settings, cfg: Settings, display_dirty: bool, vsync_
 /// `settings:` line (+ a `vsync: swap interval N (rc=..)` line). Used by the
 /// Options VSync row (Enter / Left / Right / click) and the console `vsync`
 /// command; the value is user-chosen so it IS written to bloodquake.cfg.
-priv fn apply_vsync(s: Settings, cfg: Settings, display_dirty: bool, vsync_dirty: bool, mut out: std.bytes.Bytes) needs { Sdl, std.sys.Fs } {
+priv fn apply_vsync(s: Settings, cfg: Settings, dirty: u32, mut out: std.bytes.Bytes) needs { Sdl, std.sys.Fs } {
     let iv: i32 = if s.vsync { 1 } else { 0 }
     let rc = Sdl.gl_set_swap_interval(iv)
     out.push_str("vsync: swap interval ${iv} (rc=$rc)\n")
-    settings_changed(s, cfg, display_dirty, vsync_dirty, mut out)
+    settings_changed(s, cfg, dirty, mut out)
 }
 
 /// Read `quicksave.bqs` and rebuild the game with `bqgame.load_game_saved`.
@@ -1218,8 +1239,8 @@ pub fn parms_summary(p: [f32; 16]) -> str {
 /// the results back out (the loop body keeps plain locals).
 @derive(Copy) struct CmdFlags {
     pending: u8 = ACT_NONE
-    display_dirty: bool = false
-    vsync_dirty: bool = false
+    /// Dirty bits (settings.blood DIRTY_*): display, vsync, Enhanced keys.
+    dirty: u32 = 0
     first_frame: bool = false
     disp_report_in: u64 = 0
     console_want_close: bool = false
@@ -1267,11 +1288,11 @@ priv fn execute_command(mut console: Console, mut cf: CmdFlags, mut settings: Se
                 .Some(r) => {
                     settings.width = r.0
                     settings.height = r.1
-                    cf.display_dirty = true
+                    cf.dirty |= DIRTY_DISPLAY
                     apply_window_mode(window, settings, mut out)
                     cf.disp_report_in = 12
                     cf.first_frame = true
-                    settings_changed(settings, cfg, cf.display_dirty, cf.vsync_dirty, mut out)
+                    settings_changed(settings, cfg, cf.dirty, mut out)
                     console_out(mut console, mut out, "resolution = ${resolution_text(settings.width, settings.height)}")
                 }
                 .None => {
@@ -1286,11 +1307,11 @@ priv fn execute_command(mut console: Console, mut cf: CmdFlags, mut settings: Se
             match parse_window_mode(rest) {
                 .Some(m) => {
                     settings.window_mode = m
-                    cf.display_dirty = true
+                    cf.dirty |= DIRTY_DISPLAY
                     apply_window_mode(window, settings, mut out)
                     cf.disp_report_in = 12
                     cf.first_frame = true
-                    settings_changed(settings, cfg, cf.display_dirty, cf.vsync_dirty, mut out)
+                    settings_changed(settings, cfg, cf.dirty, mut out)
                     console_out(mut console, mut out, "windowmode = ${window_mode_text(settings.window_mode)}")
                 }
                 .None => {
@@ -1310,7 +1331,7 @@ priv fn execute_command(mut console: Console, mut cf: CmdFlags, mut settings: Se
             match v_opt {
                 .Some(v) => {
                     settings.sens = clamp_sens(v)
-                    settings_changed(settings, cfg, cf.display_dirty, cf.vsync_dirty, mut out)
+                    settings_changed(settings, cfg, cf.dirty, mut out)
                     console_out(mut console, mut out, "sensitivity = ${fmt_sens(settings.sens)}")
                 }
                 .None => {
@@ -1320,25 +1341,64 @@ priv fn execute_command(mut console: Console, mut cf: CmdFlags, mut settings: Se
         }
     } else if head == "invertmouse" || head == "invert" {
         settings.invert = !settings.invert
-        settings_changed(settings, cfg, cf.display_dirty, cf.vsync_dirty, mut out)
+        settings_changed(settings, cfg, cf.dirty, mut out)
         console_out(mut console, mut out, "invertmouse = ${invert_label(settings.invert)}")
     } else if head == "vsync" {
         // vsync [on|off|0|1|true|false]; no argument = toggle.
         if rest.len() == 0 {
             settings.vsync = !settings.vsync
-            cf.vsync_dirty = true
-            apply_vsync(settings, cfg, cf.display_dirty, cf.vsync_dirty, mut out)
+            cf.dirty |= DIRTY_VSYNC
+            apply_vsync(settings, cfg, cf.dirty, mut out)
             console_out(mut console, mut out, "vsync = ${on_off_text(settings.vsync)}")
         } else {
             match parse_bool_token(rest) {
                 .Some(v) => {
                     settings.vsync = v
-                    cf.vsync_dirty = true
-                    apply_vsync(settings, cfg, cf.display_dirty, cf.vsync_dirty, mut out)
+                    cf.dirty |= DIRTY_VSYNC
+                    apply_vsync(settings, cfg, cf.dirty, mut out)
                     console_out(mut console, mut out, "vsync = ${on_off_text(settings.vsync)}")
                 }
                 .None => {
                     console_out(mut console, mut out, "usage: vsync [on|off]   (no argument = toggle)")
+                }
+            }
+        }
+    } else if head == "shaderliquid" || head == "aliaslight" || head == "ao" || head == "dlightoccl" || head == "flashblend" || head == "smooth" || head == "crosshair" || head == "automap" {
+        // R20 Enhanced boolean toggles: no argument = toggle (like vsync),
+        // on/off/1/0/true/false/yes/no = set; bad token = usage line. Saved
+        // immediately with the key's dirty bit; run_play applies the live
+        // effect in the same frame.
+        let cur = bool_setting_value(settings, head)
+        let nv: Option<bool> = if rest.len() == 0 {
+            .Some(!cur)
+        } else {
+            parse_bool_token(rest)
+        }
+        match nv {
+            .Some(v) => {
+                settings = set_bool_setting(settings, head, v)
+                cf.dirty |= bool_setting_dirty(head)
+                settings_changed(settings, cfg, cf.dirty, mut out)
+                console_out(mut console, mut out, "${head} = ${on_off_text(v)}")
+            }
+            .None => {
+                console_out(mut console, mut out, "usage: ${head} [on|off]   (no argument = toggle)")
+            }
+        }
+    } else if head == "aniso" {
+        // aniso [off|2|4|8] (also 2x/4x/8x); no argument = show current.
+        if rest.len() == 0 {
+            console_out(mut console, mut out, "aniso = ${aniso_label(settings.aniso)}   usage: aniso <off|2|4|8>")
+        } else {
+            match parse_aniso_token(rest) {
+                .Some(v) => {
+                    settings.aniso = v
+                    cf.dirty |= DIRTY_ANISO
+                    settings_changed(settings, cfg, cf.dirty, mut out)
+                    console_out(mut console, mut out, "aniso = ${aniso_label(settings.aniso)}")
+                }
+                .None => {
+                    console_out(mut console, mut out, "usage: aniso <off|2|4|8>")
                 }
             }
         }
@@ -1453,6 +1513,8 @@ priv fn execute_command(mut console: Console, mut cf: CmdFlags, mut settings: Se
         console_out(mut console, mut out, "        resolution <W>x<H>, windowmode <mode>")
         console_out(mut console, mut out, "        sensitivity <v>, invertmouse, vsync [on|off], clear")
         console_out(mut console, mut out, "        screenshot (or F12 / PrintScreen)")
+        console_out(mut console, mut out, "enh: shaderliquid, aliaslight, ao, dlightoccl, flashblend")
+        console_out(mut console, mut out, "     aniso <off|2|4|8>, smooth, crosshair, automap [on|off]")
         console_out(mut console, mut out, "script: exec <file>, echo <text>, wait")
         console_out(mut console, mut out, "        alias [name] [value], unalias <name>")
         console_out(mut console, mut out, "        (autoexec.cfg runs at startup; ; splits, // comment)")
@@ -1516,10 +1578,16 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
     let level = bqgame.level_name_for(opts.map)
     let map_file = bqgame.map_file_for(level)
     out.push_str("play: loading map $level ($map_file)\n")
+    // R20: bloodquake.cfg + CLI overrides are needed before the map loads
+    // (cfg `ao=` picks the lightmap bake mode, `automap=` whether the map is
+    // built). The `settings:` line is still logged in its original place.
+    let had_cfg = std.sys.Fs.exists(SETTINGS_PATH) ?? false
+    let cfg_settings = load_settings()
+    let settings = effective_settings(opts, cfg_settings)
     // R13 load-time split: engine geometry (BSP + world build + lightmap
     // atlas + textures + VBOs) vs game boot (QuakeC loadgame).
     let t_load0 = std.perf.now_ns()
-    let geom = load_play_geometry(opts.target, map_file, !opts.no_ao)?
+    let geom = load_play_geometry(opts.target, map_file, settings.ao)?
     let t_load1 = std.perf.now_ns()
     let scene = geom.0
     let wstats = geom.1
@@ -1528,7 +1596,13 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
     // R19 automap: top-down wall segments built once per map load from the
     // world model's faces (skipped entirely with --no-automap so the closed
     // path costs nothing). Rebuilt on changelevel.
-    let amap = if opts.no_automap { automap_empty() } else { automap_build(bsp) }
+    let amap = if settings.automap { automap_build(bsp) } else { automap_empty() }
+    let amap_built = settings.automap
+    // R20 anisotropic filtering: world textures are the first wstats.textures
+    // ids of scene.texture_ids; apply the effective preset now (new uploads
+    // inherit it via pr.aniso_setting / the free-fly loader).
+    let world_tex_count: u64 = wstats.textures
+    aniso_apply_ids(scene.texture_ids[0..world_tex_count], settings.aniso)
     let cur_skill: i32 = 1
     let game = bqgame.load_game_skill(opts.target, level, cur_skill)?
     let t_load2 = std.perf.now_ns()
@@ -1585,6 +1659,8 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
         entity_alias: 0
         entity_sprite: 0
         entity_placeholder: 0
+        aniso_setting: settings.aniso
+        aniso_ids: []
     }
 
     // Audio: SDL queued device + software mixer (disabled by --mute or when no
@@ -1657,7 +1733,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
     out.push_str("lightmaps: faces=${wstats.lightmap_faces} atlases=${wstats.lightmap_atlases} texels=${wstats.lightmap_texels}\n")
     out.push_str(ao_baked_line(scene.ao))
     out.push_byte('\n')
-    out.push_str("automap: ${automap_status_text(amap, opts.no_automap)}\n")
+    out.push_str("automap: ${automap_status_text(amap, !settings.automap)}\n")
     out.push_str("play: level=$level game_models=${game.srv.models.count()} game_models_version=${game.srv.models.version()} faulted=${faulted_text(game.srv.faulted)}\n")
     out.push_str("snapshot: entities=${snap.entities.len()} brush=$start_brush bsp=$start_bsp alias=$start_alias sprite=$start_sprite placeholder=$start_ph\n")
     append_viewmodel_line(mut out, game.srv.models, snap.viewmodel)
@@ -1702,7 +1778,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
     if opts.debug_dlight {
         out.push_str("debug: --debug-dlight keeps a blue dlight ${opts.debug_dlight_dist} units ahead of the view\n")
     }
-    if opts.no_flashblend {
+    if opts.flashblend is .Some(false) {
         out.push_str("debug: --no-flashblend: dlight halo quads disabled\n")
     }
     if opts.screenshot_at > 0 {
@@ -1718,20 +1794,12 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
     let log_seen: u64 = 0
     log_seen = drain_logs(mut out, log_seen, game.srv.log.view_of())
 
-    // Settings (mouse sensitivity + invert) from bloodquake.cfg in the cwd;
-    // missing/invalid file means defaults. Console state + --console-cmd queue.
-    // bloodquake.cfg values + CLI display overrides (--width/--height/
-    // --window-mode/--fullscreen) as the session's active settings. CLI
-    // overrides are not persisted: at exit the cfg display fields are written
-    // from `cfg_settings` unless the user changed a display setting in-game.
-    let had_cfg = std.sys.Fs.exists(SETTINGS_PATH) ?? false
-    let cfg_settings = load_settings()
-    let settings = effective_settings(opts, cfg_settings)
-    let display_dirty = false
-    // R14: vsync toggled in-game (Options/console) -> settings.vsync is the
-    // user's choice and is persisted; a CLI --novsync/--vsync override alone
-    // never sets this, so the exit save keeps the cfg value.
-    let vsync_dirty = false
+    // Settings (mouse sensitivity, display, vsync, Enhanced) came from
+    // bloodquake.cfg + CLI overrides at the top of run_play. `dirty` is the
+    // per-key set of user-changed bits (settings.blood DIRTY_*): at exit /
+    // every save, persist_settings writes the live value only for dirty keys
+    // and the cfg value otherwise, so CLI overrides are never written back.
+    let dirty: u32 = 0
     let disp_report_in: u64 = 12
     let cfg_src = if had_cfg { "bloodquake.cfg" } else { "defaults" }
     out.push_str("settings: ${settings_line(settings)} ($cfg_src)\n")
@@ -1812,25 +1880,40 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
     let cf = CmdFlags {}
     // R15 liquid (turb) shader: GLSL 1.20 fragment warp over the original
     // un-subdivided triangles; the fixed-function vertex warp is the fallback
-    // (init failure or --no-shader-liquid).
-    let liquid = if opts.no_shader_liquid {
+    // (init failure or the shaderliquid setting / --no-shader-liquid off).
+    let liquid = if settings.shader_liquid {
+        liquid_shader_init()
+    } else if opts.shader_liquid is .Some(false) {
         liquid_shader_off("--no-shader-liquid")
     } else {
-        liquid_shader_init()
+        liquid_shader_off("setting off")
     }
     out.push_str("liquid: ${liquid_text(liquid)}\n")
-    // R18 per-pixel alias lighting shader (fixed-function fallback on
-    // --no-alias-shader, compile/link failure or missing GLSL entry points).
-    let alias_sh = if opts.no_alias_shader {
+    // R18 per-pixel alias lighting shader (fixed-function fallback on the
+    // aliaslight setting / --no-alias-shader, compile/link failure or missing
+    // GLSL entry points).
+    let alias_sh = if settings.alias_light {
+        alias_shader_init()
+    } else if opts.alias_light is .Some(false) {
         alias_shader_off("--no-alias-shader")
     } else {
-        alias_shader_init()
+        alias_shader_off("setting off")
     }
     out.push_str("alias lighting: ${alias_text(alias_sh)}\n")
-    // R18 entity boxes for dlight shadows (rebuilt per frame; legacy
-    // --no-alias-shader keeps the exact 77f0ca2 path: no entity shadows).
+    // R18 entity boxes for dlight shadows (rebuilt per frame while
+    // entity_shadows = aliaslight on && dlightoccl on; legacy --no-alias-shader
+    // keeps the exact 77f0ca2 path: no entity shadows anywhere).
     let eboxes: Vec<OcclBox> = Vec.with_capacity(64)
-    let entity_shadows = !opts.no_alias_shader
+    // R20 applied-state trackers for the live Enhanced toggles: the sync block
+    // in the loop compares `settings` against these and applies any change in
+    // the same frame (startup values include autoexec/console changes).
+    let app_shader_liquid = settings.shader_liquid
+    let app_alias_light = settings.alias_light
+    let app_ao = settings.ao
+    let app_dlight_occl = settings.dlight_occl
+    let app_aniso = settings.aniso
+    let app_smooth = settings.smooth
+    let app_automap = settings.automap
     // autoexec.cfg in the cwd runs once at startup through the same script
     // dispatcher (exec/alias/echo/vsync/settings/god/... commands), after the
     // settings are loaded and before the loop starts. `wait` remainders it
@@ -1847,8 +1930,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
             .Some(t) => {
                 out.push_str("console: autoexec.cfg (${count_statements(t)} commands)\n")
                 cf.pending = ACT_NONE
-                cf.display_dirty = false
-                cf.vsync_dirty = false
+                cf.dirty = 0
                 cf.first_frame = false
                 cf.disp_report_in = disp_report_in
                 cf.console_want_close = false
@@ -1857,12 +1939,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
                 if cf.pending == ACT_QUIT {
                     running = false
                 }
-                if cf.display_dirty {
-                    display_dirty = true
-                }
-                if cf.vsync_dirty {
-                    vsync_dirty = true
-                }
+                dirty |= cf.dirty
                 if cf.first_frame {
                     first_frame = true
                 }
@@ -1959,7 +2036,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
         }
         // Debug hook: open the automap overlay at frame N while playing (same
         // state change as pressing Tab; deterministic screenshots).
-        if opts.automap_at > 0 && presented == opts.automap_at && screen == SCREEN_GAME && !console.open && !opts.no_automap && !automap_open {
+        if opts.automap_at > 0 && presented == opts.automap_at && screen == SCREEN_GAME && !console.open && settings.automap && !automap_open {
             automap_open = true
             automap_toggles += 1
         }
@@ -2049,10 +2126,10 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
                         automap_open = false
                         Sdl.set_relative_mouse_mode(0)
                     } else if down && !repeat && sc == PLAY_TAB {
-                        // R19 automap toggle (play only). --no-automap makes Tab
-                        // a no-op. A later lane adds a rebindable action and a
-                        // Settings.no_automap / Options row on top of this.
-                        if !opts.no_automap {
+                        // R19/R20 automap toggle (play only). Off (setting or
+                        // --no-automap) makes Tab a no-op; a later lane adds a
+                        // rebindable action on top of this.
+                        if settings.automap {
                             automap_open = !automap_open
                             automap_toggles += 1
                         }
@@ -2100,11 +2177,17 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
                             pending = ACT_BACK_MAIN
                         } else if screen == MENU_OPTIONS {
                             pending = ACT_OPT_BACK
+                        } else if screen == MENU_ENHANCED {
+                            pending = ACT_ENH_BACK
                         }
                     } else if down && !repeat && screen == MENU_OPTIONS && sc == PLAY_LEFT {
                         pending = ACT_OPT_DEC
                     } else if down && !repeat && screen == MENU_OPTIONS && sc == PLAY_RIGHT {
                         pending = ACT_OPT_INC
+                    } else if down && !repeat && screen == MENU_ENHANCED && sc == PLAY_LEFT {
+                        pending = ACT_ENH_DEC
+                    } else if down && !repeat && screen == MENU_ENHANCED && sc == PLAY_RIGHT {
+                        pending = ACT_ENH_INC
                     } else if down && !repeat && (sc == SDL_SCANCODE_RETURN || sc == SDL_SCANCODE_KP_ENTER) {
                         pending = menu_enter(screen, menu_sel)
                     }
@@ -2232,16 +2315,14 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
             let cline = console_exec.clone()
             console_exec = ""
             cf.pending = pending
-            cf.display_dirty = display_dirty
-            cf.vsync_dirty = vsync_dirty
+            cf.dirty = dirty
             cf.first_frame = first_frame
             cf.disp_report_in = disp_report_in
             cf.console_want_close = console_want_close
             cf.shot_pending = shot_pending
             run_text(mut console, mut cf, mut settings, cfg_settings, mut game, window, level, mut out, mut cscript, cline)
             pending = cf.pending
-            display_dirty = cf.display_dirty
-            vsync_dirty = cf.vsync_dirty
+            dirty = cf.dirty
             first_frame = cf.first_frame
             disp_report_in = cf.disp_report_in
             console_want_close = cf.console_want_close
@@ -2377,39 +2458,58 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
             let opt_dir: i64 = if pending == ACT_OPT_INC { 1 } else { -1 }
             if menu_sel == 0 {
                 settings.sens = clamp_sens(settings.sens + sens_delta)
-                settings_changed(settings, cfg_settings, display_dirty, vsync_dirty, mut out)
+                settings_changed(settings, cfg_settings, dirty, mut out)
             } else if menu_sel == 1 {
                 settings.invert = !settings.invert
-                settings_changed(settings, cfg_settings, display_dirty, vsync_dirty, mut out)
+                settings_changed(settings, cfg_settings, dirty, mut out)
             } else if menu_sel == 2 {
                 settings.window_mode = cycle_window_mode(settings.window_mode, opt_dir)
-                display_dirty = true
+                dirty |= DIRTY_DISPLAY
                 apply_window_mode(window, settings, mut out)
                 disp_report_in = 12
                 first_frame = true
-                settings_changed(settings, cfg_settings, display_dirty, vsync_dirty, mut out)
+                settings_changed(settings, cfg_settings, dirty, mut out)
             } else if menu_sel == 3 {
                 let (nw, nh) = cycle_resolution(settings.width, settings.height, opt_dir)
                 settings.width = nw
                 settings.height = nh
-                display_dirty = true
+                dirty |= DIRTY_DISPLAY
                 apply_window_mode(window, settings, mut out)
                 disp_report_in = 12
                 first_frame = true
-                settings_changed(settings, cfg_settings, display_dirty, vsync_dirty, mut out)
+                settings_changed(settings, cfg_settings, dirty, mut out)
             } else if menu_sel == 4 {
                 // VSync row: Left/Right toggle it like Enter/click.
                 settings.vsync = !settings.vsync
-                vsync_dirty = true
-                apply_vsync(settings, cfg_settings, display_dirty, vsync_dirty, mut out)
+                dirty |= DIRTY_VSYNC
+                apply_vsync(settings, cfg_settings, dirty, mut out)
             }
         } else if pending == ACT_OPT_INVERT {
             settings.invert = !settings.invert
-            settings_changed(settings, cfg_settings, display_dirty, vsync_dirty, mut out)
+            settings_changed(settings, cfg_settings, dirty, mut out)
         } else if pending == ACT_OPT_VSYNC {
             settings.vsync = !settings.vsync
-            vsync_dirty = true
-            apply_vsync(settings, cfg_settings, display_dirty, vsync_dirty, mut out)
+            dirty |= DIRTY_VSYNC
+            apply_vsync(settings, cfg_settings, dirty, mut out)
+        } else if pending == ACT_OPEN_ENHANCED {
+            // Options row 5 -> the Enhanced page (Esc / Back returns to Options
+            // with the Enhanced row selected).
+            screen = MENU_ENHANCED
+            menu_sel = 0
+        } else if pending == ACT_ENH_BACK {
+            screen = MENU_OPTIONS
+            menu_sel = OPT_ROW_ENHANCED
+        } else if pending == ACT_ENH_TOGGLE || pending == ACT_ENH_DEC || pending == ACT_ENH_INC {
+            // Enhanced page row action: Enter/click toggle booleans and cycle
+            // aniso forward; Left/Right toggle booleans / cycle aniso +-1.
+            // Applied live by the sync block below; persisted immediately.
+            let edir: i64 = if pending == ACT_ENH_DEC { -1 } else { 1 }
+            let adj = enhanced_adjust(settings, menu_sel, edir)
+            settings = adj.0
+            if adj.1 != 0 {
+                dirty |= adj.1
+                settings_changed(settings, cfg_settings, dirty, mut out)
+            }
         } else if pending == ACT_RESTART {
             automap_open = false
             automap_zoom_idx = 0
@@ -2449,13 +2549,149 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
             } else {
                 settings.window_mode = .Windowed
             }
-            display_dirty = true
+            dirty |= DIRTY_DISPLAY
             apply_window_mode(window, settings, mut out)
             disp_report_in = 12
             first_frame = true
-            settings_changed(settings, cfg_settings, display_dirty, vsync_dirty, mut out)
+            settings_changed(settings, cfg_settings, dirty, mut out)
         } else if pending == ACT_QUIT {
             running = false
+        }
+
+        // ---- R20 Enhanced live sync: every toggle applies in this frame ----
+        // Shader liquids: switch between the GLSL liquid pass and the
+        // fixed-function vertex warp (re-init / free the program on change).
+        if settings.shader_liquid != app_shader_liquid {
+            app_shader_liquid = settings.shader_liquid
+            liquid_shader_free(liquid)
+            if app_shader_liquid {
+                liquid = liquid_shader_init()
+            } else if opts.shader_liquid is .Some(false) {
+                liquid = liquid_shader_off("--no-shader-liquid")
+            } else {
+                liquid = liquid_shader_off("setting off")
+            }
+            out.push_str("liquid: ${liquid_text(liquid)}\n")
+            if app_shader_liquid && !liquid.ok {
+                // GLSL unavailable: keep the effective fixed-function path and
+                // show Off in the menu (honest value) + persist it.
+                app_shader_liquid = false
+                settings.shader_liquid = false
+                dirty |= DIRTY_SHADERLIQUID
+                settings_changed(settings, cfg_settings, dirty, mut out)
+            }
+        }
+        // Per-Pixel Models: alias lighting shader vs legacy fixed-function
+        // per-vertex path. The two mesh builders have different layouts (the
+        // shader path also fills a parallel normal array), so the alias mesh
+        // caches are invalidated on every switch.
+        let old_app_alias = app_alias_light
+        let old_app_dlight_occl = app_dlight_occl
+        if settings.alias_light != app_alias_light {
+            app_alias_light = settings.alias_light
+            pr.alias_mesh.clear()
+            pr.vm_mesh = AliasCacheEntry {}
+            alias_shader_free(alias_sh)
+            if app_alias_light {
+                alias_sh = alias_shader_init()
+            } else if opts.alias_light is .Some(false) {
+                alias_sh = alias_shader_off("--no-alias-shader")
+            } else {
+                alias_sh = alias_shader_off("setting off")
+            }
+            out.push_str("alias lighting: ${alias_text(alias_sh)}\n")
+            if app_alias_light && !alias_sh.ok {
+                app_alias_light = false
+                settings.alias_light = false
+                dirty |= DIRTY_ALIASLIGHT
+                settings_changed(settings, cfg_settings, dirty, mut out)
+            }
+        }
+        // Dlight Shadows: world/brush occlusion + entity box shadows. Turning
+        // it off resets the occlusion caches (maskless = distance falloff only)
+        // and refills the lightmaps; turning it on rebuilds masks next frame
+        // (the dl_version bump forces a refill of the dlight-touched faces).
+        if settings.dlight_occl != app_dlight_occl {
+            app_dlight_occl = settings.dlight_occl
+            out.push_str("dlightoccl: ${on_off_text(app_dlight_occl)}\n")
+        }
+        let new_ent_shadows = app_alias_light && app_dlight_occl
+        let old_ent_shadows = old_app_alias && old_app_dlight_occl
+        if old_app_dlight_occl != app_dlight_occl || old_ent_shadows != new_ent_shadows {
+            occ.reset()
+            for k in 0..pr.bsp_occ.len() {
+                pr.bsp_occ[k].reset()
+            }
+            if !app_dlight_occl || !new_ent_shadows {
+                // Shadows off (or legacy alias lighting): strip every mask from
+                // the current lightmaps now.
+                scene.lightmaps.refresh_lit(dls, snap.time, occ)
+                for k in 0..pr.bsp_lms.len() {
+                    pr.bsp_lms[k].refresh_lit(dls, snap.time, pr.bsp_occ[k])
+                }
+            }
+            // Either way force the update_lit dlight refill pass so masks
+            // rebuilt next frame are picked up (dl_version stale vs dls).
+            scene.lightmaps.dl_version = 0xFFFFFFFFFFFFFFFF
+            for k in 0..pr.bsp_lms.len() {
+                pr.bsp_lms[k].dl_version = 0xFFFFFFFFFFFFFFFF
+            }
+        }
+        // Ambient Occlusion: re-attach baked AO from the map cache (or strip
+        // it) and refill + re-upload the world lightmap atlases. The AO bytes
+        // stay on the faces while off, so toggling back on is immediate.
+        if settings.ao != app_ao {
+            app_ao = settings.ao
+            let mf_now = bqgame.map_file_for(level)
+            if app_ao {
+                scene.ao = ao_apply_lms(mut scene.lightmaps, bsp, mf_now, true)
+                scene.ao.enabled = true
+                scene.lightmaps.ao_on = true
+                out.push_str(ao_baked_line(scene.ao))
+                out.push_byte('\n')
+            } else {
+                scene.lightmaps.ao_on = false
+                scene.ao.enabled = false
+                out.push_str("ao: off (setting)\n")
+            }
+            scene.lightmaps.refresh_lit(dls, snap.time, occ)
+            scene.lightmaps.dl_version = 0xFFFFFFFFFFFFFFFF
+        }
+        // Anisotropic Filtering: re-apply GL_TEXTURE_MAX_ANISOTROPY_EXT to the
+        // already-uploaded mipmapped textures (world textures + alias skins +
+        // pickup model textures; new uploads pick pr.aniso_setting up).
+        if settings.aniso != app_aniso {
+            app_aniso = settings.aniso
+            pr.aniso_setting = app_aniso
+            aniso_apply_ids(scene.texture_ids[0..world_tex_count], app_aniso)
+            aniso_apply_ids(pr.aniso_ids.view_of(), app_aniso)
+            out.push_str("aniso: ${aniso_setting_text(app_aniso)}\n")
+        }
+        // Smooth Animation: off = GLQuake-style 10 Hz stepping (no alias frame
+        // blend, snapshot origins/angles, latest-tick camera view). Freeze the
+        // blend/interp timers cleanly; on = resume from fresh state.
+        if settings.smooth != app_smooth {
+            app_smooth = settings.smooth
+            if !app_smooth {
+                anim.reset()
+                vm_anim = AnimEntry {}
+                interp.reset()
+            }
+            out.push_str("smooth: ${on_off_text(app_smooth)}\n")
+        }
+        // Automap: off closes an open map and ignores Tab / --automap-at; on
+        // builds the map lazily the first time it is enabled.
+        if settings.automap != app_automap {
+            app_automap = settings.automap
+            if app_automap {
+                if !amap_built {
+                    amap = automap_build(bsp)
+                    amap_built = true
+                }
+            } else {
+                automap_open = false
+            }
+            out.push_str("automap: ${automap_status_text(amap, !app_automap)}\n")
         }
 
         // Debug hook: toggle fullscreen once at frame N, report sizes a few
@@ -2504,6 +2740,9 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
             p
         }
         let dt = plan.dt
+        // R20: entity box shadows active while Per-Pixel Models AND Dlight
+        // Shadows are on (legacy alias lighting = no boxes anywhere).
+        let entity_shadows = settings.alias_light && settings.dlight_occl
 
         if screen == SCREEN_GAME && !console.open {
             // Mouse look in Quake convention: mouse up (dy < 0) looks up
@@ -2616,10 +2855,14 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
                         for ti in 0..scene.texture_ids.len() {
                             delete_texture(scene.texture_ids[ti])
                         }
-                        let geom2 = load_play_geometry(opts.target, next_file, !opts.no_ao)?
+                        let geom2 = load_play_geometry(opts.target, next_file, settings.ao)?
                         scene = geom2.0
+                        let ws2 = geom2.1
                         bsp = geom2.3
-                        amap = if opts.no_automap { automap_empty() } else { automap_build(bsp) }
+                        world_tex_count = ws2.textures
+                        aniso_apply_ids(scene.texture_ids[0..world_tex_count], settings.aniso)
+                        amap = if settings.automap { automap_build(bsp) } else { automap_empty() }
+                        amap_built = settings.automap
                         automap_open = false
                         automap_zoom_idx = 0
                         anim.reset()
@@ -2650,7 +2893,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
                         out.push_str("play: changelevel -> $next_level (carried parms: ${parms_summary(parms)})\n")
                         out.push_str(ao_baked_line(scene.ao))
                         out.push_byte('\n')
-                        out.push_str("automap: ${automap_status_text(amap, opts.no_automap)}\n")
+                        out.push_str("automap: ${automap_status_text(amap, !settings.automap)}\n")
                     }
                     .None => {}
                 }
@@ -2676,27 +2919,36 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
             dl_advance(mut dls, snap.time, dt)
             tm.dlight += std.perf.now_ns() - t_dl1
             // Entity origin interpolation (10 Hz QC steps -> smooth at 120 fps).
-            interp.advance(snap.entities.view_of(), dt)
-            // R18: entity AABBs (monsters/player/solid boxes) at the rendered
-            // interpolated origins for dlight shadowing (world lightmaps, alias
-            // and viewmodel occlusion). Skipped in legacy --no-alias-shader.
+            // R20 Smooth Animation off: reset before advancing so every entity
+            // renders at its snapshot origin/angles (10 Hz stepping).
+            if app_smooth {
+                interp.advance(snap.entities.view_of(), dt)
+            } else {
+                interp.reset()
+                interp.advance(snap.entities.view_of(), dt)
+            }
+            // R18/R20 entity boxes for dlight shadows (see entity_shadows above).
             if entity_shadows {
                 occl_boxes_fill(mut eboxes, game.srv.entity_boxes.view_of(), snap.entities.view_of(), interp)
             }
             // Alias frame blend state for this snapshot + the viewmodel.
-            anim.advance(snap.entities.view_of(), dt)
-            match snap.viewmodel {
-                .Some(vm) => {
-                    let old_vm = vm_anim
-                    vm_anim = anim_step(old_vm, vm.model, vm.frame, dt)
-                    if vm_anim.cur != old_vm.cur && vm_anim.prev != vm_anim.cur {
-                        vm_blends += 1
+            // Smooth Animation off: blend timers stay frozen (reset on toggle)
+            // so aliases draw their current frame only.
+            if app_smooth {
+                anim.advance(snap.entities.view_of(), dt)
+                match snap.viewmodel {
+                    .Some(vm) => {
+                        let old_vm = vm_anim
+                        vm_anim = anim_step(old_vm, vm.model, vm.frame, dt)
+                        if vm_anim.cur != old_vm.cur && vm_anim.prev != vm_anim.cur {
+                            vm_blends += 1
+                        }
+                        if vm_anim.prev != vm_anim.cur && vm_anim.t < 1.0 {
+                            vm_blend_frames += 1
+                        }
                     }
-                    if vm_anim.prev != vm_anim.cur && vm_anim.t < 1.0 {
-                        vm_blend_frames += 1
-                    }
+                    .None => {}
                 }
-                .None => {}
             }
 
             // Camera feel: V_CalcBob from snapshot horizontal speed, only while
@@ -2730,7 +2982,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
             // Traces against the game's PhysWorld: world hull + live SOLID_BSP
             // brush entities (doors); SOLID_BBOX monsters do not occlude.
             let t_oc0 = std.perf.now_ns()
-            if !opts.no_dlight_occl {
+            if settings.dlight_occl {
                 occl_update(mut occ, game.srv.phys, scene.lightmaps, dls, snap.time)
                 if entity_shadows {
                     occl_update_entities(mut occ, scene.lightmaps, dls, snap.time, eboxes.view_of())
@@ -2748,7 +3000,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
             // a style changed or a live dlight reaches it.
             for k in 0..pr.bsp_lms.len() {
                 let t_pk0 = std.perf.now_ns()
-                if !opts.no_dlight_occl {
+                if settings.dlight_occl {
                     occl_update(mut pr.bsp_occ[k], game.srv.phys, pr.bsp_lms[k], dls, snap.time)
                 }
                 let t_pk1 = std.perf.now_ns()
@@ -2794,7 +3046,9 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
         // so on a 3000 fps display the camera moves continuously instead of
         // holding still for 30 frames and then jumping one tick. --fixed-dt
         // has alpha 1.0 -> `rview` is exactly snap.view (unchanged output).
-        let rview = view_render(view_prev, view_cur, plan.alpha)
+        // R20 Smooth Animation off: camera renders the latest tick's snapshot
+        // view directly (no accumulator blend).
+        let rview = if app_smooth { view_render(view_prev, view_cur, plan.alpha) } else { snap.view }
         // Quake pitch positive looks down; Camera.pitch positive looks up.
         // V_CalcRoll roll (degrees) is applied around the view forward; it is 0
         // in menus and while the console is open.
@@ -2827,7 +3081,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
         // only). The world/pickup lightmap dlight adds stay capped at
         // DL_TEXEL_MAX in both modes.
         let t_halo0 = std.perf.now_ns()
-        if !opts.no_flashblend {
+        if settings.flashblend {
             draw_dlight_halos(dls, snap.time, camera, halo_tex)
         }
         tm.halo += std.perf.now_ns() - t_halo0
@@ -2866,7 +3120,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
             // V_CalcBlend accumulation, alpha capped at DL_FLASH_BLEND_MAX.
             // --no-flashblend (gl_flashblend 0) turns this off too, leaving
             // the capped lightmap dlight adds.
-            if !opts.no_flashblend {
+            if settings.flashblend {
                 let fl = dlight_inside_flash(dls, snap.time, camera)
                 draw_flash_blend(fl)
             }
@@ -2874,7 +3128,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
         tm.tint += std.perf.now_ns() - t_tint0
         let t_hud0 = std.perf.now_ns()
         if screen == SCREEN_GAME || screen == MENU_PAUSE {
-            draw_hud(hud, snap.health, snap.armor, snap.currentammo, screen_w, screen_h)
+            draw_hud(hud, snap.health, snap.armor, snap.currentammo, screen_w, screen_h, settings.crosshair)
             if screen == SCREEN_GAME {
                 draw_status_labels(hud.font_tex, pf, screen_w, screen_h, mut menu_mesh)
             }
@@ -2894,7 +3148,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
         // R19 automap overlay: drawn after the HUD/tint/messages and before the
         // debug overlay and cursor, so F3, the console and menus stay on top.
         // Only in active play (the flag is cleared on every menu/console enter).
-        if !opts.no_automap && automap_open && screen == SCREEN_GAME && !console.open {
+        if settings.automap && automap_open && screen == SCREEN_GAME && !console.open {
             let t_am0 = std.perf.now_ns()
             let atitle = "AUTOMAP  "
             atitle.push(level)
@@ -3085,7 +3339,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
             fx_entity_lights += 1
         }
     }
-    out.push_str("dlights: spawned=${dls.spawned} active_peak=${dls.active_peak} rebuilds=$dl_lm_rebuilds fx_entities=$fx_entity_lights dl_faces=${scene.lightmaps.dl_faces_total} last=${scene.lightmaps.dl_faces} flashblend=${bool_text(!opts.no_flashblend && halo_tex != 0)} alias_lit=${pr.alias_dl_ents}\n")
+    out.push_str("dlights: spawned=${dls.spawned} active_peak=${dls.active_peak} rebuilds=$dl_lm_rebuilds fx_entities=$fx_entity_lights dl_faces=${scene.lightmaps.dl_faces_total} last=${scene.lightmaps.dl_faces} flashblend=${bool_text(settings.flashblend && halo_tex != 0)} alias_lit=${pr.alias_dl_ents}\n")
     let interp_avg = if interp.moved_frames > 0 { interp.sum_frame_delta / interp.moved_frames.to_f32() } else { 0.0 }
     out.push_str("entity interp: blends=${interp.blends} snaps=${interp.snaps} angle_blends=${interp.angle_blends} angle_snaps=${interp.angle_snaps} max_step=${fmt1(interp.max_step)} max_frame_delta=${fmt2(interp.max_frame_delta)} moved_frames=${interp.moved_frames} avg_frame_delta=${fmt2(interp_avg)} dt_clamped=$dt_clamped\n")
     // R12 dlight occlusion: grid builds, traces and time (occl_update no-ops
@@ -3120,7 +3374,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
     out.push_str("light sample: view_origin raw=$view_raw ambient=${view_al.0} shade_norm=${view_al.1}\n")
     // Persist: runtime settings, except that CLI display overrides are not
     // written to bloodquake.cfg unless the user changed a display setting.
-    let to_save = persist_settings(settings, cfg_settings, display_dirty, vsync_dirty)
+    let to_save = persist_settings(settings, cfg_settings, dirty)
     let final_saved = save_settings(to_save)
     out.push_str("settings end: ${settings_line(settings)} (saved=${bool_text(final_saved)})\n")
 
@@ -3289,15 +3543,22 @@ test "debug_powerups_override" {
 }
 
 test "options_menu_enter" {
-    // Options rows: 0 sensitivity (no-op on Enter), 1 invert, 2 display mode
-    // cycle, 3 resolution cycle, 4 back.
+    // Options rows (7): 0 sensitivity (no-op on Enter), 1 invert, 2 display
+    // mode cycle, 3 resolution cycle, 4 vsync, 5 Enhanced page, 6 Back.
     assert menu_enter(MENU_OPTIONS, 0) == ACT_NONE
     assert menu_enter(MENU_OPTIONS, 1) == ACT_OPT_INVERT
     assert menu_enter(MENU_OPTIONS, 2) == ACT_OPT_INC
     assert menu_enter(MENU_OPTIONS, 3) == ACT_OPT_INC
     assert menu_enter(MENU_OPTIONS, 4) == ACT_OPT_VSYNC
-    assert menu_enter(MENU_OPTIONS, 5) == ACT_OPT_BACK
-    assert menu_enter(MENU_OPTIONS, 6) == ACT_NONE
+    assert menu_enter(MENU_OPTIONS, 5) == ACT_OPEN_ENHANCED
+    assert menu_enter(MENU_OPTIONS, 6) == ACT_OPT_BACK
+    assert menu_enter(MENU_OPTIONS, 7) == ACT_NONE
+    // Enhanced page rows (10): 0..8 toggle/cycle, 9 Back returns to Options.
+    for i in 0..9u64 {
+        assert menu_enter(MENU_ENHANCED, i) == ACT_ENH_TOGGLE
+    }
+    assert menu_enter(MENU_ENHANCED, 9) == ACT_ENH_BACK
+    assert menu_enter(MENU_ENHANCED, 10) == ACT_NONE
     // Main menu: 1 Options, 2 Fullscreen (borderless toggle), 3 Quit.
     assert menu_enter(MENU_MAIN, 1) == ACT_OPEN_OPTIONS
     assert menu_enter(MENU_MAIN, 2) == ACT_FULLSCREEN
