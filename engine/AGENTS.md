@@ -1932,3 +1932,93 @@ Run `blood check` and `blood test` after edits (both auto-sync disk).
   "printed" pose. (6) Blood: eprintln in a helper needs `std.sys.Stdio` added to its `needs`
   (propagates to run_play, which already has it); `catch { _ => .. }` works for VmError,
   `q1qc.VmError { .. }` is refused.
+
+## Scars (blood 0.0.30, R18: baked world ambient occlusion)
+
+- FILES: `engine/ao.blood` new (`AO_VERSION=1`, `AO_SAMPLES=12`, `AO_STRENGTH=0.85`,
+  `AO_FLOOR=0.45`, `AO_DIST=48.0`, `AO_BIAS=1.0`, `AO_CACHE_HEADER=40`, `AO_CACHE_MAGIC`,
+  `AoStats`, `ao_baked_line`/`ao_summary_line`, `ao_hemi_dir`, `ao_rotate_z`, `ao_hash`/`ao_phase`,
+  `ao_face_normal`, `ao_tangent`, `ao_factor`, `ao_factor_byte`, `ao_ray_blocked`,
+  `ao_compute_face`, `ao_compute`, `ao_stats_of`, `ao_layout_checksum`, `ao_map_key`,
+  `ao_cache_dir`/`ao_cache_path`, `ao_cache_encode`/`ao_cache_decode`, `ao_apply`; tests
+  `ao_hemisphere_pattern`, `ao_factor_monotone_and_clamp`, `ao_cache_roundtrip`,
+  `ao_room_corner_vs_open_floor` (synthetic 256^3 room BSP built in-test), and
+  `ao_lightmap_multiply_and_dlight_add` in the same file); `engine/lightmap.blood` (`LmFace.ao:
+  Vec<u8>` empty = no AO, `lm_build_set_sized` sets `ao: []`, `lm_eval_face` multiplies the base
+  intensity by `ao[sy*w+sx]/255` BEFORE the dlight add); `engine/world_scene.blood` (`Scene.ao:
+  AoStats`, `load_map_geometry(..., with_ao)`, `load_world_scene`/`load_play_geometry` gain a
+  `with_ao: bool` arg, `ao_apply` runs on the built `LightmapSet` right before the first `fill()`,
+  needs `std.sys.Env` added); `engine/play.blood` (`run_play` needs `std.sys.Env`, both
+  `load_play_geometry` calls pass `!opts.no_ao`, startup `ao:` line right after `lightmaps:`,
+  changelevel logs the new map's `ao:` line, summary `ao summary:` after `lightmap update:`);
+  `engine/window.blood` (`Options.no_ao` default false, `--no-ao`/`--ao`, USAGE line,
+  `run_3d_loop` summary, freefly load + `ao:` startup line, `options_args` assertions).
+- DESIGN: per lightmap texel reconstruct pos = `origin + x*s_step + y*t_step` and normal =
+  normalize(cross(s_step, t_step)), oriented to the non-solid side via `world_headnode(bsp,0)` +
+  `q1fs.hull_point_contents` probes at center +/- n (1 unit). A 12-direction cosine-weighted
+  hemisphere (golden-angle disk: r = sqrt(u), z = sqrt(1-u), mean z = 2/3) is rotated per texel by
+  `ao_phase(fi,x,y)` (32-bit hash -> [0,2pi)) and traced from `pos + n*AO_BIAS` out to `AO_DIST`
+  with `q1fs.clip_move_to_brush(bsp, 0, 0, zeros, start, zeros, zeros, end)` — the same SV_Move
+  world clip `occlusion.blood`'s `occl_ray_clear` uses (no PhysWorld needed: world hull only, so
+  brush-entity doors are NOT AO occluders; submodel faces that have lightmaps ARE included because
+  `World.lightmaps` covers every lightmapped face; pickup `maps/b_*.bsp` LightmapSets are out of
+  scope and get no AO). blocked = fraction < 1 && !startsolid.
+  `factor = clamp(1 - 0.85*blocked/12, 0.45, 1.0)`, stored byte = factor*255 rounded. AO is a
+  MULTIPLIER on base lightmap RGB only: `lm_eval_face` applies `ao/255` to the intensity before
+  dlight adds, so lightstyle rebuilds (`fill`, `update_lit`, partial style refills) re-apply AO and
+  dlight adds (plus their occlusion masks) stack on top un-darkened. `--no-ao` -> `ao: []` on every
+  face -> lm_eval_face takes the `have_ao = false` path; verified BYTE-IDENTICAL screenshots vs
+  77f0ca2 on e1m1 and e1m2 spawn (fixed-dt, freeze-styles, 1920x1080).
+- CACHE: `$XDG_CACHE_HOME/bloodquake/ao/<map>.ao`, default `~/.cache/bloodquake/ao/`, fallback
+  `./ao_cache` when neither XDG_CACHE_HOME nor HOME is set (works from any cwd). File name =
+  `ao_map_key(map_file)` (basename without .bsp, other bytes -> `_`). Only AO bytes derived from
+  the map's own BSP geometry are stored. 40-byte little-endian header + payload: magic "BQAO" (4),
+  version u32 (4), nfaces u32 (8), samples u32 (12), strength/floor/dist f32 (16/20/24), layout
+  checksum u32 (28, FNV-1a over map name + face count + per-face w/h/num_styles/9 frame f32 bits),
+  payload checksum u32 (32, FNV-1a over AO bytes), texels u32 (36); payload = per-face w*h bytes
+  in lightmap order. Decode rejects any magic/version/count/sample/param/checksum/length mismatch
+  (truncated, corrupt, stale or retuned cache) and recomputes; read or write errors (missing,
+  unreadable, read-only dir) just fall back to compute (`cache=write-failed` in the summary).
+  e1m1 file 138,420 bytes, e1m2 172,249 bytes. Header carries samples/strength/floor/dist, so
+  tuning constants invalidates old caches automatically (no manual version bump needed).
+- LOGS: startup line after `lightmaps:` (play + freefly): `ao: off` or
+  `ao: baked (samples=12, strength=0.85, cached 1 ms)` / `computed 245 ms`; changelevel prints the
+  new map's line; end summary: `ao summary: faces=4563 luxels=138380 min=0.45 mean=0.87
+  samples=12 strength=0.85 cache=hit|written|write-failed|miss ms=0.79`.
+- TIMINGS (llvmpipe host, Xvfb :98, 1920x1080): uncached compute e1m1 242-249 ms, e1m2 264-269 ms
+  (1.66M / 2.07M point traces ~0.15 us each; single-threaded, no tasks needed); cached load 0.8-1.1 ms
+  (read+decode ~140-172 KB). engine_geom_ms with AO computed 427-434 vs cached 62-69 (the uncached
+  run adds the ~245 ms compute on top of the ~65 ms geometry load).
+  Changelevel e1m1 -> e1m2 hits the e1m2 cache (`cached 1 ms`). Per-frame cost: none (AO only read
+  in lm_eval_face on style/dlight rebuilds; lightmap update avg_us 52 on vs 54 off in a live-style
+  run = noise).
+- TUNING TRIPS: AO_DIST 96 + strength 0.85 gave mean 0.78 on e1m1 and visibly darkened whole
+  corridor walls (mean screen ratio 0.74 at spawn = mud); 48 units (3 texels) + 0.85 gives mean
+  0.87/0.88 and local contact darkening only (spawn screen ratio 0.89, e1m2 spawn 0.97, pool
+  under-ledge 0.91; e1m1/e1m2 min factor 0.45 = floor reached at some luxels). Pool freefly view
+  `900,860,-255,90,-25` shows the metal ledge/steps darkening under the overhang with the turb
+  water crop pixel-identical (max diff 5) — liquids/turb are untouched. Liquid shader default on.
+- VERIFICATION: `blood check` ok, `blood lint` 0, `blood test` 255/255, `(cd engine && blood
+  build)` ok, `gl_loader_win.c` strict syntax check clean (untouched, no new GL functions).
+  Screenshots 1920x1080 Xvfb :98 `--fixed-dt 16.6667 --freeze-styles --mute`:
+  `/tmp/opencode/ao_final_e1m1_on.png` / `ao_base_e1m1.png` (77f0ca2, == `ao_new_noao_e1m1.png`),
+  `/tmp/opencode/ao_final_e1m2_on.png` / `ao_base_e1m2.png` (== `ao_final_e1m2_noao.png`),
+  `/tmp/opencode/ao_final_pool_on.png` / `ao_final_pool_off.png` (+ `ao_final_pool_diff.png`),
+  `ao_e1m1_spawn_diff2.png` (darkening heatmap: arch undersides and wall/floor contacts).
+  Live-style run (no --freeze-styles): style_changes=17 rebuilds=11 style_faces=2175, AO-on/off
+  ratio identical at frames with style1=308 (f30, 0.8896) and style1=264 (f90, 0.8896), darkening
+  pattern correlation 1.0 -> AO survives lightstyle rebuilds. `--debug-dlight 330
+  --no-flashblend` e1m2: dl_faces=1553, glGetError 0. Cache tests: corrupt byte / truncated file
+  -> `computed ... cache=written`; read-only dir -> `computed ... cache=write-failed`, game
+  continues, glGetError 0. All runs glGetError 0.
+- FRICTION: (1) `PhysWorld.new` is `move`, so the load path cannot build one from the `bsp` it
+  must return; `q1fs.clip_move_to_brush(bsp, 0, 0, zero, ...)` is the free-function world clip and
+  avoids changing q1fs. (2) Blood tests can use `?` (no `fails` row needed) — `let bsp =
+  q1fs.Bsp.parse(...)?` turns a bad synthetic fixture into a test failure; `q1fs.BspError` is an
+  enum so `{ .. }` catch patterns are refused. (3) `str + str` is rejected; build paths with
+  clone+push or `"${a}/b"`. (4) `FaceLightmap` has no face index/normal: normal comes from
+  cross(s_step, t_step) and any remaining handedness flip is resolved by hull point-content probes
+  at center +/- n (1 unit) — costs 2 cheap BSP walks per face. (5) e1m1 style 1 flicker is not on
+  screen at the spawn view under fixed-dt (f30 vs f90 pixel-identical even though style values
+  differ), so prove AO-on-style-rebuild with the pure `ao_lightmap_multiply_and_dlight_add` test
+  (fill at 264, change style to 550, fill, check AO scaled again; dlight add not scaled).

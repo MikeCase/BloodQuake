@@ -1,0 +1,1113 @@
+// Baked world ambient occlusion for the lightmaps (R18).
+//
+// Every lightmapped world face gets a per-luxel AO factor computed once at map
+// load from the world BSP hull (point traces via q1fs.clip_move_to_brush — the
+// same SV_Move world clip the dlight occlusion in occlusion.blood traces
+// through). For each lightmap texel the face plane position and outward normal
+// are reconstructed from the FaceLightmap frame (origin / s_step / t_step), and
+// a fixed cosine-weighted hemisphere of AO_SAMPLES directions (Fibonacci disk
+// projection, rotated per texel by a hash of (face,x,y) to turn the sample
+// pattern into fine dither instead of banding) is traced from pos + n*AO_BIAS
+// out to AO_DIST world units. A blocked ray means something solid was hit
+// (fraction < 1, not startsolid).
+//
+//   occ    = blocked / samples
+//   factor = clamp(1 - AO_STRENGTH * occ, AO_FLOOR, 1.0)
+//
+// so an open floor stays 1.0, a corner / pillar base / under-ledge recess
+// drops toward ~0.5-0.7 and nothing goes below AO_FLOOR (0.45): AO is a
+// multiplier on the baked lightmap, not a re-light (dark Quake rooms stay
+// readable). `lightmap.blood` stores the factors in LmFace.ao and multiplies
+// them into the base intensity inside lm_eval_face, so every lightstyle
+// rebuild re-applies AO; dynamic dlight adds are added after the multiply and
+// are NOT darkened.
+//
+// Cache: one file per map in $XDG_CACHE_HOME/bloodquake/ao/<map>.ao (default
+// ~/.cache/bloodquake/ao, falling back to ./ao_cache when neither XDG_CACHE_HOME
+// nor HOME is set). Only AO factors derived from the map's own geometry are
+// stored — no Quake assets. Header (40 bytes, little-endian): "BQAO", version,
+// face count, sample count, strength/floor/dist floats, layout checksum (FNV-1a
+// over map name + per-face width/height/styles/frame vectors), payload checksum
+// and total texel count; payload = per-face w*h bytes in lightmap order. Any
+// mismatch, truncation or read/write error falls back to a fresh compute (a
+// failed cache write never breaks the load).
+
+namespace bqengine
+
+/// Cache file format version (bump when the meaning of the payload changes).
+pub const AO_VERSION: u32 = 1
+/// Hemisphere directions traced per lightmap texel.
+pub const AO_SAMPLES: u64 = 12
+/// Occlusion strength: factor = 1 - AO_STRENGTH * blocked_fraction.
+pub const AO_STRENGTH: f32 = 0.85
+/// Lowest factor any texel may reach (fully blocked hemisphere -> 0.45).
+pub const AO_FLOOR: f32 = 0.45
+/// Hemisphere ray length in world units (6 lightmap texels).
+pub const AO_DIST: f32 = 48.0
+/// Lift off the face plane along the outward normal before tracing.
+pub const AO_BIAS: f32 = 1.0
+/// Fixed cache header size in bytes (payload follows).
+pub const AO_CACHE_HEADER: u64 = 40
+/// Cache header magic bytes "BQAO".
+pub const AO_CACHE_MAGIC: [u8; 4] = [66, 81, 65, 79]
+
+/// Summary of one AO bake/load for the `ao:` startup and summary lines.
+/// `wrote = true` -> a fresh bake was written to the cache; `cached = true`
+/// -> the factors came from a valid cache file.
+@derive(Copy) pub struct AoStats {
+    pub enabled: bool = false
+    pub cached: bool = false
+    pub wrote: bool = false
+    pub write_failed: bool = false
+    pub ms: f32 = 0.0
+    pub faces: u64 = 0
+    pub luxels: u64 = 0
+    pub min_factor: f32 = 1.0
+    pub mean_factor: f32 = 1.0
+    pub samples: u64 = 0
+    pub strength: f32 = 0.0
+}
+
+/// `ao: off` or `ao: baked (samples=12, strength=0.85, cached 3 ms)` /
+/// `... computed 1234 ms)`.
+pub fn ao_baked_line(s: AoStats) -> str {
+    if !s.enabled {
+        return "ao: off"
+    }
+    let how = if s.cached { "cached" } else { "computed" }
+    "ao: baked (samples=${s.samples}, strength=${fmt2(s.strength)}, ${how} ${fmt0(s.ms)} ms)"
+}
+
+/// `ao summary: faces=.. luxels=.. min=.. mean=.. ...` (the mapped-face count,
+/// luxel count and factor range).
+pub fn ao_summary_line(s: AoStats) -> str {
+    if !s.enabled {
+        return "ao summary: off"
+    }
+    let cache = if s.cached {
+        "hit"
+    } else if s.write_failed {
+        "write-failed"
+    } else if s.wrote {
+        "written"
+    } else {
+        "miss"
+    }
+    "ao summary: faces=${s.faces} luxels=${s.luxels} min=${fmt2(s.min_factor)} mean=${fmt2(s.mean_factor)} samples=${s.samples} strength=${fmt2(s.strength)} cache=$cache ms=${fmt2(s.ms)}"
+}
+
+//=============================================================================
+// AO math (pure)
+//=============================================================================
+
+/// Cosine-weighted hemisphere direction `i` of `n` in tangent space (z = up):
+/// uniform over the unit disk (r = sqrt(u), golden-angle phi) gives
+/// x^2 + y^2 + z^2 = 1 with z = sqrt(1-u) and density proportional to cos.
+pub fn ao_hemi_dir(i: u64, n: u64) -> [f32; 3] {
+    let ni = if n == 0 { 1 } else { n }
+    let u = (i.to_f32() + 0.5) / ni.to_f32()
+    let phi = i.to_f32() * 2.39996323
+    let (sp, cp) = std.f32.sin_cos(phi)
+    let r = std.f32.sqrt(u)
+    let z = std.f32.sqrt(1.0 - u)
+    [r * cp, r * sp, z]
+}
+
+/// Rotate a tangent-space direction about z by `phase` radians.
+pub fn ao_rotate_z(d: [f32; 3], phase: f32) -> [f32; 3] {
+    let (s, c) = std.f32.sin_cos(phase)
+    [d[0] * c - d[1] * s, d[0] * s + d[1] * c, d[2]]
+}
+
+/// Per-texel integer hash (32-bit avalanche) from (face, x, y).
+pub fn ao_hash(fi: u64, x: u64, y: u64) -> u32 {
+    let m: u64 = 0xFFFFFFFF
+    let h = (fi * 374761393 + x * 668265263 + y * 2246822519 + 2166136261) & m
+    let h2 = (h ^ (h >> 13)) & m
+    let h3 = (h2 * 1274126177) & m
+    ((h3 ^ (h3 >> 16)) & m).to_u32()
+}
+
+/// Per-texel rotation phase in [0, 2*pi) from the hash — breaks the fixed
+/// 12-direction pattern into dither so corners do not band.
+pub fn ao_phase(fi: u64, x: u64, y: u64) -> f32 {
+    let bits = (ao_hash(fi, x, y) & 0xFFFFFF).to_f32()
+    bits * (6.2831853 / 16777216.0)
+}
+
+/// Outward face normal from the lightmap frame: cross(s_step, t_step),
+/// normalized (both steps lie in the face plane). Zero vector for a
+/// degenerate frame.
+pub fn ao_face_normal(s_step: [f32; 3], t_step: [f32; 3]) -> [f32; 3] {
+    let nx = s_step[1] * t_step[2] - s_step[2] * t_step[1]
+    let ny = s_step[2] * t_step[0] - s_step[0] * t_step[2]
+    let nz = s_step[0] * t_step[1] - s_step[1] * t_step[0]
+    let len = std.f32.sqrt(nx * nx + ny * ny + nz * nz)
+    if len < 1.0e-6 {
+        [0.0, 0.0, 0.0]
+    } else {
+        [nx / len, ny / len, nz / len]
+    }
+}
+
+/// Unit tangent for normal `n`: cross(helper, n) with helper = +Z unless the
+/// normal is near vertical (then +X), normalized. Zero for a zero normal.
+pub fn ao_tangent(n: [f32; 3]) -> [f32; 3] {
+    let hx: f32 = if n[2] > 0.9 || n[2] < -0.9 { 1.0 } else { 0.0 }
+    let hz: f32 = if n[2] > 0.9 || n[2] < -0.9 { 0.0 } else { 1.0 }
+    let cx = 0.0 * n[2] - hz * n[1]
+    let cy = hz * n[0] - hx * n[2]
+    let cz = hx * n[1] - 0.0 * n[0]
+    let len = std.f32.sqrt(cx * cx + cy * cy + cz * cz)
+    if len < 1.0e-6 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [cx / len, cy / len, cz / len]
+    }
+}
+
+/// AO factor from a blocked-ray count: 1.0 with nothing blocked, dropping
+/// linearly to AO_FLOOR and clamped there (never pitch black).
+pub fn ao_factor(blocked: u64, samples: u64, strength: f32, floor: f32) -> f32 {
+    if samples == 0 {
+        return 1.0
+    }
+    let occ = blocked.to_f32() / samples.to_f32()
+    let f = 1.0 - strength * occ
+    if f < floor {
+        floor
+    } else if f > 1.0 {
+        1.0
+    } else {
+        f
+    }
+}
+
+/// Factor -> stored byte (0..255, 255 = 1.0), round half up.
+pub fn ao_factor_byte(f: f32) -> u8 {
+    let v = f * 255.0 + 0.5
+    if v <= 0.0 {
+        0
+    } else if v >= 255.0 {
+        255
+    } else {
+        v.to_u8()
+    }
+}
+
+//=============================================================================
+// Geometry + tracing
+//=============================================================================
+
+/// True when `p` is inside the world hull (hull 0, submodel 0). Used to orient
+/// the face normal: the front of a world face is its non-solid side.
+priv fn ao_solid_at(bsp: q1fs.Bsp, p: [f32; 3]) -> bool {
+    match q1fs.world_headnode(bsp, 0) {
+        .Some(head) => q1fs.hull_point_contents(bsp, 0, head, p) == q1fs.CONTENTS_SOLID,
+        .None => false,
+    }
+}
+
+/// One point trace start -> start + dir*dist against the world hull; blocked
+/// when it hits before the end (a trace that starts in solid counts as clear,
+/// same tolerance as occlusion.blood's occl_ray_clear).
+pub fn ao_ray_blocked(bsp: q1fs.Bsp, start: [f32; 3], dir: [f32; 3], dist: f32) -> bool {
+    let end = [
+        start[0] + dir[0] * dist,
+        start[1] + dir[1] * dist,
+        start[2] + dir[2] * dist,
+    ]
+    let zero = [0.0f32, 0.0, 0.0]
+    let tr = q1fs.clip_move_to_brush(bsp, 0, 0, zero, start, zero, zero, end)
+    tr.fraction < 1.0 && !tr.startsolid
+}
+
+/// AO bytes for one face (w*h, row-major) at outward normal `n`.
+pub fn ao_compute_face(bsp: q1fs.Bsp, fi: u64, f: q1fs.FaceLightmap, n: [f32; 3], samples: u64) -> Vec<u8> {
+    let w = f.width
+    let h = f.height
+    let out: Vec<u8> = Vec.with_capacity(w * h)
+    if w == 0 || h == 0 || samples == 0 {
+        return out
+    }
+    let t1 = ao_tangent(n)
+    // t2 = cross(n, t1)
+    let t2 = [
+        n[1] * t1[2] - n[2] * t1[1],
+        n[2] * t1[0] - n[0] * t1[2],
+        n[0] * t1[1] - n[1] * t1[0],
+    ]
+    let dirs: Vec<[f32; 3]> = Vec.with_capacity(samples)
+    for i in 0..samples {
+        dirs.push(ao_hemi_dir(i, samples))
+    }
+    for y in 0..h {
+        let ty = y.to_f32()
+        for x in 0..w {
+            let tx = x.to_f32()
+            let px = f.origin[0] + tx * f.s_step[0] + ty * f.t_step[0] + n[0] * AO_BIAS
+            let py = f.origin[1] + tx * f.s_step[1] + ty * f.t_step[1] + n[1] * AO_BIAS
+            let pz = f.origin[2] + tx * f.s_step[2] + ty * f.t_step[2] + n[2] * AO_BIAS
+            let phase = ao_phase(fi, x, y)
+            let blocked: u64 = 0
+            for i in 0..samples {
+                let ld = ao_rotate_z(dirs[i], phase)
+                let dx = t1[0] * ld[0] + t2[0] * ld[1] + n[0] * ld[2]
+                let dy = t1[1] * ld[0] + t2[1] * ld[1] + n[1] * ld[2]
+                let dz = t1[2] * ld[0] + t2[2] * ld[1] + n[2] * ld[2]
+                if ao_ray_blocked(bsp, [px, py, pz], [dx, dy, dz], AO_DIST) {
+                    blocked += 1
+                }
+            }
+            out.push(ao_factor_byte(ao_factor(blocked, samples, AO_STRENGTH, AO_FLOOR)))
+        }
+    }
+    out
+}
+
+/// Compute AO for every lightmapped face. Returns (per-face w*h bytes, empty
+/// for faces without a valid frame, total luxels, min factor, mean factor).
+pub fn ao_compute(bsp: q1fs.Bsp, lightmaps: [q1fs.FaceLightmap]) -> (Vec<Vec<u8>>, u64, f32, f32) {
+    let faces = lightmaps.len()
+    let out: Vec<Vec<u8>> = Vec.with_capacity(faces)
+    let luxels: u64 = 0
+    let sum: f64 = 0.0
+    let minv: f32 = 1.0
+    for i in 0..faces {
+        let f = lightmaps[i]
+        let w = f.width
+        let h = f.height
+        let n0 = ao_face_normal(f.s_step, f.t_step)
+        let valid = w > 0 && h > 0 && (n0[0] != 0.0 || n0[1] != 0.0 || n0[2] != 0.0)
+        if !valid {
+            out.push(Vec.new<u8>())
+            continue
+        }
+        // Orient: the face front is the non-solid side of the plane.
+        let cx = f.origin[0] + ((w - 1).to_f32() * 0.5) * f.s_step[0] + ((h - 1).to_f32() * 0.5) * f.t_step[0]
+        let cy = f.origin[1] + ((w - 1).to_f32() * 0.5) * f.s_step[1] + ((h - 1).to_f32() * 0.5) * f.t_step[1]
+        let cz = f.origin[2] + ((w - 1).to_f32() * 0.5) * f.s_step[2] + ((h - 1).to_f32() * 0.5) * f.t_step[2]
+        let n = n0
+        let front_solid = ao_solid_at(bsp, [cx + n0[0] * 1.0, cy + n0[1] * 1.0, cz + n0[2] * 1.0])
+        let back_solid = ao_solid_at(bsp, [cx - n0[0] * 1.0, cy - n0[1] * 1.0, cz - n0[2] * 1.0])
+        if front_solid && !back_solid {
+            n = [-n0[0], -n0[1], -n0[2]]
+        }
+        let ao = ao_compute_face(bsp, i, f, n, AO_SAMPLES)
+        let n_lux = ao.len()
+        for k in 0..n_lux {
+            let v = ao[k].to_f32() / 255.0
+            sum += v.to_f64()
+            if v < minv {
+                minv = v
+            }
+        }
+        luxels += n_lux
+        out.push(ao)
+    }
+    let mean = if luxels > 0 {
+        (sum / luxels.to_f64()).to_f32()
+    } else {
+        1.0
+    }
+    (out, luxels, minv, mean)
+}
+
+/// Stats over a per-face AO vec set (mapped faces, luxels, min, mean).
+pub fn ao_stats_of(ao: [Vec<u8>]) -> (u64, u64, f32, f32) {
+    let faces: u64 = 0
+    let luxels: u64 = 0
+    let sum: f64 = 0.0
+    let minv: f32 = 1.0
+    for i in 0..ao.len() {
+        let n = ao[i].len()
+        if n == 0 {
+            continue
+        }
+        faces += 1
+        for k in 0..n {
+            let v = ao[i][k].to_f32() / 255.0
+            sum += v.to_f64()
+            if v < minv {
+                minv = v
+            }
+        }
+        luxels += n
+    }
+    let mean = if luxels > 0 {
+        (sum / luxels.to_f64()).to_f32()
+    } else {
+        1.0
+    }
+    (faces, luxels, minv, mean)
+}
+
+//=============================================================================
+// Cache (pure encode/decode + fs wrapper)
+//=============================================================================
+
+priv fn ao_fnv32_byte(h: u32, b: u8) -> u32 {
+    ((h ^ b.to_u32()).to_u64() * 16777619u64 & 0xFFFFFFFF).to_u32()
+}
+
+priv fn ao_fnv32_u32(h: u32, v: u32) -> u32 {
+    let x = h
+    x = ao_fnv32_byte(x, v.to_u8())
+    x = ao_fnv32_byte(x, (v >> 8).to_u8())
+    x = ao_fnv32_byte(x, (v >> 16).to_u8())
+    ao_fnv32_byte(x, (v >> 24).to_u8())
+}
+
+/// Checksum of the lightmap layout an AO set belongs to: map name + face
+/// count + per-face width/height/style slots/frame vectors. Any geometry or
+/// layout change changes the checksum so stale cache files are rejected.
+pub fn ao_layout_checksum(map_file: str, lightmaps: [q1fs.FaceLightmap]) -> u32 {
+    let h: u32 = 2166136261
+    for i in 0..map_file.len() {
+        h = ao_fnv32_byte(h, map_file.byte(i))
+    }
+    h = ao_fnv32_u32(h, lightmaps.len().to_u32())
+    for i in 0..lightmaps.len() {
+        let f = lightmaps[i]
+        h = ao_fnv32_u32(h, f.width.to_u32())
+        h = ao_fnv32_u32(h, f.height.to_u32())
+        h = ao_fnv32_u32(h, f.num_styles.to_u32())
+        h = ao_fnv32_u32(h, std.f32.to_bits(f.origin[0]))
+        h = ao_fnv32_u32(h, std.f32.to_bits(f.origin[1]))
+        h = ao_fnv32_u32(h, std.f32.to_bits(f.origin[2]))
+        h = ao_fnv32_u32(h, std.f32.to_bits(f.s_step[0]))
+        h = ao_fnv32_u32(h, std.f32.to_bits(f.s_step[1]))
+        h = ao_fnv32_u32(h, std.f32.to_bits(f.s_step[2]))
+        h = ao_fnv32_u32(h, std.f32.to_bits(f.t_step[0]))
+        h = ao_fnv32_u32(h, std.f32.to_bits(f.t_step[1]))
+        h = ao_fnv32_u32(h, std.f32.to_bits(f.t_step[2]))
+    }
+    h
+}
+
+/// Map file name -> cache file key: basename without .bsp, non
+/// [A-Za-z0-9._-] bytes replaced by '_' ("maps/e1m1.bsp" -> "e1m1").
+pub fn ao_map_key(map_file: str) -> str {
+    let parts = map_file.split("/")
+    let base = if parts.len() > 0 { parts[parts.len() - 1].clone() } else { map_file.clone() }
+    let stem = if base.ends_with(".bsp") {
+        base[0..base.len() - 4].clone()
+    } else if base.ends_with(".BSP") {
+        base[0..base.len() - 4].clone()
+    } else {
+        base
+    }
+    let s = ""
+    for i in 0..stem.len() {
+        let c = stem.byte(i).to_i64()
+        let ok = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95 || c == 45 || c == 46
+        if ok {
+            s.push(stem[i..i + 1])
+        } else {
+            s.push("_")
+        }
+    }
+    if s.len() == 0 {
+        "map"
+    } else {
+        s
+    }
+}
+
+/// Cache directory: $XDG_CACHE_HOME/bloodquake/ao, else ~/.cache/bloodquake/ao,
+/// else ./ao_cache (engine cwd) when neither variable is usable.
+pub fn ao_cache_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("XDG_CACHE_HOME") {
+        .Some(v) => {
+            if v.len() > 0 {
+                if v.ends_with("/") {
+                    "${v}bloodquake/ao"
+                } else {
+                    "${v}/bloodquake/ao"
+                }
+            } else {
+                ao_home_cache_dir()
+            }
+        }
+        .None => ao_home_cache_dir(),
+    }
+}
+
+priv fn ao_home_cache_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("HOME") {
+        .Some(h) => {
+            if h.len() > 0 {
+                "${h}/.cache/bloodquake/ao"
+            } else {
+                "ao_cache"
+            }
+        }
+        .None => "ao_cache",
+    }
+}
+
+/// Full cache file path for `map_file` (e.g. "maps/e1m1.bsp" ->
+/// "<cache dir>/e1m1.ao").
+pub fn ao_cache_path(map_file: str) -> str needs { std.sys.Env } {
+    let p = ao_cache_dir()
+    p.push("/")
+    p.push(ao_map_key(map_file))
+    p.push(".ao")
+    p
+}
+
+priv fn ao_wr_u32(mut b: std.bytes.Bytes, v: u32) {
+    b.push_u32_le(v)
+}
+
+priv fn ao_rd_u32(data: [u8], at: u64) -> u32 {
+    data[at].to_u32()
+        | (data[at + 1].to_u32() << 8)
+        | (data[at + 2].to_u32() << 16)
+        | (data[at + 3].to_u32() << 24)
+}
+
+/// Encode an AO set for the cache: 40-byte header + per-face w*h bytes.
+pub fn ao_cache_encode(ao: [Vec<u8>], samples: u64, strength: f32, floor: f32, dist: f32, checksum: u32) -> Vec<u8> {
+    let texels: u64 = 0
+    for i in 0..ao.len() {
+        texels += ao[i].len()
+    }
+    let ph: u32 = 2166136261
+    for i in 0..ao.len() {
+        for k in 0..ao[i].len() {
+            ph = ao_fnv32_byte(ph, ao[i][k])
+        }
+    }
+    let b = std.bytes.Bytes.with_capacity(AO_CACHE_HEADER + texels)
+    for i in 0..4u64 {
+        b.push_byte(AO_CACHE_MAGIC[i])
+    }
+    ao_wr_u32(mut b, AO_VERSION)
+    ao_wr_u32(mut b, ao.len().to_u32())
+    ao_wr_u32(mut b, samples.to_u32())
+    ao_wr_u32(mut b, std.f32.to_bits(strength))
+    ao_wr_u32(mut b, std.f32.to_bits(floor))
+    ao_wr_u32(mut b, std.f32.to_bits(dist))
+    ao_wr_u32(mut b, checksum)
+    ao_wr_u32(mut b, ph)
+    ao_wr_u32(mut b, texels.to_u32())
+    for i in 0..ao.len() {
+        b.push_bytes(ao[i].view_of())
+    }
+    b.into_vec()
+}
+
+/// Decode + validate a cache file. Returns None on any mismatch: magic,
+/// version, face count, sample count / strength / floor / dist, layout
+/// checksum, texel total, length or payload checksum (truncated or corrupt).
+pub fn ao_cache_decode(data: [u8], lightmaps: [q1fs.FaceLightmap], checksum: u32, samples: u64, strength: f32, floor: f32, dist: f32) -> Option<Vec<Vec<u8>>> {
+    if data.len() < AO_CACHE_HEADER {
+        return .None
+    }
+    for i in 0..4u64 {
+        if data[i] != AO_CACHE_MAGIC[i] {
+            return .None
+        }
+    }
+    if ao_rd_u32(data, 4) != AO_VERSION {
+        return .None
+    }
+    let nfaces = ao_rd_u32(data, 8).to_u64()
+    if nfaces != lightmaps.len() {
+        return .None
+    }
+    if ao_rd_u32(data, 12).to_u64() != samples {
+        return .None
+    }
+    if ao_rd_u32(data, 16) != std.f32.to_bits(strength) {
+        return .None
+    }
+    if ao_rd_u32(data, 20) != std.f32.to_bits(floor) {
+        return .None
+    }
+    if ao_rd_u32(data, 24) != std.f32.to_bits(dist) {
+        return .None
+    }
+    if ao_rd_u32(data, 28) != checksum {
+        return .None
+    }
+    let payload_sum = ao_rd_u32(data, 32)
+    let texels = ao_rd_u32(data, 36).to_u64()
+    let expect: u64 = 0
+    for i in 0..nfaces {
+        expect += lightmaps[i].width * lightmaps[i].height
+    }
+    if expect != texels {
+        return .None
+    }
+    if data.len() != AO_CACHE_HEADER + texels {
+        return .None
+    }
+    let h: u32 = 2166136261
+    for i in 0..texels {
+        h = ao_fnv32_byte(h, data[AO_CACHE_HEADER + i])
+    }
+    if h != payload_sum {
+        return .None
+    }
+    let out: Vec<Vec<u8>> = Vec.with_capacity(nfaces)
+    let off: u64 = AO_CACHE_HEADER
+    for i in 0..nfaces {
+        let n = lightmaps[i].width * lightmaps[i].height
+        let v: Vec<u8> = Vec.with_capacity(n)
+        for k in 0..n {
+            v.push(data[off + k])
+        }
+        off += n
+        out.push(v)
+    }
+    .Some(out)
+}
+
+/// Store AO bytes on the packed faces of `lms` (faces[i] mirrors
+/// lightmaps[i]; a length mismatch leaves the face un-occluded).
+priv fn ao_store(mut lms: LightmapSet, ao: [Vec<u8>]) {
+    for i in 0..lms.faces.len() {
+        if i >= ao.len() {
+            break
+        }
+        let f = lms.faces[i]
+        let w = f.w.to_u64()
+        let h = f.h.to_u64()
+        if w > 0 && h > 0 && ao[i].len() == w * h {
+            lms.faces[i].ao = ao[i].clone()
+        }
+    }
+}
+
+/// Bake (or load from cache) AO for `lightmaps` and attach it to the packed
+/// `lms` faces before the first fill. `enabled = false` (`--no-ao`) leaves
+/// every face untouched and returns the off stats. Never fails: cache IO
+/// errors just recompute.
+pub fn ao_apply(mut lms: LightmapSet, bsp: q1fs.Bsp, lightmaps: [q1fs.FaceLightmap], map_file: str, enabled: bool) -> AoStats needs { std.sys.Fs, std.sys.Env } {
+    if !enabled {
+        return AoStats {}
+    }
+    let stats = AoStats { enabled: true, samples: AO_SAMPLES, strength: AO_STRENGTH }
+    let checksum = ao_layout_checksum(map_file, lightmaps)
+    let path = ao_cache_path(map_file)
+    let t0 = std.perf.now_ns()
+    let cached_bytes: Option<Vec<u8>> = try {
+        if std.sys.Fs.exists(path) ?? false {
+            .Some(std.sys.Fs.read(path)?)
+        } else {
+            .None
+        }
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let cached_ao: Option<Vec<Vec<u8>>> = match cached_bytes {
+        .Some(raw) => ao_cache_decode(raw.view_of(), lightmaps, checksum, AO_SAMPLES, AO_STRENGTH, AO_FLOOR, AO_DIST),
+        .None => .None,
+    }
+    match cached_ao {
+        .Some(ao) => {
+            ao_store(mut lms, ao.view_of())
+            let st = ao_stats_of(ao.view_of())
+            stats.cached = true
+            stats.faces = st.0
+            stats.luxels = st.1
+            stats.min_factor = st.2
+            stats.mean_factor = st.3
+            let dt = std.perf.now_ns() - t0
+            stats.ms = (dt.to_f64() * 0.000001).to_f32()
+            stats
+        }
+        .None => {
+            let t1 = std.perf.now_ns()
+            let (ao, luxels, minf, meanf) = ao_compute(bsp, lightmaps)
+            let t2 = std.perf.now_ns()
+            let data = ao_cache_encode(ao.view_of(), AO_SAMPLES, AO_STRENGTH, AO_FLOOR, AO_DIST, checksum)
+            let dir = ao_cache_dir()
+            let wrote = try {
+                std.sys.Fs.make_dir_all(dir)?
+                std.sys.Fs.write(path, data)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            ao_store(mut lms, ao.view_of())
+            let st = ao_stats_of(ao.view_of())
+            stats.cached = false
+            stats.wrote = wrote
+            stats.write_failed = !wrote
+            stats.faces = st.0
+            stats.luxels = luxels
+            stats.min_factor = minf
+            stats.mean_factor = meanf
+            stats.ms = ((t2 - t1).to_f64() * 0.000001).to_f32()
+            stats
+        }
+    }
+}
+
+//=============================================================================
+// Tests (pure: no GL, no fs services)
+//=============================================================================
+
+// Synthetic BSP room builder for the corner-occlusion test: interior
+// [0,256] x [0,256] x [0,256], hull 0 chains the 6 wall planes (front =
+// inside), hull 1 clipnodes are not used by point traces.
+@derive(Copy) priv struct AotPlane {
+    nx: f32
+    ny: f32
+    nz: f32
+    dist: f32
+    ptype: u8
+}
+
+@derive(Copy) priv struct AotNode {
+    planenum: u32
+    c0: i16
+    c1: i16
+}
+
+@derive(Copy) priv struct AotLeaf {
+    contents: i32
+    visofs: i32
+}
+
+@derive(Copy) priv struct AotModel {
+    mins: [f32; 3]
+    maxs: [f32; 3]
+    origin: [f32; 3]
+    head: [i32; 4]
+    visleafs: i32
+    firstface: i32
+    numfaces: i32
+}
+
+priv fn aot_f32(mut b: std.bytes.Bytes, v: f32) {
+    b.push_u32_le(std.f32.to_bits(v))
+}
+
+priv fn aot_i16(mut b: std.bytes.Bytes, v: i16) {
+    b.push_u16_le(v.to_u16())
+}
+
+priv fn aot_room_bsp() -> Vec<u8> {
+    let planes: Vec<AotPlane> = [
+        AotPlane { nx: 1.0, ny: 0.0, nz: 0.0, dist: 0.0, ptype: q1fs.PLANE_X },
+        AotPlane { nx: -1.0, ny: 0.0, nz: 0.0, dist: -256.0, ptype: q1fs.PLANE_ANYX },
+        AotPlane { nx: 0.0, ny: 1.0, nz: 0.0, dist: 0.0, ptype: q1fs.PLANE_Y },
+        AotPlane { nx: 0.0, ny: -1.0, nz: 0.0, dist: -256.0, ptype: q1fs.PLANE_ANYY },
+        AotPlane { nx: 0.0, ny: 0.0, nz: 1.0, dist: 0.0, ptype: q1fs.PLANE_Z },
+        AotPlane { nx: 0.0, ny: 0.0, nz: -1.0, dist: -256.0, ptype: q1fs.PLANE_ANYZ },
+    ]
+    // front child continues; back child = leaf 0 (solid, code -1); last front
+    // = leaf 1 (empty, code -2).
+    let nodes: Vec<AotNode> = [
+        AotNode { planenum: 0, c0: 1, c1: -1 },
+        AotNode { planenum: 1, c0: 2, c1: -1 },
+        AotNode { planenum: 2, c0: 3, c1: -1 },
+        AotNode { planenum: 3, c0: 4, c1: -1 },
+        AotNode { planenum: 4, c0: 5, c1: -1 },
+        AotNode { planenum: 5, c0: -2, c1: -1 },
+    ]
+    let clipnodes: Vec<AotNode> = [
+        AotNode { planenum: 0, c0: 1, c1: -2 },
+        AotNode { planenum: 1, c0: 2, c1: -2 },
+        AotNode { planenum: 2, c0: 3, c1: -2 },
+        AotNode { planenum: 3, c0: 4, c1: -2 },
+        AotNode { planenum: 4, c0: 5, c1: -2 },
+        AotNode { planenum: 5, c0: -1, c1: -2 },
+    ]
+    let leafs: Vec<AotLeaf> = [
+        AotLeaf { contents: q1fs.CONTENTS_SOLID, visofs: -1 },
+        AotLeaf { contents: q1fs.CONTENTS_EMPTY, visofs: -1 },
+    ]
+    let models: Vec<AotModel> = [AotModel {
+        mins: [0.0, 0.0, 0.0]
+        maxs: [256.0, 256.0, 256.0]
+        origin: [0.0, 0.0, 0.0]
+        head: [0, 0, 0, 0]
+        visleafs: 1
+        firstface: 0
+        numfaces: 0
+    }]
+
+    let b = std.bytes.Bytes.new()
+    for _ in 0..q1fs.BSP_HEADER_SIZE {
+        b.push_byte(0)
+    }
+    let offs: [u32; 15] = [0; 15]
+    let lens: [u32; 15] = [0; 15]
+    offs[q1fs.LUMP_PLANES] = b.len().to_u32()
+    for p in planes {
+        aot_f32(mut b, p.nx)
+        aot_f32(mut b, p.ny)
+        aot_f32(mut b, p.nz)
+        aot_f32(mut b, p.dist)
+        b.push_u32_le(p.ptype.to_u32())
+    }
+    lens[q1fs.LUMP_PLANES] = (b.len() - offs[q1fs.LUMP_PLANES].to_u64()).to_u32()
+    offs[q1fs.LUMP_NODES] = b.len().to_u32()
+    for n in nodes {
+        b.push_u32_le(n.planenum)
+        aot_i16(mut b, n.c0)
+        aot_i16(mut b, n.c1)
+        for _ in 0..6u64 {
+            aot_i16(mut b, 0)
+        }
+        b.push_u16_le(0)
+        b.push_u16_le(0)
+    }
+    lens[q1fs.LUMP_NODES] = (b.len() - offs[q1fs.LUMP_NODES].to_u64()).to_u32()
+    offs[q1fs.LUMP_CLIPNODES] = b.len().to_u32()
+    for n in clipnodes {
+        b.push_u32_le(n.planenum)
+        aot_i16(mut b, n.c0)
+        aot_i16(mut b, n.c1)
+    }
+    lens[q1fs.LUMP_CLIPNODES] = (b.len() - offs[q1fs.LUMP_CLIPNODES].to_u64()).to_u32()
+    offs[q1fs.LUMP_LEAFS] = b.len().to_u32()
+    for l in leafs {
+        b.push_u32_le(l.contents.to_u32())
+        b.push_u32_le(l.visofs.to_u32())
+        for _ in 0..6u64 {
+            aot_i16(mut b, 0)
+        }
+        b.push_u16_le(0)
+        b.push_u16_le(0)
+        b.push_bytes([0, 0, 0, 0])
+    }
+    lens[q1fs.LUMP_LEAFS] = (b.len() - offs[q1fs.LUMP_LEAFS].to_u64()).to_u32()
+    offs[q1fs.LUMP_MODELS] = b.len().to_u32()
+    for m in models {
+        for i in 0..3u64 {
+            aot_f32(mut b, m.mins[i])
+        }
+        for i in 0..3u64 {
+            aot_f32(mut b, m.maxs[i])
+        }
+        for i in 0..3u64 {
+            aot_f32(mut b, m.origin[i])
+        }
+        for i in 0..4u64 {
+            b.push_u32_le(m.head[i].to_u32())
+        }
+        b.push_u32_le(m.visleafs.to_u32())
+        b.push_u32_le(m.firstface.to_u32())
+        b.push_u32_le(m.numfaces.to_u32())
+    }
+    lens[q1fs.LUMP_MODELS] = (b.len() - offs[q1fs.LUMP_MODELS].to_u64()).to_u32()
+    b.put_u32_le(0, q1fs.BSPVERSION.to_u32())
+    for i in 0..q1fs.HEADER_LUMPS {
+        b.put_u32_le(4 + i * 8, offs[i])
+        b.put_u32_le(8 + i * 8, lens[i])
+    }
+    b.into_vec()
+}
+
+test "ao_hemisphere_pattern" {
+    // N=12: all directions unit length, z >= 0 (hemisphere), cosine-weighted
+    // (mean z = 2/3), golden-angle spread with no duplicates.
+    let n: u64 = 12
+    let sumz: f32 = 0.0
+    let sumx: f32 = 0.0
+    let sumy: f32 = 0.0
+    for i in 0..n {
+        let d = ao_hemi_dir(i, n)
+        let len = std.f32.sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2])
+        assert len > 0.9999 && len < 1.0001
+        assert d[2] > 0.0
+        sumz += d[2]
+        sumx += d[0]
+        sumy += d[1]
+    }
+    let meanz = sumz / n.to_f32()
+    assert meanz > 0.62 && meanz < 0.72
+    // Balanced around the axis: the tangential sums stay near zero.
+    assert sumx > -0.5 && sumx < 0.5 && sumy > -0.5 && sumy < 0.5
+    // Some steep directions and some shallow ones (not a ring or a line).
+    let hi = ao_hemi_dir(0, n)
+    let lo = ao_hemi_dir(n - 1, n)
+    assert hi[2] > 0.95 && lo[2] < 0.35
+    // Rotation keeps the length and z; phase 0 is the identity.
+    let r0 = ao_rotate_z(hi, 0.0)
+    assert r0[0] > hi[0] - 1.0e-5 && r0[1] > hi[1] - 1.0e-5 && r0[2] == hi[2]
+    let r1 = ao_rotate_z(hi, 1.5707963)
+    let l1 = std.f32.sqrt(r1[0] * r1[0] + r1[1] * r1[1] + r1[2] * r1[2])
+    assert l1 > 0.9999 && l1 < 1.0001 && r1[2] == hi[2]
+    assert r1[0] > hi[1] - 1.0e-4 && r1[0] < hi[1] + 1.0e-4
+    // Hashed phases are deterministic, in [0, 2*pi), and vary per texel.
+    let p0 = ao_phase(3, 4, 5)
+    assert p0 == ao_phase(3, 4, 5)
+    assert p0 >= 0.0 && p0 < 6.2832
+    assert ao_phase(3, 5, 5) != p0
+    assert ao_phase(4, 4, 5) != p0
+    let d1 = ao_phase(1, 2, 3)
+    let d2 = ao_phase(11, 12, 13)
+    assert d1 != d2
+}
+
+test "ao_factor_monotone_and_clamp" {
+    // Open hemisphere -> 1.0.
+    let open = ao_factor(0, 12, AO_STRENGTH, AO_FLOOR)
+    assert open == 1.0
+    // Monotone decreasing with the blocked count, half blocked = 1 - s/2.
+    let prev: f32 = 1.0
+    for b in 1..13u64 {
+        let f = ao_factor(b, 12, AO_STRENGTH, AO_FLOOR)
+        assert f <= prev
+        assert f >= AO_FLOOR
+        assert f <= 1.0
+        prev = f
+    }
+    // 6 of 12 blocked: 1 - 0.85 * 0.5 = 0.575.
+    let half = ao_factor(6, 12, AO_STRENGTH, AO_FLOOR)
+    assert half > 0.574 && half < 0.576
+    // Fully blocked: 1 - 0.85 = 0.15 -> clamped to the floor 0.45 (not black).
+    let full = ao_factor(12, 12, AO_STRENGTH, AO_FLOOR)
+    assert full == AO_FLOOR && full == 0.45
+    // A quarter blocked stays bright: 1 - 0.85 * 0.25 = 0.7875.
+    let q = ao_factor(3, 12, AO_STRENGTH, AO_FLOOR)
+    assert q > 0.787 && q < 0.788
+    // Strength scales the darkening; zero samples -> 1.0.
+    assert ao_factor(12, 12, 0.5, 0.45) == 0.5
+    assert ao_factor(5, 0, AO_STRENGTH, AO_FLOOR) == 1.0
+    // Byte encoding: 1.0 -> 255, floor -> ~115, clamp at both ends.
+    assert ao_factor_byte(1.0) == 255
+    assert ao_factor_byte(AO_FLOOR) == 115
+    assert ao_factor_byte(0.0) == 0 && ao_factor_byte(-1.0) == 0
+    assert ao_factor_byte(2.0) == 255
+    assert ao_factor_byte(0.5) == 128
+    // Normal from the lightmap frame: +Z floor frame, -Z rotated frame, and a
+    // degenerate frame gives the zero vector (face skipped).
+    let nz = ao_face_normal([16.0, 0.0, 0.0], [0.0, 16.0, 0.0])
+    assert nz[0] == 0.0 && nz[1] == 0.0 && nz[2] == 1.0
+    let neg = ao_face_normal([16.0, 0.0, 0.0], [0.0, -16.0, 0.0])
+    assert neg[2] == -1.0
+    let zero = ao_face_normal([0.0, 0.0, 0.0], [0.0, 0.0, 0.0])
+    assert zero[0] == 0.0 && zero[1] == 0.0 && zero[2] == 0.0
+    // Tangent is unit and perpendicular to the normal.
+    let t = ao_tangent(nz)
+    assert t[0] * nz[0] + t[1] * nz[1] + t[2] * nz[2] > -1.0e-4
+    assert t[0] * nz[0] + t[1] * nz[1] + t[2] * nz[2] < 1.0e-4
+    let tl = std.f32.sqrt(t[0] * t[0] + t[1] * t[1] + t[2] * t[2])
+    assert tl > 0.9999 && tl < 1.0001
+}
+
+test "ao_cache_roundtrip" {
+    let lm0 = q1fs.FaceLightmap {
+        width: 2
+        height: 2
+        styles: [0, 255, 255, 255]
+        num_styles: 1
+        samples: []
+        origin: [16.0, 16.0, 0.0]
+        s_step: [16.0, 0.0, 0.0]
+        t_step: [0.0, 16.0, 0.0]
+    }
+    let lm1 = q1fs.FaceLightmap {
+        width: 3
+        height: 1
+        styles: [0, 1, 255, 255]
+        num_styles: 2
+        samples: []
+        origin: [-64.0, 0.0, 128.0]
+        s_step: [0.0, 16.0, 0.0]
+        t_step: [0.0, 0.0, -16.0]
+    }
+    let lms: Vec<q1fs.FaceLightmap> = [lm0.clone(), lm1]
+    let a0: Vec<u8> = [115, 180, 255, 200]
+    let a1: Vec<u8> = [255, 115, 128]
+    let ao: Vec<Vec<u8>> = [a0.clone(), a1.clone()]
+    let ck = ao_layout_checksum("maps/e1m1.bsp", lms.view_of())
+    let data = ao_cache_encode(ao.view_of(), AO_SAMPLES, AO_STRENGTH, AO_FLOOR, AO_DIST, ck)
+    assert data.len() == AO_CACHE_HEADER + 7
+    // Round trip: identical bytes.
+    let dec = ao_cache_decode(data.view_of(), lms.view_of(), ck, AO_SAMPLES, AO_STRENGTH, AO_FLOOR, AO_DIST)
+    match dec {
+        .Some(got) => {
+            assert got.len() == 2 && got[0].len() == 4 && got[1].len() == 3
+            for k in 0..4u64 {
+                assert got[0][k] == a0[k]
+            }
+            for k in 0..3u64 {
+                assert got[1][k] == a1[k]
+            }
+        }
+        .None => {
+            assert false
+        }
+    }
+    // Deterministic: encoding twice gives the same bytes; checksum stable.
+    let data2 = ao_cache_encode(ao.view_of(), AO_SAMPLES, AO_STRENGTH, AO_FLOOR, AO_DIST, ck)
+    assert data2.len() == data.len() && data2[40] == data[40] && data2[46] == data[46]
+    assert ao_layout_checksum("maps/e1m1.bsp", lms.view_of()) == ck
+    // Stale layout (different map name, different frame, extra face) -> reject.
+    assert ao_layout_checksum("maps/e1m2.bsp", lms.view_of()) != ck
+    let lm1m = q1fs.FaceLightmap {
+        width: 3
+        height: 1
+        styles: [0, 1, 255, 255]
+        num_styles: 2
+        samples: []
+        origin: [-64.0, 4.0, 128.0]
+        s_step: [0.0, 16.0, 0.0]
+        t_step: [0.0, 0.0, -16.0]
+    }
+    let lms_m: Vec<q1fs.FaceLightmap> = [lm0.clone(), lm1m]
+    let ck_m = ao_layout_checksum("maps/e1m1.bsp", lms_m.view_of())
+    assert ck_m != ck
+    assert ao_cache_decode(data.view_of(), lms_m.view_of(), ck_m, AO_SAMPLES, AO_STRENGTH, AO_FLOOR, AO_DIST).is_none()
+    assert ao_cache_decode(data.view_of(), lms.view_of(), ck_m, AO_SAMPLES, AO_STRENGTH, AO_FLOOR, AO_DIST).is_none()
+    // Wrong face count / lightmap dims -> reject.
+    let one: Vec<q1fs.FaceLightmap> = [lm0.clone()]
+    assert ao_cache_decode(data.view_of(), one.view_of(), ck, AO_SAMPLES, AO_STRENGTH, AO_FLOOR, AO_DIST).is_none()
+    // Different sampling parameters (tuned samples/strength/floor/dist) -> reject.
+    assert ao_cache_decode(data.view_of(), lms.view_of(), ck, 16, AO_STRENGTH, AO_FLOOR, AO_DIST).is_none()
+    assert ao_cache_decode(data.view_of(), lms.view_of(), ck, AO_SAMPLES, 0.5, AO_FLOOR, AO_DIST).is_none()
+    assert ao_cache_decode(data.view_of(), lms.view_of(), ck, AO_SAMPLES, AO_STRENGTH, 0.3, AO_DIST).is_none()
+    assert ao_cache_decode(data.view_of(), lms.view_of(), ck, AO_SAMPLES, AO_STRENGTH, AO_FLOOR, 64.0).is_none()
+    // Truncated files -> reject (header too short and one byte missing).
+    let short: Vec<u8> = []
+    assert ao_cache_decode(short.view_of(), lms.view_of(), ck, AO_SAMPLES, AO_STRENGTH, AO_FLOOR, AO_DIST).is_none()
+    let trunc = data.slice(0, data.len() - 1)
+    assert ao_cache_decode(trunc.view_of(), lms.view_of(), ck, AO_SAMPLES, AO_STRENGTH, AO_FLOOR, AO_DIST).is_none()
+    // Corrupt magic, version or payload byte -> reject.
+    let badmagic = data.clone()
+    badmagic[0] = 88
+    assert ao_cache_decode(badmagic.view_of(), lms.view_of(), ck, AO_SAMPLES, AO_STRENGTH, AO_FLOOR, AO_DIST).is_none()
+    let badver = data.clone()
+    badver[4] = 99
+    assert ao_cache_decode(badver.view_of(), lms.view_of(), ck, AO_SAMPLES, AO_STRENGTH, AO_FLOOR, AO_DIST).is_none()
+    let badpay = data.clone()
+    badpay[42] = badpay[42] ^ 1
+    assert ao_cache_decode(badpay.view_of(), lms.view_of(), ck, AO_SAMPLES, AO_STRENGTH, AO_FLOOR, AO_DIST).is_none()
+    // Map cache key: path stripped, .bsp removed, unsafe bytes replaced.
+    assert ao_map_key("maps/e1m1.bsp") == "e1m1"
+    assert ao_map_key("e1m2.BSP") == "e1m2"
+    assert ao_map_key("a b/c?d.bsp") == "c_d"
+    assert ao_map_key("") == "map"
+}
+
+test "ao_room_corner_vs_open_floor" {
+    // Synthetic room [0,256]^3: a 17x17 floor lightmap (texel 16 units) and a
+    // 17x17 ceiling lightmap. Corner texels (near two walls) must come out
+    // clearly darker than the open centre; the centre of a 256-unit room is
+    // farther than AO_DIST (96) from every wall, so it stays 1.0 exactly.
+    let bsp = q1fs.Bsp.parse(std.bytes.Bytes.from_vec(aot_room_bsp()))?
+    let floor = q1fs.FaceLightmap {
+        width: 17
+        height: 17
+        styles: [0, 255, 255, 255]
+        num_styles: 1
+        samples: []
+        origin: [8.0, 8.0, 0.0]
+        s_step: [16.0, 0.0, 0.0]
+        t_step: [0.0, 16.0, 0.0]
+    }
+    // Ceiling: frame cross(s,t) points -Z already, so the outward orientation
+    // probe is exercised too.
+    let ceil = q1fs.FaceLightmap {
+        width: 17
+        height: 17
+        styles: [0, 255, 255, 255]
+        num_styles: 1
+        samples: []
+        origin: [8.0, 8.0, 256.0]
+        s_step: [16.0, 0.0, 0.0]
+        t_step: [0.0, -16.0, 0.0]
+    }
+    let lms: Vec<q1fs.FaceLightmap> = [floor, ceil]
+    let (ao, luxels, minf, meanf) = ao_compute(bsp, lms.view_of())
+    assert ao.len() == 2 && ao[0].len() == 289 && ao[1].len() == 289 && luxels == 578
+    let f = ao[0]
+    // Open centre texel (8,8) = position (136,136,0), >= 120 units from walls.
+    let open = f[8 * 17 + 8]
+    assert open == 255
+    // Corner texel (0,0) = (8,8,0): close to two walls -> noticeably darker.
+    let corner = f[0]
+    assert corner < 230
+    // Edge texel (8,0) near the north wall is darker than open, lighter than
+    // the corner (one wall, not two).
+    let edge = f[0 * 17 + 8]
+    assert edge < 250 && edge > corner
+    // Minimum is bounded by the floor (0.45 -> byte 115) and never black.
+    assert minf >= 0.449 && minf < 0.95
+    assert meanf > 0.7 && meanf < 1.0
+    // Determinism: a second compute gives identical bytes.
+    let (ao2, lux2, min2, mean2) = ao_compute(bsp, lms.view_of())
+    assert lux2 == luxels && min2 == minf && mean2 == meanf
+    for k in 0..ao[0].len() {
+        assert ao2[0][k] == ao[0][k] && ao2[1][k] == ao[1][k]
+    }
+    // Stats helper agrees with the raw values.
+    let st = ao_stats_of(ao.view_of())
+    assert st.0 == 2 && st.1 == 578 && st.2 == minf && st.3 == meanf
+}
+
+test "ao_lightmap_multiply_and_dlight_add" {
+    // 2x2 single-style face: base intensity 100 with 'm' (264) -> 206.
+    let lm = q1fs.FaceLightmap {
+        width: 2
+        height: 2
+        styles: [0, 255, 255, 255]
+        num_styles: 1
+        samples: [100, 100, 100, 100]
+        origin: [0.0, 0.0, 0.0]
+        s_step: [16.0, 0.0, 0.0]
+        t_step: [0.0, 16.0, 0.0]
+    }
+    let lms: Vec<q1fs.FaceLightmap> = [lm]
+    let set = lm_build_set(lms.view_of())
+    let size = set.size
+    // No AO -> plain 206 texels (pre-R18).
+    set.fill()
+    let p = (1 * size + 1) * 3
+    assert set.atlases[0].pixels[p] == 206
+    // Attach AO factors (115/255 = 0.451, 255 = 1.0, 180 = 0.706, 230 = 0.902).
+    let ao: Vec<u8> = [115, 255, 180, 230]
+    set.faces[0].ao = ao
+    set.fill()
+    // Row-major texels at atlas (1,1),(2,1),(1,2),(2,2): base * ao / 255 rounded.
+    assert set.atlases[0].pixels[(1 * size + 1) * 3] == 93
+    assert set.atlases[0].pixels[(1 * size + 2) * 3] == 206
+    assert set.atlases[0].pixels[(2 * size + 1) * 3] == 145
+    assert set.atlases[0].pixels[(2 * size + 2) * 3] == 186
+    // Gutter replicates the AO-multiplied edge texel too.
+    assert set.atlases[0].pixels[0] == 93
+    // A lightstyle rebuild (fill after the style value changes) re-applies AO:
+    // 'z' (550): base 100*550>>7 = 429 -> 255; AO texels 255*ao/255 = ao.
+    set.styles.values[0] = 550
+    set.fill()
+    assert set.atlases[0].pixels[(1 * size + 1) * 3] == 115
+    assert set.atlases[0].pixels[(1 * size + 2) * 3] == 255
+    assert set.atlases[0].pixels[(2 * size + 1) * 3] == 180
+    assert set.atlases[0].pixels[(2 * size + 2) * 3] == 230
+    set.styles.values[0] = 264
+
+    // Dlight add on top must NOT be multiplied by AO. Dark face (raw 0),
+    // AO 115 (0.451): a dlight at the texel adds (radius-dist)*2*colour,
+    // capped per channel at DL_TEXEL_MAX 120 -> (120, 100, 50), not *0.451.
+    let lm0 = q1fs.FaceLightmap {
+        width: 1
+        height: 1
+        styles: [0, 255, 255, 255]
+        num_styles: 1
+        samples: [0]
+        origin: [0.0, 0.0, 0.0]
+        s_step: [16.0, 0.0, 0.0]
+        t_step: [0.0, 16.0, 0.0]
+    }
+    let lms0: Vec<q1fs.FaceLightmap> = [lm0]
+    let set0 = lm_build_set(lms0.view_of())
+    let ao0: Vec<u8> = [115]
+    set0.faces[0].ao = ao0
+    let d = DlightState.new()
+    dl_spawn(mut d, 0.0, 0, [0.0, 0.0, 0.0], [1.0, 0.5, 0.25], 100.0, 10.0, 0.0, 0.0)
+    dl_advance(mut d, 0.0, 0.016)
+    set0.fill_lit(d, 0.0, OcclCache.new())
+    let t0 = ((1 * set0.size) + 1) * 3
+    assert set0.atlases[0].pixels[t0] == 120
+    assert set0.atlases[0].pixels[t0 + 1] == 100
+    assert set0.atlases[0].pixels[t0 + 2] == 50
+}

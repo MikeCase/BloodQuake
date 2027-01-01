@@ -174,6 +174,8 @@ pub struct Scene {
     pub sprites: Vec<SpriteBillboard>
     pub texture_ids: Vec<u32>
     pub spawn: Spawn
+    /// R18 baked world AO summary (faces/luxels/min/mean, cache hit/ms).
+    pub ao: AoStats
 }
 
 /// Reporting counters collected while loading.
@@ -1352,7 +1354,7 @@ pub fn draw_sprites(camera: Camera, sprites: [SpriteBillboard]) needs { Gl } {
 /// `with_entities` also places the static BSP entity lists (alias MDL batches,
 /// sprite billboards, `*N` brush instances) through an engine-side ModelStore;
 /// play mode passes false and lets the game snapshot place dynamic entities.
-priv fn load_map_geometry(target: str, map_file: str, with_entities: bool) -> (Scene, WorldStats, q1fs.Palette, q1fs.Bsp) needs { std.sys.Fs, Gl, std.sys.Stdio } fails { q1fs.FsError, q1fs.HunkError, q1fs.BspError, q1fs.PaletteError, std.sys.IoError, SceneError } {
+priv fn load_map_geometry(target: str, map_file: str, with_entities: bool, with_ao: bool) -> (Scene, WorldStats, q1fs.Palette, q1fs.Bsp) needs { std.sys.Fs, Gl, std.sys.Stdio, std.sys.Env } fails { q1fs.FsError, q1fs.HunkError, q1fs.BspError, q1fs.PaletteError, std.sys.IoError, SceneError } {
     let fs = q1fs.Fs.new(4 * 1024 * 1024)
     let packs = load_packs(mut fs, target)?
     if packs == 0 {
@@ -1386,6 +1388,11 @@ priv fn load_map_geometry(target: str, map_file: str, with_entities: bool) -> (S
     // the default lightstyle value (264 = normal 'm' light) and upload the
     // GL_LUMINANCE atlas textures.
     let lms = lm_build_set(world.lightmaps.view_of())
+    // R18: baked world AO (hemisphere traces against the world hull, cached
+    // per map in ~/.cache/bloodquake/ao). Applied before the first fill so
+    // the initial atlas already carries the AO multiply; `fill`/`update_lit`
+    // re-apply it on every lightstyle rebuild (LmFace.ao).
+    let ao_stats = ao_apply(mut lms, bsp, world.lightmaps.view_of(), map_file, with_ao)
     lms.fill()
     lms.upload()
     for ai in 0..lms.atlases.len() {
@@ -1514,6 +1521,7 @@ priv fn load_map_geometry(target: str, map_file: str, with_entities: bool) -> (S
         sprites: loader.sprites
         texture_ids: loader.texture_ids
         spawn
+        ao: ao_stats
     }
     // R13: static lit meshes into VBOs (world + brush submodels). The world
     // batches (submodel 0, world coordinates) also get bounding spheres for
@@ -1526,8 +1534,8 @@ priv fn load_map_geometry(target: str, map_file: str, with_entities: bool) -> (S
 }
 
 /// Load the map for free-fly world mode: geometry + static BSP entity models.
-pub fn load_world_scene(target: str, map_file: str) -> (Scene, WorldStats) needs { std.sys.Fs, Gl, std.sys.Stdio } fails { q1fs.FsError, q1fs.HunkError, q1fs.BspError, q1fs.PaletteError, std.sys.IoError, SceneError } {
-    let loaded = load_map_geometry(target, map_file, true)?
+pub fn load_world_scene(target: str, map_file: str, with_ao: bool) -> (Scene, WorldStats) needs { std.sys.Fs, Gl, std.sys.Stdio, std.sys.Env } fails { q1fs.FsError, q1fs.HunkError, q1fs.BspError, q1fs.PaletteError, std.sys.IoError, SceneError } {
+    let loaded = load_map_geometry(target, map_file, true, with_ao)?
     (loaded.0, loaded.1)
 }
 
@@ -1536,8 +1544,8 @@ pub fn load_world_scene(target: str, map_file: str) -> (Scene, WorldStats) needs
 /// static BSP entities: the game snapshot places every dynamic entity.
 /// Play mode keeps the parsed BSP too: `q1fs.light_point` needs it to sample
 /// the lightmap under entity origins (`lighting.blood`).
-pub fn load_play_geometry(target: str, map_file: str) -> (Scene, WorldStats, q1fs.Palette, q1fs.Bsp) needs { std.sys.Fs, Gl, std.sys.Stdio } fails { q1fs.FsError, q1fs.HunkError, q1fs.BspError, q1fs.PaletteError, std.sys.IoError, SceneError } {
-    let loaded = load_map_geometry(target, map_file, false)?
+pub fn load_play_geometry(target: str, map_file: str, with_ao: bool) -> (Scene, WorldStats, q1fs.Palette, q1fs.Bsp) needs { std.sys.Fs, Gl, std.sys.Stdio, std.sys.Env } fails { q1fs.FsError, q1fs.HunkError, q1fs.BspError, q1fs.PaletteError, std.sys.IoError, SceneError } {
+    let loaded = load_map_geometry(target, map_file, false, with_ao)?
     (loaded.0, loaded.1, loaded.2, loaded.3)
 }
 

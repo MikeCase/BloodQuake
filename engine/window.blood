@@ -136,6 +136,7 @@ pub const DEFAULT_FRAMES: u64 = 0
 /// Usage text printed for `--help` or a missing id1 target.
 pub const USAGE: str = "usage: bqengine <id1-dir|pak> [--map e1m1] [--frames N] [--novsync] [--fullscreen] [--play-input \"walk=N,jump=N,fire=N\"]\n       bqengine <id1-dir|pak> --freefly [--map e1m1] [--spawn x,y,z,yaw[,pitch]] [--frames N] [--novsync] [--fullscreen]\n       bqengine [--demo-3d | --demo-triangle] [--frames N] [--novsync] [--fullscreen] [--demo-grid N]\n  <id1-dir|pak> plays Quake (QuakeC game + player) by default\n  --freefly    noclip world viewer instead of playing (no weapons, no game logic)\n  --play       explicit form of the default playable mode\n  --width W --height H  window size and exclusive-fullscreen resolution (320..7680; default\n               1024x768, or bloodquake.cfg width=/height=)\n  --window-mode MODE  windowed | borderless | exclusive; \"fullscreen\" is an alias for borderless\n               (borderless = fullscreen desktop at the monitor's native resolution;\n               exclusive = real fullscreen at the closest display mode to WxH)\n  --fullscreen start in borderless fullscreen desktop (same as --window-mode borderless;\n               F11 or Alt+Enter toggles windowed <-> borderless, resizable window)\n  --play-look \"pitch,yaw\"  start play looking at these Quake view angles (degrees, pitch negative = up)\n  --spawn x,y,z,yaw[,pitch]  free-fly start pose; optional 5th value = camera pitch in degrees\n               (positive = look up, -30 = look down 30; default 0)\n  --main-menu  start at the main menu even with --frames/--play-input (New Game -> skill)\n  --mute       disable audio (events are not processed)\n  --changelevel-to MAP --changelevel-after N  debug: changelevel to MAP at frame N\n  --window-pos x,y  place the window at desktop pixel x,y right after creation (e.g. 3840,0 for a\n               second monitor; fullscreen then lands on that monitor too)\n  --console-cmd \"cmd1,cmd2\"  debug: run console commands one per frame from frame 2 (play mode)\n  --listen [PORT]  networking STUB: request a Quake listen server (default port 26000); prints a\n               notice and exits 1 — netplay is not implemented in this build\n  --connect HOST[:PORT]  networking STUB: request a client connection (default port 26000);\n               prints a notice and exits 1\n  --net-status print the networking stub status line and exit 0\n  --debug-overlay  start with the F3 debug overlay on (compact page; F3 cycles compact/full/off)\n  --debug-powerups \"god,biosuit,quad,invuln,invis\"  debug: force snapshot powerup flags on\n               (tint + HUD labels) for screenshots; names not listed stay as the game set them\n  --debug-dlight [DIST]  debug: keep a blue dlight (0.25,0.55,1.0) radius 260 DIST units ahead\n               of the view (default 150)\n  --no-flashblend  disable the additive dlight halo quads (gl_flashblend 0; lightmap dlight adds only)
   --no-dlight-occl  debug: dlights ignore world shadows (distance falloff only, pre-R12 look)
+  --no-ao      disable baked world ambient occlusion (lightmap AO multiply; default on, --ao = on)
   --no-shader-liquid  debug: use the fixed-function vertex-warp liquid (turb) path instead of
                the GLSL fragment-shader liquid
   --freeze-styles  debug: pin lightstyles to 'm' (no 10 Hz flicker) for deterministic A/B shots
@@ -232,6 +233,9 @@ pub struct Options {
     /// `--no-dlight-occl`: debug/diagnostic — skip the dlight shadow pass
     /// (occlusion.blood): dlights fall off by distance only (pre-R12 look).
     pub no_dlight_occl: bool = false
+    /// `--no-ao`: disable baked world ambient occlusion (R18). Default on;
+    /// `--ao` is the explicit form. Off = lightmaps exactly as before R18.
+    pub no_ao: bool = false
     /// `--no-shader-liquid`: debug/diagnostic — force the fixed-function
     /// vertex-warp liquid path (the R13 subdivided UV rewrite) instead of the
     /// GLSL fragment-shader liquid (R15).
@@ -409,6 +413,12 @@ pub fn parse_options(args: [str]) -> Options {
             i += 1
         } else if a == "--no-dlight-occl" {
             opts.no_dlight_occl = true
+            i += 1
+        } else if a == "--no-ao" {
+            opts.no_ao = true
+            i += 1
+        } else if a == "--ao" {
+            opts.no_ao = false
             i += 1
         } else if a == "--no-shader-liquid" {
             opts.no_shader_liquid = true
@@ -974,6 +984,7 @@ priv fn build_demo_scene(grid: u64) -> Scene needs { Gl } {
         sprites: Vec.new<SpriteBillboard>()
         texture_ids
         spawn: Spawn { x: 0.0, y: 0.0, z: 32.0, yaw: std.f32.PI, pitch: -0.10 }
+        ao: AoStats {}
     }
 }
 
@@ -1158,6 +1169,10 @@ priv fn run_3d_loop(window: SdlWindow, opts: Options, win_w: i32, win_h: i32, mu
     // clock) vs wall seconds: equal to within one frame at any fps.
     let fly_wall_s = (std.perf.now_ns() - start_ns).to_f32() * 1.0e-9
     out.push_str("freefly: realtime_s=${fmt2(realtime)} wall_s=${fmt2(fly_wall_s)} frames=$presented\n")
+    if scene.ao.enabled {
+        out.push_str(ao_summary_line(scene.ao))
+        out.push_byte('\n')
+    }
     LoopStats {
         presented
         elapsed_ms: Sdl.get_ticks64() - start_ms
@@ -1288,7 +1303,7 @@ priv fn run() -> u8 needs { Sdl, Gl, std.sys.Fs, std.sys.Stdio, std.sys.Env, std
             return 1
         }
         let map_file = normalize_map(opts.map)
-        let (scene, wstats) = load_world_scene(opts.target, map_file)?
+        let (scene, wstats) = load_world_scene(opts.target, map_file, !opts.no_ao)?
         if opts.spawn.len() > 0 {
             match parse_spawn_override(opts.spawn) {
                 .Some(ov) => {
@@ -1300,6 +1315,8 @@ priv fn run() -> u8 needs { Sdl, Gl, std.sys.Fs, std.sys.Stdio, std.sys.Env, std
             }
         }
         append_world_stats(mut out, wstats, map_file)
+        out.push_str(ao_baked_line(scene.ao))
+        out.push_byte('\n')
         append_spawn(mut out, scene.spawn)
         run_3d_loop(window, opts, win_w, win_h, mut out, mut scene)
     } else if opts.mode is .Play {
@@ -1450,6 +1467,12 @@ test "options_args" {
     assert parse_options(f11o.view_of()).no_dlight_occl && !parse_options([]).no_dlight_occl
     let f11l: Vec<str> = ["id1", "--no-shader-liquid"]
     assert parse_options(f11l.view_of()).no_shader_liquid && !parse_options([]).no_shader_liquid
+    // R18: baked AO is on by default; --no-ao turns it off, --ao forces it on.
+    assert !parse_options([]).no_ao
+    let f_ao0: Vec<str> = ["id1", "--no-ao"]
+    assert parse_options(f_ao0.view_of()).no_ao
+    let f_ao1: Vec<str> = ["id1", "--no-ao", "--ao"]
+    assert !parse_options(f_ao1.view_of()).no_ao
     // R13: --fixed-dt MS (frame-deterministic runs for A/B screenshots).
     let f_odt: Vec<str> = ["id1", "--fixed-dt", "16.6667"]
     let odt = parse_options(f_odt.view_of())

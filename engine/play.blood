@@ -1459,14 +1459,14 @@ priv fn run_text(mut console: Console, mut cf: CmdFlags, mut settings: Settings,
     }
 }
 
-pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> LoopStats needs { Sdl, Gl, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { q1fs.FsError, q1fs.HunkError, q1fs.BspError, q1fs.PaletteError, q1fs.WadError, q1qc.ProgsError, q1qc.VmError, std.sys.IoError, bqgame.FieldsError, bqgame.LoadError, SceneError } {
+pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> LoopStats needs { Sdl, Gl, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } fails { q1fs.FsError, q1fs.HunkError, q1fs.BspError, q1fs.PaletteError, q1fs.WadError, q1qc.ProgsError, q1qc.VmError, std.sys.IoError, bqgame.FieldsError, bqgame.LoadError, SceneError } {
     let level = bqgame.level_name_for(opts.map)
     let map_file = bqgame.map_file_for(level)
     out.push_str("play: loading map $level ($map_file)\n")
     // R13 load-time split: engine geometry (BSP + world build + lightmap
     // atlas + textures + VBOs) vs game boot (QuakeC loadgame).
     let t_load0 = std.perf.now_ns()
-    let geom = load_play_geometry(opts.target, map_file)?
+    let geom = load_play_geometry(opts.target, map_file, !opts.no_ao)?
     let t_load1 = std.perf.now_ns()
     let scene = geom.0
     let wstats = geom.1
@@ -1598,6 +1598,8 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
         out.push_str("turb batch ${ti}: ${liquid_kind_text(scene.turb[ti].liquid)} fast_verts=${scene.turb[ti].fast_verts} centroid=${bcx} ${bcy} ${bcz}\n")
     }
     out.push_str("lightmaps: faces=${wstats.lightmap_faces} atlases=${wstats.lightmap_atlases} texels=${wstats.lightmap_texels}\n")
+    out.push_str(ao_baked_line(scene.ao))
+    out.push_byte('\n')
     out.push_str("play: level=$level game_models=${game.srv.models.count()} game_models_version=${game.srv.models.version()} faulted=${faulted_text(game.srv.faulted)}\n")
     out.push_str("snapshot: entities=${snap.entities.len()} brush=$start_brush bsp=$start_bsp alias=$start_alias sprite=$start_sprite placeholder=$start_ph\n")
     append_viewmodel_line(mut out, game.srv.models, snap.viewmodel)
@@ -2481,7 +2483,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
                         for ti in 0..scene.texture_ids.len() {
                             delete_texture(scene.texture_ids[ti])
                         }
-                        let geom2 = load_play_geometry(opts.target, next_file)?
+                        let geom2 = load_play_geometry(opts.target, next_file, !opts.no_ao)?
                         scene = geom2.0
                         bsp = geom2.3
                         anim.reset()
@@ -2510,6 +2512,8 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
                         view_prev = snap.view
                         view_cur = snap.view
                         out.push_str("play: changelevel -> $next_level (carried parms: ${parms_summary(parms)})\n")
+                        out.push_str(ao_baked_line(scene.ao))
+                        out.push_byte('\n')
                     }
                     .None => {}
                 }
@@ -2881,6 +2885,8 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
     let lm_full_us = if lm.full_rebuilds > 0 { (lm.fill_ns / 1000 / lm.full_rebuilds).to_f32() } else { 0.0 }
     let lm_up_us = if lm.full_rebuilds > 0 { (lm.upload_ns / 1000 / lm.full_rebuilds).to_f32() } else { 0.0 }
     out.push_str("lightmap update: avg_us=${fmt0(lm_avg.to_f32())} max_us=${fmt0(lm_update_us_max.to_f32())} frames=$lm_update_frames full_rebuilds=${lm.full_rebuilds} fill_us=${fmt0(lm_full_us)} upload_us=${fmt0(lm_up_us)}\n")
+    out.push_str(ao_summary_line(scene.ao))
+    out.push_byte('\n')
     out.push_str("perf: fps=${fmt1(perf.fps)} frame_ms=${fmt2(perf.frame_ms)} game_us=${fmt0(perf.step_us)} snap_us=${fmt0(perf.snap_us)} draw_us=${fmt0(perf.draw_us)} swap_us=${fmt0(perf.swap_us)} other_us=${fmt0(perf.other_us)}\n")
     // R16 fixed-tick simulation: game seconds simulated (steps * 10 ms) vs wall
     // seconds since the loop started. Without a pause the two agree to within

@@ -39,7 +39,7 @@ and the QuakeC VM doesn't know anything about Quake.
 | `game/` (`bqgame`) | Server: entity spawn from BSP entities, `SV_ClientThink`/`SV_Physics`, touch/think/pusher/toss/step, entity AABB clipping + hitscan/damage, movers, save/load, changelevel parms, snapshot, console commands |
 | `engine/` (`bqengine`) | SDL2 + OpenGL binary: input, world/brush/alias/sprite/viewmodel renderer, per-pixel lightmaps + 64 lightstyles, dlights + occlusion + flashblend, anisotropic filtering, fixed-function GL + a GLSL 1.20 liquid shader, HUD, messages, menus, console, debug overlay, F12 screenshots, audio mixer |
 
-About 46k lines of Blood including tests, 250 tests, `blood check` and `blood lint` clean.
+About 46k lines of Blood including tests, 255 tests, `blood check` and `blood lint` clean.
 
 ## Build and run
 
@@ -77,7 +77,7 @@ invert and VSync go in `bloodquake.cfg` or on the command line (`--fullscreen`, 
 
 There are flags for scripted checks and debugging: `--play-input "walk=N,jump=N,fire=N,strafe=N"`,
 `--console-cmd "..."`, `--screenshot-at N`, `--fx-demo`, `--debug-dlight`, `--debug-flashes`,
-`--debug-powerups`, `--mute`, `--no-flashblend`, `--freefly`, `--map e1mN`. `--help` lists the rest.
+`--debug-powerups`, `--mute`, `--no-flashblend`, `--no-ao`, `--freefly`, `--map e1mN`. `--help` lists the rest.
 `--freefly` is the old noclip world viewer.
 
 ### Windows (experimental)
@@ -126,7 +126,10 @@ The goal is to behave like id's GPL engine, not to reinvent it.
   clipping so hitscan, melee and monster damage actually land, world+brush hull traces.
 - Game state: weapons/ammo/armor/items, pickups, powerup timers, and `SetChangeParms` inventory
   carry across `changelevel` (e1m1→e1m2 checked with identical items/ammo/health/armor).
-- Rendering: per-pixel lightmaps (4,563 faces on e1m1, RGB atlas, multitexture), 64 animated
+- Rendering: per-pixel lightmaps (4,563 faces on e1m1, RGB atlas, multitexture), baked world
+  ambient occlusion (hemisphere-traced per-luxel factor stored on each face, multiplied into the
+  base lightmap on every lightstyle rebuild, cached per map in `~/.cache/bloodquake/ao/`; on by
+  default, `--no-ao` turns it off), 64 animated
   lightstyles (`R_AnimateLight`/`R_BuildLightMap`), mipmapped linearly filtered textures with
   anisotropic filtering where the GL extension exists (up to 8×), GLQuake's two-layer scrolling
   sky, shader turbulent liquids (GLSL 1.20 on the original un-subdivided turb triangles: per-pixel

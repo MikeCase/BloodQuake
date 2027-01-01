@@ -132,6 +132,9 @@ pub struct LmFace {
     pub s_step: [f32; 3]
     pub t_step: [f32; 3]
     pub lit: bool
+    /// Baked AO factor per texel (w*h bytes, 255 = 1.0), from ao.blood.
+    /// Empty = no AO on this face (pre-R18 look / --no-ao).
+    pub ao: Vec<u8>
 }
 
 /// One RGB atlas: GL texture id (0 until uploaded) + `size*size*3` bytes.
@@ -300,6 +303,7 @@ pub fn lm_build_set_sized(lightmaps: [q1fs.FaceLightmap], atlas_size: u64) -> Li
                 s_step: lm.s_step
                 t_step: lm.t_step
                 lit: false
+                ao: []
             })
             continue
         }
@@ -331,6 +335,7 @@ pub fn lm_build_set_sized(lightmaps: [q1fs.FaceLightmap], atlas_size: u64) -> Li
             s_step: lm.s_step
             t_step: lm.t_step
             lit: false
+            ao: []
         })
         cx += bw
         if bh > row_h {
@@ -477,6 +482,9 @@ priv fn lm_eval_face(f: LmFace, fi: u64, vals: [i32], dls: DlightState, now: f32
     }
     let lit = false
     let have_mask = count > 0 && fi < occ.masks.len() && occ.masks[fi].len() == w * h
+    // R18: baked AO multiplies the base intensity only (dlight adds below are
+    // layered on top un-darkened); empty ao = no occlusion on this face.
+    let have_ao = f.ao.len() == w * h
     for yy in 0..(h + 2) {
         let sy = if yy == 0 {
             0
@@ -501,9 +509,10 @@ priv fn lm_eval_face(f: LmFace, fi: u64, vals: [i32], dls: DlightState, now: f32
             } else {
                 lm_texel_at(samples, base, f.num_styles, f.styles, vals).to_f32()
             }
-            let r = v
-            let g = v
-            let b = v
+            let va = if have_ao { v * f.ao[sy * w + sx].to_f32() * (1.0 / 255.0) } else { v }
+            let r = va
+            let g = va
+            let b = va
             if count > 0 {
                 let sf = sx.to_f32()
                 let tf = sy.to_f32()
@@ -1029,9 +1038,9 @@ test "lm_partial_update_math" {
     let m2 = ls.animate_mask(strs.view_of(), 0.2)
     assert m2 == (1u64 << 1)
     // Face style matching: a 1-style face with style 1 matches bit 1 only.
-    let f = LmFace { atlas: 0, x: 1, y: 1, w: 2, h: 2, styles: [1, 255, 255, 255], num_styles: 1, samples: [], origin: [0.0, 0.0, 0.0], s_step: [16.0, 0.0, 0.0], t_step: [0.0, 16.0, 0.0], lit: false }
+    let f = LmFace { atlas: 0, x: 1, y: 1, w: 2, h: 2, styles: [1, 255, 255, 255], num_styles: 1, samples: [], origin: [0.0, 0.0, 0.0], s_step: [16.0, 0.0, 0.0], t_step: [0.0, 16.0, 0.0], lit: false, ao: [] }
     assert lm_face_uses_style(f, 1u64 << 1) && !lm_face_uses_style(f, 1u64 << 0) && !lm_face_uses_style(f, 0)
-    let f2 = LmFace { atlas: 0, x: 1, y: 1, w: 2, h: 2, styles: [0, 2, 255, 255], num_styles: 2, samples: [], origin: [0.0, 0.0, 0.0], s_step: [16.0, 0.0, 0.0], t_step: [0.0, 16.0, 0.0], lit: false }
+    let f2 = LmFace { atlas: 0, x: 1, y: 1, w: 2, h: 2, styles: [0, 2, 255, 255], num_styles: 2, samples: [], origin: [0.0, 0.0, 0.0], s_step: [16.0, 0.0, 0.0], t_step: [0.0, 16.0, 0.0], lit: false, ao: [] }
     assert lm_face_uses_style(f2, 1u64 << 0) && lm_face_uses_style(f2, 1u64 << 2) && !lm_face_uses_style(f2, 1u64 << 1)
     // Dirty block merging: same atlas + same row y coalesce (x range + max h);
     // a new row or atlas starts a new rect.
