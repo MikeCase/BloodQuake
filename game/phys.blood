@@ -529,6 +529,36 @@ pub fn bq_run_think(mut vm: q1qc.Vm, mut srv: Server, ed: u64, dt: f32) -> bool 
 // SV_Physics_Pusher / SV_PushMove
 //=============================================================================
 
+/// Float-drift tolerance for SV_PushMove's blocked test (see bq_push_try).
+/// Called once SV_TestEntityPosition has reported `check` startsolid after the
+/// push: try the six axis nudge of DIST_EPSILON and take the first one that
+/// clears. True means the entity was only touching the pusher by float noise
+/// and now stands nudged out of it, so the move is not blocked.
+priv fn bq_push_touch_escape(mut vm: q1qc.Vm, mut srv: Server, check: u64) -> bool {
+    let org = bq_ev(vm, check, srv.fields.origin)
+    let eps = q1fs.DIST_EPSILON
+    let dirs: [[f32; 3]; 6] = [
+        [0.0f32, 0.0, eps],
+        [0.0f32, 0.0, -eps],
+        [eps, 0.0f32, 0.0],
+        [-eps, 0.0f32, 0.0],
+        [0.0f32, eps, 0.0],
+        [0.0f32, -eps, 0.0],
+    ]
+    let i = 0u64
+    while i < 6 {
+        bq_esv(mut vm, check, srv.fields.origin, bq_vadd(org, dirs[i]))
+        if !bq_test_entity_position(vm, srv, check) {
+            bq_link_edict(mut vm, mut srv, check, true)
+            srv.stats.pushes_touched += 1
+            return true
+        }
+        i += 1
+    }
+    bq_esv(mut vm, check, srv.fields.origin, org)
+    false
+}
+
 priv fn bq_push_try(
     mut vm: q1qc.Vm,
     mut srv: Server,
@@ -595,6 +625,25 @@ priv fn bq_push_try(
         let newmins = [0.0f32, 0.0, cmins[2]]
         bq_esv(mut vm, check, srv.fields.mins, newmins)
         bq_esv(mut vm, check, srv.fields.maxs, newmins)
+        return false
+    }
+
+    // Float-drift tolerance (only reachable at high frame rates). The pusher
+    // and the entity it carries each add `move` to their own f32 origin, so a
+    // rider standing on a moving brush rounds differently from the pusher and
+    // drifts a few ulps per frame relative to its hull. WinQuake never runs a
+    // frame faster than 1/72 s, and at those frame times the rider's gravity
+    // trace re-derives the standing contact every frame (fraction > 0, origin
+    // snapped back to the hull), which wipes the drift. At 1000 fps the fall
+    // per frame (g*dt*dt) is far below DIST_EPSILON, the trace's fraction
+    // clamps to 0, the origin is left where the pusher's f32 addition put it,
+    // and the drift accumulates until the rider sits a few millionths inside
+    // the pusher. SV_TestEntityPosition then calls a standing rider blocked:
+    // plat_crush / door_blocked fire (damage + reverse) on an untouched lift.
+    // A rider that a DIST_EPSILON nudge frees is touching the pusher, not
+    // crushed; a real block (pinned against other geometry, or inside by more
+    // than the nudge) still blocks exactly as in C.
+    if bq_push_touch_escape(mut vm, mut srv, check) {
         return false
     }
 

@@ -162,6 +162,7 @@ pub struct Stats {
     pub pushes: u64 = 0
     pub pushes_moved: u64 = 0
     pub pushes_blocked: u64 = 0
+    pub pushes_touched: u64 = 0
     pub flymoves: u64 = 0
     pub walkmoves: u64 = 0
     pub walkmove_calls: u64 = 0

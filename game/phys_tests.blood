@@ -635,3 +635,129 @@ test "bq phys solid monster blocks player e1m1" {
     }
 }
 
+
+//=============================================================================
+// Movers at high frame rates (SV_PushMove float-drift tolerance)
+//=============================================================================
+
+/// The under-bridge secret lift: e1m1's func_plat *22 (brush bounds x 753..831,
+/// y 481..543, z 65..79, height 400, PLAT_LOW_TRIGGER). It is the only "plat"
+/// edict whose mins.x > 0 (the other one, *7, sits at x -591) and it starts at
+/// the bottom of its shaft (origin z -400). QC renames func_plat -> "plat".
+priv fn t_bq_lift_plat(v: q1qc.Vm, s: Server) -> u64 {
+    let n = v.num_edicts
+    let ofs = s.fields.classname
+    for e in 1..n {
+        if !v.is_free(e) {
+            if v.string_str(bq_esofs(v, e, ofs)) == "plat" {
+                let mn = bq_ev(v, e, s.fields.mins)
+                if mn[0] > 0.0 {
+                    return e
+                }
+            }
+        }
+    }
+    0
+}
+
+/// Put the player down on the lift's top surface (its second-quoted corners
+/// come from the brush bounds, so feet = absmax.z) and clear its velocity.
+priv fn t_bq_lift_stand(mut game: Game, plat: u64) {
+    let f = game.srv.fields
+    let amn = bq_ev(game.vm, plat, f.absmin)
+    let amx = bq_ev(game.vm, plat, f.absmax)
+    let cx = 0.5 * (amn[0] + amx[0])
+    let cy = 0.5 * (amn[1] + amx[1])
+    bq_esv(mut game.vm, PLAYER_EDICT, f.origin, [cx, cy, amx[2] + 24.0])
+    bq_esv(mut game.vm, PLAYER_EDICT, f.velocity, [0.0, 0.0, 0.0])
+    bq_link_edict(mut game.vm, mut game.srv, PLAYER_EDICT, true)
+}
+
+test "bq phys lift ride no crush at high fps" {
+    provide { std.sys.Host } {
+        let maybe = t_bq_p_id1()?
+        let .Some(dir) = maybe else {
+            return
+        }
+        // 60 fps is the parity baseline; 1/1000 is the fastest server step the
+        // engine can hand over (dt clamps to 1 ms), and where the f32 drift of
+        // the rider's origin against the pusher's used to trip plat_crush.
+        let dts: Vec<f32> = [1.0 / 60.0, 1.0 / 200.0, 1.0 / 1000.0]
+        let di = 0u64
+        while di < dts.len() {
+            let dt = dts[di]
+            let game = load_game(dir, "e1m1")?
+            let f = game.srv.fields
+            let plat = t_bq_lift_plat(game.vm, game.srv)
+            assert plat != 0
+            let top0 = bq_ev(game.vm, plat, f.absmax)[2]
+            t_bq_lift_stand(mut game, plat)
+            let idle = t_bq_play_cmd(0.0, 0.0, 0.0, 0, 0, 90.0)
+            let frames = (4.0 / dt).to_u64()
+            let fi = 0u64
+            while fi < frames {
+                game.step(dt, idle)
+                fi += 1
+            }
+            let po = bq_ev(game.vm, plat, f.origin)
+            let top1 = bq_ev(game.vm, plat, f.absmax)[2]
+            let pz = t_bq_porg(game.vm, game.srv)
+            let hp = bq_ef(game.vm, PLAYER_EDICT, f.health)
+            let stuck = bq_test_entity_position(game.vm, game.srv, PLAYER_EDICT)
+            std.sys.Stdio.eprintln("lift ride dt=${dt}: plat_z ${top0} -> ${top1} player_z=${pz[2]} hp=${hp} blocked=${game.srv.stats.pushes_blocked} touched=${game.srv.stats.pushes_touched} stuck=${stuck} qcerr=${game.srv.stats.qc_errors}")
+            assert !game.srv.faulted
+            assert game.srv.stats.qc_errors == 0
+            // the standing player never blocked the lift: no crush damage, no
+            // reverse (blocked -> plat_crush -> T_Damage + plat_go_down)
+            assert hp == 100.0
+            assert game.srv.stats.pushes_blocked == 0
+            // carried all 400 units to the top
+            assert po[2] > -1.0
+            assert top1 > top0 + 399.0
+            // still standing on it. absmax is the 1-unit-expanded brush box
+            // (SV_LinkEdict) = the hull-1 contact plane, so the rider rests at
+            // gap ~0 (0.0003 at 60 fps); before the fix the high-fps run fell
+            // back to the bottom of the shaft.
+            let gap = pz[2] - top1 - 24.0
+            assert gap > -0.01 && gap < 0.5
+            assert !stuck
+            di += 1
+        }
+    }
+}
+
+test "bq phys lift crush still fires when deeply blocked" {
+    provide { std.sys.Host } {
+        let maybe = t_bq_p_id1()?
+        let .Some(dir) = maybe else {
+            return
+        }
+        let game = load_game(dir, "e1m1")?
+        let f = game.srv.fields
+        let plat = t_bq_lift_plat(game.vm, game.srv)
+        assert plat != 0
+        let amn = bq_ev(game.vm, plat, f.absmin)
+        let amx = bq_ev(game.vm, plat, f.absmax)
+        // Embed the player in the middle of the 14-unit slab: a real block, far
+        // deeper than the DIST_EPSILON nudge.
+        let cx = 0.5 * (amn[0] + amx[0])
+        let cy = 0.5 * (amn[1] + amx[1])
+        bq_esv(mut game.vm, PLAYER_EDICT, f.origin, [cx, cy, amx[2] - 7.0])
+        bq_esv(mut game.vm, PLAYER_EDICT, f.velocity, [0.0, 0.0, 0.0])
+        bq_link_edict(mut game.vm, mut game.srv, PLAYER_EDICT, true)
+        let idle = t_bq_play_cmd(0.0, 0.0, 0.0, 0, 0, 90.0)
+        let fi = 0u64
+        while fi < 60 {
+            game.step(1.0 / 60.0, idle)
+            fi += 1
+        }
+        let hp = bq_ef(game.vm, PLAYER_EDICT, f.health)
+        let pz = t_bq_porg(game.vm, game.srv)
+        std.sys.Stdio.eprintln("lift crush: hp=${hp} player_z=${pz[2]} blocked=${game.srv.stats.pushes_blocked} touched=${game.srv.stats.pushes_touched} qcerr=${game.srv.stats.qc_errors}")
+        assert !game.srv.faulted
+        assert hp < 100.0
+        assert game.srv.stats.pushes_blocked > 0
+        // the drift nudge must never be what freed a genuinely blocked pusher
+        assert game.srv.stats.pushes_touched == 0
+    }
+}

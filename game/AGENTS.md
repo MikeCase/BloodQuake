@@ -38,7 +38,7 @@ at the start of `Game.step`, so muzzle flashes pulse for one frame instead of la
 |---|---|
 | `fields.blood` | `Fields` (81 entvars offsets incl. the 4 powerup timers), `G` (globals incl. `force_retouch`, `parm1..16`), `Funcs`, `FieldsError`, typed offset accessors, `bq_vec`/`bq_parse_f32` |
 | `entity.blood` | tolerant edict/global accessors, `bq_exec` (catch VmError), `bq_cleanup_ents` + `EF_MUZZLEFLASH` (Wave 13), `refresh_brush_entities` (rebuilds brushes + entity boxes), `bq_sync_brush`/`bq_sync_box`, `bq_link_edict`/`bq_unlink_edict`, `bq_sv_move` (= `q1fs.sv_move_with_boxes` over world + brushes + `Server.entity_boxes`), `bq_point_contents`, `bq_test_entity_position`, `bq_touch_links`, `bq_impact`, `bq_emit_sound`, `bq_anglemod` |
-| `phys.blood` | `bq_movevars`, PlayerState read/write, velocity/water/stuck checks, `bq_push_entity`, `bq_fly_move`, `bq_walk_move`, CheckBottom/DropToFloor, `bq_movestep`/`bq_step_direction`/`bq_changeyaw`/`bq_new_chase_dir`/`bq_movetogoal`, `bq_aim` (exact PF_aim now that boxes are hit), `bq_checkclient`, `bq_run_think`, `bq_physics_*`, `bq_sv_physics`, `bq_apply_cmd`, `bq_client_think` |
+| `phys.blood` | `bq_movevars`, PlayerState read/write, velocity/water/stuck checks, `bq_push_entity`, `bq_fly_move`, `bq_walk_move`, CheckBottom/DropToFloor, `bq_movestep`/`bq_step_direction`/`bq_changeyaw`/`bq_new_chase_dir`/`bq_movetogoal`, `bq_aim` (exact PF_aim now that boxes are hit), `bq_checkclient`, `bq_run_think`, `bq_physics_*`, `bq_sv_physics`, `bq_apply_cmd`, `bq_client_think`, `bq_push_try`/`bq_push_move`/`bq_push_touch_escape` (pusher float-drift tolerance, see Scars) |
 | `frame.blood` | **`Game.step(mut g: Game, dt: f32, cmd: Cmd)`** — frozen engine entry point; clears sounds/unresolved/tempents/particles/messages + write buffers at step start; calls `bq_cleanup_ents` (EF_MUZZLEFLASH) before think/physics and `bq_update_flashes` after physics |
 | `server.blood` | `Cvars`, `Stats`, `Server` (+ `entity_boxes`, `sounds`, `sound_data`, `unresolved_sounds`, `tempents`, `particles`, `messages`, `msg_bufs`/`msg_pos`, `lightstyles`), `impl q1qc.HostOps for Server`, `find_sound_slot`/`flush_sounds`/`resolve_sound_origins`, `take_pending_changelevel`, `flush_models`/`flush_pending`, `bq_msg_append`/`Server.decode_msgs`/`bq_clear_msgs`, `bq_empty_lightstyles`, `Server.lightstyle_value`, `bq_stuffcmd_is_bf`, `bq_flash_track_reset`, `bq_update_flashes`, `Server.trace`/`pointcontents`, `open_fs`/pack probing (Server + `damage_percent`/`bonus_percent`/`prev_health`/`prev_dmg_take`/`prev_dmg_save`) |
 | `spawn.blood` | `Game`, `EntLexer`, ED_LoadFromFile/ParseEdict `load_entities`, `spawn_player`/`spawn_player_parms`/`spawn_player_finish`, `load_game`, `load_game_skill`, `load_game_skill_parms`, `Game.changelevel_parms`, `fill_snapshot`/`Game.fill_snapshot` |
@@ -49,7 +49,7 @@ at the start of `Game.step`, so muzzle flashes pulse for one frame instead of la
 | `ui_tests.blood` | sounds/sound_data/fire events, HUD fields, BspModel pickups + logs, skill, changelevel, pickup touch, monster/weapon frames, lightstyles, status flags, screen messages, changelevel parms, damage/bonus flashes, water contents |
 | `fx_tests.blood` | particles (QC SpawnBlood + hitscan blood), tempent decoder (all TE_* shapes, other SVC_*, per-step clear), real TE_GUNSHOT + spawn_tfog TE_TELEPORT, snapshot speed/onground, save/load roundtrip + resume determinism + error cases |
 | `console_tests.blood` | god/notarget flag toggles, give (set/add/items/armor), kill (ClientKill + already-dead), impulse (range/dead/QC consume), noclip (wall pass-through, upmove, toggle-off collision), unknown/engine commands |
-| `phys_tests.blood` | real e1m1: walk, jump, fire, trigger/door walk, brush trace + drop, hitscan-vs-monster, monster-hurts-player, traceline boxes, solid monster blocking |
+| `phys_tests.blood` | real e1m1: walk, jump, fire, trigger/door walk, brush trace + drop, hitscan-vs-monster, monster-hurts-player, traceline boxes, solid monster blocking, under-bridge lift ride at 1/60..1/1000 s (no crush) + embedded-in-lift crush still fires |
 | `q1fs/phys.blood` (additive) | `EntityBox`, `trace_box` (SV_HullForBox 6-plane hull + DIST_EPSILON), `clip_move_to_box`, `sv_move_with_boxes(world, boxes, ...)`; `sv_move` is now `sv_move_with_boxes` with an empty box list |
 | `q1fs/phys_box_tests.blood` (new) | trace_box faces/edges/corners/startsolid/expansion; sv_move_with_boxes nearest/passent/NOMONSTERS/MISSILE/owner/size filters |
 
@@ -768,3 +768,24 @@ EF_BRIGHTFIELD/EF_RED/EF_BLUE are QC-owned and left alone).
   lint (`unsafe_text_push_byte`); `Vec<u8>` has `push_u32_le`/`put_u32_le`, floats via
   `std.f32.to_bits`/`from_bits`; no `let mut` (locales are mutable until borrowed); no
   `.to_i32_sat()` on `i64`/`u32` (use `std.u32.cast_signed` / `.to_f32()`).
+- **Pusher float drift at high fps** (`bq_push_try` / `bq_push_touch_escape`): the pusher and the
+  entity it carries each add `move` to their own f32 origin (lift origin ~-400..0, rider ~10), so
+  a standing rider rounds differently from the pusher and drifts a few ulps per frame against its
+  hull. WinQuake never runs a frame faster than 1/72 s, where the rider's gravity trace re-derives
+  the contact every frame (fraction > 0, origin snapped back to the hull) and wipes the drift; at
+  1000 fps the fall per frame (`g*dt*dt`) is far below DIST_EPSILON, the trace's fraction clamps
+  to 0, the origin is left where the pusher's f32 addition put it, and the drift accumulates
+  until the rider sits a few millionths *inside* the pusher. `bq_test_entity_position` then says
+  startsolid -> `blocked` -> `plat_crush` (T_Damage + reverse) / `door_blocked` on an untouched
+  lift. e1m1 *22 (under-bridge lift, the only `plat` with mins.x > 0, starts at origin z -400):
+  at dt=1 ms it damaged the rider and bounced up/down near the top; 1/60, 1/200, 1/500 were fine
+  (at 1/60 the 2.5-unit step is exact in f32, so the gap never leaves 0). Fix: after the blocked
+  test is true only, a DIST_EPSILON nudge on one of six axes that frees the entity means
+  "touching, not crushed" (`stats.pushes_touched`, and the entity stays at the nudged origin);
+  anything deeper or pinned elsewhere still blocks. Do NOT "fix" this by clamping dt: `Game.step`
+  runs every engine frame with no frame skipping, so a 1/72 s floor would slow time at high fps.
+  Test: `bq phys lift ride no crush at high fps` (1/60, 1/200, 1/1000; hp 100, 0 blocked, plat
+  reaches the top, rider still on it) + `bq phys lift crush still fires when deeply blocked`
+  (player embedded in the slab: 9 crushes, `pushes_touched` 0). `absmax` is the 1-unit-expanded
+  brush box (SV_LinkEdict) and is the hull-1 contact plane: a resting rider's `pz - absmax.z - 24`
+  is ~0, not 1.
