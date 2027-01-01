@@ -2299,6 +2299,73 @@ Run `blood check` and `blood test` after edits (both auto-sync disk).
   tests. (5) `to_i32()` on a u32 from the event bytes gives the signed y (-1 for wheel down) —
   the wheel branch works; the only bug in that test was the timing.
 
+## Scars (blood 0.0.30, R19b: automap floor-plan filter — drop ceiling structures)
+
+- WHY: user feedback on R19 ("a bunch of ceiling structures on the map... clean floor-plan map, walls
+  that bound playable space only"). Diagnosed by bucketing the kept wall faces by z / height /
+  texture / "distance to solid below the face base" (throwaway BSP analyzer in Python, cross-checked
+  against the engine counts): e1m1 kept 3456 segments from 3013 wall faces but only ~1247 faces
+  actually stand on a floor. The clutter is 16-unit-tall faces high above the floor:
+  - e1m1 north room: the octagonal dome/skylight rim + diagonals (`tech04_1` z 128..160 / 96..144)
+    over a floor at -176/-80 (ceiling 128/224) — the "starburst" on the map;
+  - e1m1 NW room: coffered ceiling grid (`tech04_1` z 208..224) under the ceiling at 224;
+  - e1m1 big hall (NE): coffer grid `tech04_1` z 96..112 above the ceiling slab at 92 (132
+    segments) plus upper wall pieces over the pit (e.g. x=1024 z -256..144, a ceiling step above the
+    lower room's ceiling at -256);
+  - e1m2: `wizmet1_2` ceiling structures z 400..416, 576..640, 696..707 (the "X" tower roof, hall
+    coffers), `wiz1_1` z 272..288, `wizwood1_5` — all with their bases 60..600 units above any floor.
+  Face-base → solid distance for wall faces: 0..4 units 1688 segments, 4..9 29, 9..17 23, 17..25 42,
+  25..33 4, >33 ~1395 — a clean gap above ~32 units.
+- FIX (`engine/automap.blood`): `AM_FLOOR_PROBE = 24.0` (1.5 Quake steps), `AM_FLOOR_OFFSET = 2.0`,
+  `AM_PROBE_LIFT = 2.0`, `AM_BASE_Z_TOL = 1.0`; `face_probe_base(vs, n)` = bottom-edge midpoint
+  (average XY of vertices within 1 unit of the lowest) + n*2 into the air side, z = zmin + 2;
+  `face_stands_on_floor(bsp, vs, n)` probes hull-0 point content (`q1fs.world_headnode(bsp, 0)` +
+  `q1fs.hull_point_contents(bsp, 0, head, p)`) at the base point and then downward in 1-unit steps up
+  to 24: floor-adjacent when the base is already non-empty (buried base) or the first non-empty
+  content (solid OR liquid: `!= q1fs.CONTENTS_EMPTY`, so pool walls rising from a water surface
+  count) is reached within 24 units. Pure decision `probe_floor_ok(top, hit_depth)`. `automap_build`
+  gathers a face's vertices first, rejects faces failing the probe, then emits edges as before;
+  `Automap.faces_floor` counts kept floor walls. Segment dedupe is unchanged and still keeps the XY
+  line of a wall the BSP split into stacked faces (its floor-standing piece contributes it), so a
+  wall that runs down to the floor is never lost; faces that never reach a floor (lintels, ceiling
+  steps, upper walls over open space) drop out. Toggle / zoom / tint / arrow / draw path untouched.
+- COUNTS (engine log, verified against the Python analyzer exactly): e1m1 **3456 → 2223 segments**
+  (liquids 1, bounds unchanged -592..1504 / -416..3064), e1m2 **3917 → 2221** (liquids 10, bounds
+  unchanged -784..2144 / -1408..1736). Map-load cost ~3 ms (game_ms 39 with `--no-automap` → 42).
+  Automap draw cost on Xvfb 1024x768 fell: 671 → 450 us (e1m1), 775 → 460 us (e1m2) per open frame.
+- TESTS: new `automap_floor_filter`: `face_probe_base` (quad → (2, 32, 2); flipped normal → -2; sloped
+  face with one low corner → that corner + normal), `probe_floor_ok` boundaries (solid/water/slime
+  top → true; empty with hit 3/24 → true, 24.5/25/99/-1 → false), and a synthetic `q1fs.Bsp` literal
+  (`am_test_bsp()`: 128-unit room, hull-0 nodes/leafs with solid/empty/water leaves, 6 vertical
+  +x faces + 1 floor quad) → `automap_build` gives faces_seen 7 / wall 6 / floor 4, 4 segments at
+  x = 0, 64, 112, 120, bounds 0..120 × 0..64, liquids 0: x=0 floor wall KEEP, x=32 hanging face
+  (bottom 96 above floor) DROP, x=64 base 20 above floor KEEP (probe hit 23), x=96 base 30 above
+  floor DROP (hit 33), x=112 buried base KEEP, x=120 wall rising from water KEEP, floor quad skipped.
+  Fixture gotchas: hull-0 node planes with a negative normal need `PLANE_ANYX/ANYY/ANYZ` (a
+  `plane_type < 3` plane uses `point[type] - dist`, ignoring the normal sign), and a leaf child code
+  is `-(leaf + 1)` (leaf 0 → -1 solid, leaf 1 → -2 empty, leaf 2 → -3 water).
+- VERIFICATION (worktree `/tmp/opencode/bq_amwt`, branch `automap-filter`; Xvfb **:98** only — the
+  Enhanced-options lane owns :99; never :0): `--automap-at 20 --screenshot-at 35 --mute --fixed-dt
+  16.6667 --freeze-styles` at 1024x768 and `--width 1920 --height 1080`: screenshots
+  `/tmp/opencode/bq_automap2_{e1m1,e1m2}_{1024,1080}.png` (octagon/coffers/tower-X gone; every room
+  outline, corridor, doorway narrowing, pillar, stair and the pool octagon kept; e1m1 start room
+  reads cleanly, `r20_start_room_ba.png`, `r20_before_after_e1m1.png` before/after);
+  `/tmp/opencode/bq_automap2_zoom_{e1m1,e1m2}.png` (zoomed views). Closed path pixel-identical to
+  554908e: baseline built in a worktree (`/tmp/opencode/r20-base`), md5 equal for e1m1 idle
+  (3bf25acb…), e1m1 walk (5d76c3c8…), e1m2 idle (43afdcb1…), and `--no-automap` the same. XTest on
+  :98 (`/tmp/opencode/r20_live.sh`, Tab/hold W/`=`×3/Tab/Esc/Tab/Esc/Tab/grave): `toggles=4
+  open_frames=382 zoom=3.0`, F3 overlay, pause menu and console still draw above/no map, shots
+  `/tmp/opencode/bq_automap2_live_*.png`. Changelevel (`--automap-at 5 --changelevel-to e1m2
+  --changelevel-after 100`): 2223 → `automap: on (segments=2221, liquids=10)`, closed after the
+  change (open_frames=95). `--no-automap`: `automap: off`, segments=0. glGetError 0 everywhere.
+- CAVEATS: this is a floor plan at the floor level — raised balconies/upper-storey walls over open
+  space are dropped with the ceiling structures (their floor-standing walls / ledges stay), as are
+  doorway lintels (door gaps open up, which is what you want) and 8-16-unit trims that float
+  (e1m1's pool rim lip). 1.5-step tolerance (24) keeps walls that sit on a step/ledge or start at a
+  water surface; a wall whose base floats more than ~22 units above the ground is treated as
+  ceiling structure. README: front-end bullet, Automap limits row, refreshed docs/screenshots/
+  automap{,-zoom}.png.
+
 ## Scars (blood 0.0.30, R20: Options -> Enhanced page — live persisted toggles for every beyond-parity feature)
 
 - FILES: `settings.blood` (`Settings` + `shader_liquid`/`alias_light`/`ao`/`dlight_occl`/`flashblend`/`aniso`/`smooth`/`crosshair`/`automap`, `DIRTY_*` bits, `parse_aniso_token`/`normalize_aniso`/`aniso_label`/`aniso_cfg_text`/`cycle_aniso`, `bool_setting_value`/`set_bool_setting`/`bool_setting_dirty`, `ENH_ROW_*`, `enhanced_adjust`, pub `persist_settings(s, cfg, dirty)`, cfg keys `shaderliquid= aliaslight= ao= dlightoccl= flashblend= aniso=0|2|4|8 smooth= crosshair= automap=`, `settings_line` carries them; tests `enhanced_settings_parse_format`, `enhanced_menu_adjust_and_persist`); `menu.blood` (`MENU_ENHANCED=4`, `OPT_ROW_ENHANCED=5`, `OPT_ROW_BACK=6`, `EnhancedView`, `OptionsView.enh`, `enhanced_view`, `enhanced_value`, `menu_row_scale/step/y0` + `ENH_ITEM_SCALE=2.5`/`ENH_ITEM_STEP=30`/`ENH_ITEMS_Y0F=0.30`, `menu_item_hit_kind`, Options 7 rows / Enhanced 10 rows: Shader Liquids, Per-Pixel Models, Ambient Occlusion, Dlight Shadows, Dlight Halos, Anisotropic Filtering, Smooth Animation, Crosshair, Automap, Back); `window.blood` (`Options` tri-state `shader_liquid/alias_light/ao/dlight_occl/flashblend/automap: Option<bool>`, `aniso: Option<u8>`, `smooth`/`crosshair: Option<bool>`, `--no-aniso`/`--aniso off|2|4|8`/`--no-smooth`/`--no-interp`/`--smooth`/`--no-crosshair`/`--crosshair`/`--ao`/`--automap` tri-state, `effective_settings` applies all, `run_3d_loop(..., disp_settings)` uses cfg `ao`/`shader_liquid`/`alias_light` and `aniso_apply_ids` on the world tex ids; free-fly has no menu/console); `render.blood` (`aniso_ext_present`, `aniso_max_level`, `aniso_setting_level` (pure), `aniso_effective`, `aniso_setting_text`, `aniso_apply_one`, `aniso_apply_ids`; `aniso_level`/`aniso_text`/`apply_aniso` retained as max-preset wrappers); `lightmap.blood` (`LightmapSet.ao_on`, `lm_eval_face(..., ao_on, buf)`, `LightmapSet.refresh_lit(dls, now, occ)` = fill_lit + glTexImage2D of every atlas in place + `dl_version` + `rebuilds`); `ao.blood` (`ao_faces_of_lms` projects LmFace back to q1fs.FaceLightmap layout, `ao_apply_lms(mut lms, bsp, map_file, enabled)` — checksum identical to the original pre-R20 cache so existing `.ao` files hit in ~1 ms); `hud.blood` (`draw_hud(..., crosshair: bool)` skips only the 4-arm cross); `play.blood` (`SCREEN_GAME=5`, `ACT_OPEN_ENHANCED=17`..`ACT_ENH_BACK=21`, `menu_enter(MENU_OPTIONS,5)=ACT_OPEN_ENHANCED`/`6=ACT_OPT_BACK`, `menu_enter(MENU_ENHANCED,0..8)=ACT_ENH_TOGGLE`/`9=ACT_ENH_BACK`, `CmdFlags.dirty: u32` replaces the two dirty bools, console commands `shaderliquid/aliaslight/ao/dlightoccl/flashblend/smooth/crosshair/automap [on|off]` (no arg toggles, bad token usage) + `aniso [off|2|4|8]`, help lines (57/59 chars), `run_play` preloads cfg/settings before map load (cfg `ao=` picks AO bake, `automap=` whether the map is built), `world_tex_count` (first `wstats.textures` scene ids) for aniso re-apply, `PlayRender.aniso_setting`/`aniso_ids`, live sync block after pending resolution, changelevel re-applies aniso/settings, summary uses `settings.flashblend`).

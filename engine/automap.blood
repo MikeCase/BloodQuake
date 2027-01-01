@@ -26,9 +26,20 @@
 // keeps running underneath, keyboard movement still works and mouse-look is
 // ignored while the map is open. Free-fly has no automap (play only).
 //
+// R19b floor-plan filter: a wall face is only drawn when it rises from a
+// floor. The air just in front of the face's bottom edge is probed downward
+// for non-empty content (solid floor or a liquid surface) within
+// AM_FLOOR_PROBE units; faces whose bottom floats high above any floor —
+// ceiling beams/coffers, dome/octagon rims, hanging trims, ceiling steps and
+// upper walls over open space — fail the probe and are dropped. Because the
+// BSP also splits a single wall into stacked faces, a wall face split into
+// pieces is still drawn from its floor-standing piece (the XY line is deduped),
+// and a wall that continues down to a pool bottom or an upper floor is kept.
+//
 // Pure helpers here are unit-tested: bounds fit / aspect / margin / Y flip,
 // player arrow rotation for yaw 0/90/180/270, segment filter and dedupe,
-// liquid classification, segment->quad screen maths and zoom stepping.
+// floor-adjacency probe + synthetic-BSP filter, liquid classification,
+// segment->quad screen maths and zoom stepping.
 
 namespace bqengine
 
@@ -44,6 +55,19 @@ pub const AM_WALL_NZ_MAX: f32 = 0.6
 /// Segments shorter than this many world units are dropped (vertex noise /
 /// zero-length closing edges).
 pub const AM_MIN_SEG_LEN: f32 = 2.0
+/// Floor-adjacency probe depth (R19b): a wall face stands on a floor when
+/// non-empty content (solid, or a liquid surface) is found within this many
+/// units below its bottom edge. A Quake step is 16 units, so 24 keeps walls
+/// that sit on a step/ledge/water surface and drops anything floating higher.
+pub const AM_FLOOR_PROBE: f32 = 24.0
+/// The probe point is moved this far off the face plane toward the air side so
+/// it samples the room in front of the wall, not the wall itself.
+pub const AM_FLOOR_OFFSET: f32 = 2.0
+/// The probe starts this far above the face's bottom edge (inside the air).
+pub const AM_PROBE_LIFT: f32 = 2.0
+/// Vertices within this many units of the face's lowest vertex form the
+/// bottom edge used for the base point (sloped faces can have one low corner).
+pub const AM_BASE_Z_TOL: f32 = 1.0
 
 /// Zoom steps: 1.0 fits the level bounds with a margin (the default); higher
 /// steps zoom in around the player so the marker always stays on screen.
@@ -86,14 +110,15 @@ pub struct Automap {
     pub max_y: f32
     /// Segments tinted as liquid (kind != LIQ_NONE).
     pub liquids: u64
-    /// Faces visited in the world model / kept as walls (for the log).
+    /// Faces visited in the world model / kept as walls / kept as floor walls.
     pub faces_seen: u64
     pub faces_wall: u64
+    pub faces_floor: u64
 }
 
 /// Empty map (no segments; 0..0 bounds). Used for --no-automap and tests.
 pub fn automap_empty() -> Automap {
-    Automap { segs: Vec.new<MapSeg>(), min_x: 0.0, min_y: 0.0, max_x: 0.0, max_y: 0.0, liquids: 0, faces_seen: 0, faces_wall: 0 }
+    Automap { segs: Vec.new<MapSeg>(), min_x: 0.0, min_y: 0.0, max_x: 0.0, max_y: 0.0, liquids: 0, faces_seen: 0, faces_wall: 0, faces_floor: 0 }
 }
 
 //=============================================================================
@@ -219,10 +244,96 @@ pub fn automap_add_seg(mut am: Automap, mut seen: Map<str, u64>, x0: f32, y0: f3
     }
 }
 
+/// Base point probed by the floor test: the midpoint of the face's bottom edge
+/// (average XY of the vertices within AM_BASE_Z_TOL of the lowest vertex),
+/// moved AM_FLOOR_OFFSET along the face normal into the air side and
+/// AM_PROBE_LIFT above the bottom. Returns (x, y, z).
+pub fn face_probe_base(vs: [q1fs.Vertex], n: [f32; 3]) -> (f32, f32, f32) {
+    if vs.len() == 0 {
+        return (0.0, 0.0, 0.0)
+    }
+    let zmin = vs[0].position[2]
+    for i in 1..vs.len() {
+        let z = vs[i].position[2]
+        if z < zmin {
+            zmin = z
+        }
+    }
+    let sx: f32 = 0.0
+    let sy: f32 = 0.0
+    let cnt: u64 = 0
+    for i in 0..vs.len() {
+        let p = vs[i].position
+        if p[2] <= zmin + AM_BASE_Z_TOL {
+            sx += p[0]
+            sy += p[1]
+            cnt += 1
+        }
+    }
+    if cnt == 0 {
+        return (vs[0].position[0] + n[0] * AM_FLOOR_OFFSET, vs[0].position[1] + n[1] * AM_FLOOR_OFFSET, zmin + AM_PROBE_LIFT)
+    }
+    let inv = 1.0 / cnt.to_f32()
+    (sx * inv + n[0] * AM_FLOOR_OFFSET, sy * inv + n[1] * AM_FLOOR_OFFSET, zmin + AM_PROBE_LIFT)
+}
+
+/// Pure floor-test decision. `top` is the content at the lifted probe base
+/// point; `hit_depth` is the distance (below that point) to the first
+/// non-empty content found by the downward scan, or -1 when the scan found
+/// nothing. A face stands on a floor when its base is already inside non-empty
+/// content (a buried base) or non-empty content is reached within
+/// AM_FLOOR_PROBE units.
+pub fn probe_floor_ok(top: i32, hit_depth: f32) -> bool {
+    if top != q1fs.CONTENTS_EMPTY {
+        true
+    } else {
+        hit_depth >= 0.0 && hit_depth <= AM_FLOOR_PROBE
+    }
+}
+
+/// World point content (hull 0). Missing submodels count as solid so a broken
+/// BSP keeps every wall instead of dropping them all.
+priv fn am_point_content(bsp: q1fs.Bsp, x: f32, y: f32, z: f32) -> i32 {
+    match q1fs.world_headnode(bsp, 0) {
+        .Some(head) => {
+            q1fs.hull_point_contents(bsp, 0, head, [x, y, z])
+        }
+        .None => {
+            q1fs.CONTENTS_SOLID
+        }
+    }
+}
+
+/// True when a wall face rises from a floor (R19b): probe the base point (see
+/// `face_probe_base`) downward for non-empty content — solid floor or a liquid
+/// surface — within AM_FLOOR_PROBE units. Ceiling beams/coffers, dome rims,
+/// hanging trims and upper walls over open space fail the probe and are not
+/// drawn; floor-level walls, pillars, stairs and pool walls pass it.
+pub fn face_stands_on_floor(bsp: q1fs.Bsp, vs: [q1fs.Vertex], n: [f32; 3]) -> bool {
+    let (px, py, pz) = face_probe_base(vs, n)
+    let top = am_point_content(bsp, px, py, pz)
+    let hit: f32 = -1.0
+    if top == q1fs.CONTENTS_EMPTY {
+        let d: f32 = 0.0
+        let zz = pz
+        while d < AM_FLOOR_PROBE {
+            zz -= 1.0
+            d += 1.0
+            if am_point_content(bsp, px, py, zz) != q1fs.CONTENTS_EMPTY {
+                hit = d
+                break
+            }
+        }
+    }
+    probe_floor_ok(top, hit)
+}
+
 /// Build the automap from a parsed BSP: the world model's faces (submodel 0's
 /// face range, or every face when the submodel has no range) -> vertical wall
 /// boundary edges projected to XY. Brush submodels (doors, platforms) are not
-/// part of the world range and are not drawn.
+/// part of the world range and are not drawn. R19b: only faces that stand on
+/// a floor are drawn (`face_stands_on_floor`), so ceiling structures do not
+/// clutter the floor plan.
 pub fn automap_build(bsp: q1fs.Bsp) -> Automap {
     let am = automap_empty()
     let f_start: u64 = 0
@@ -246,9 +357,10 @@ pub fn automap_build(bsp: q1fs.Bsp) -> Automap {
         }
         let pl = bsp.planes[f.planenum]
         // Face normal: the plane normal, flipped when the face is on the back
-        // side of the plane (dface_t.side != 0).
-        let nz = if f.side != 0 { -pl.normal[2] } else { pl.normal[2] }
-        if !face_is_wall(nz) {
+        // side of the plane (dface_t.side != 0). The front side is the air.
+        let sgn: f32 = if f.side != 0 { -1.0 } else { 1.0 }
+        let n: [f32; 3] = [pl.normal[0] * sgn, pl.normal[1] * sgn, pl.normal[2] * sgn]
+        if !face_is_wall(n[2]) {
             continue
         }
         am.faces_wall += 1
@@ -265,34 +377,35 @@ pub fn automap_build(bsp: q1fs.Bsp) -> Automap {
             }
             .None => {}
         }
-        let n = f.numedges.to_u64()
-        if n < 2 {
+        let cnt = f.numedges.to_u64()
+        if cnt < 2 {
             continue
         }
-        let have_prev = false
-        let prev_x: f32 = 0.0
-        let prev_y: f32 = 0.0
-        let first_x: f32 = 0.0
-        let first_y: f32 = 0.0
-        for c in 0..n {
+        let verts: Vec<q1fs.Vertex> = Vec.with_capacity(cnt)
+        for c in 0..cnt {
             match bsp.face_vertex_index(fi, c) {
                 .Some(vi) => {
-                    let vp = bsp.vertices[vi].position
-                    if !have_prev {
-                        first_x = vp[0]
-                        first_y = vp[1]
-                    } else {
-                        automap_add_seg(mut am, mut seen, prev_x, prev_y, vp[0], vp[1], kind)
-                    }
-                    prev_x = vp[0]
-                    prev_y = vp[1]
-                    have_prev = true
+                    verts.push(bsp.vertices[vi])
                 }
                 .None => {}
             }
         }
-        if have_prev {
-            automap_add_seg(mut am, mut seen, prev_x, prev_y, first_x, first_y, kind)
+        if verts.len() < 2 {
+            continue
+        }
+        // R19b floor-plan filter: only walls that rise from a floor are drawn
+        // (drops ceiling beams/coffers, dome rims, hanging trims and upper
+        // walls over open space). Segment dedupe below keeps the XY line of a
+        // wall that the BSP split into stacked faces: its floor-standing piece
+        // still contributes it.
+        if !face_stands_on_floor(bsp, verts.view_of(), n) {
+            continue
+        }
+        am.faces_floor += 1
+        for c in 0..verts.len() {
+            let a = verts[c].position
+            let b = verts[(c + 1) % verts.len()].position
+            automap_add_seg(mut am, mut seen, a[0], a[1], b[0], b[1], kind)
         }
     }
     am
@@ -744,4 +857,208 @@ test "automap_seg_quad_math" {
     // Zero-length segment: degenerate but safe (no NaN/inf).
     let qz = seg_quad(v, MapSeg { x0: 5.0, y0: 5.0, x1: 5.0, y1: 5.0, kind: LIQ_NONE }, 2.0)
     assert qz[0] == 105.0 && qz[1] == 95.0
+}
+
+//-----------------------------------------------------------------------------
+// R19b floor-plan filter tests: probe helpers + a synthetic BSP room with
+// floor-standing walls, a floating ceiling face, a buried base, boundary cases
+// and a wall rising from a water surface.
+//-----------------------------------------------------------------------------
+
+/// Synthetic BSP for the floor-filter test: a 128-unit room (floor z=0, ceiling
+/// z=128, walls x/y 0..128) with water filling z 0..32 for x >= 100. Hull-0
+/// contents: empty inside, solid outside/below, water in the basin. Faces:
+/// 6 vertical +x-facing quads at y 0..64 (no texture) and one floor quad:
+///   fixture index 0: x=0   z 0..128    floor-standing wall        -> KEEP
+///                  1: x=32  z 96..128   hanging ceiling face       -> DROP
+///                  2: x=64  z 20..96    base 20 above the floor   -> KEEP (probe 24)
+///                  3: x=96  z 30..96    base 30 above the floor   -> DROP (probe 33)
+///                  4: x=112 z -16..64   base buried in solid      -> KEEP
+///                  5: x=120 z 32..128   wall rising from water    -> KEEP (liquid)
+///                  6: floor quad (normal +Z)                      -> not a wall
+priv fn am_test_bsp() -> q1fs.Bsp {
+    let planes: Vec<q1fs.Plane> = []
+    // 0..5: +x face planes (x = 0, 32, 64, 96, 112, 120); 6: floor plane (z=0)
+    let xd: [f32; 6] = [0.0, 32.0, 64.0, 96.0, 112.0, 120.0]
+    for i in 0..6u64 {
+        planes.push(q1fs.Plane { normal: [1.0, 0.0, 0.0], dist: xd[i], plane_type: q1fs.PLANE_X, signbits: 0 })
+    }
+    planes.push(q1fs.Plane { normal: [0.0, 0.0, 1.0], dist: 0.0, plane_type: q1fs.PLANE_Z, signbits: 0 })
+    // 7: z >= 0, 8: z <= 128, 9: z >= 32, 10: x >= 0, 11: x <= 128,
+    // 12: y >= 0, 13: y <= 128, 14: x >= 100 (water boundary below z 32)
+    planes.push(q1fs.Plane { normal: [0.0, 0.0, 1.0], dist: 0.0, plane_type: q1fs.PLANE_Z, signbits: 0 })
+    planes.push(q1fs.Plane { normal: [0.0, 0.0, -1.0], dist: -128.0, plane_type: q1fs.PLANE_ANYZ, signbits: 0 })
+    planes.push(q1fs.Plane { normal: [0.0, 0.0, 1.0], dist: 32.0, plane_type: q1fs.PLANE_Z, signbits: 0 })
+    planes.push(q1fs.Plane { normal: [1.0, 0.0, 0.0], dist: 0.0, plane_type: q1fs.PLANE_X, signbits: 0 })
+    planes.push(q1fs.Plane { normal: [-1.0, 0.0, 0.0], dist: -128.0, plane_type: q1fs.PLANE_ANYX, signbits: 0 })
+    planes.push(q1fs.Plane { normal: [0.0, 1.0, 0.0], dist: 0.0, plane_type: q1fs.PLANE_Y, signbits: 0 })
+    planes.push(q1fs.Plane { normal: [0.0, -1.0, 0.0], dist: -128.0, plane_type: q1fs.PLANE_ANYY, signbits: 0 })
+    planes.push(q1fs.Plane { normal: [1.0, 0.0, 0.0], dist: 100.0, plane_type: q1fs.PLANE_X, signbits: 0 })
+
+    let verts: Vec<q1fs.Vertex> = []
+    let edges: Vec<q1fs.Edge> = []
+    let surfedges: Vec<i32> = []
+    let faces: Vec<q1fs.Face> = []
+    // (planenum, x, z0, z1) for the six +x faces (y 0..64).
+    let fspec: Vec<(u64, f32, f32, f32)> = [
+        (0, 0.0, 0.0, 128.0),
+        (1, 32.0, 96.0, 128.0),
+        (2, 64.0, 20.0, 96.0),
+        (3, 96.0, 30.0, 96.0),
+        (4, 112.0, -16.0, 64.0),
+        (5, 120.0, 32.0, 128.0),
+    ]
+    for i in 0..fspec.len() {
+        let (pn, x, z0, z1) = fspec[i]
+        let base = verts.len()
+        verts.push(q1fs.Vertex { position: [x, 0.0, z0] })
+        verts.push(q1fs.Vertex { position: [x, 64.0, z0] })
+        verts.push(q1fs.Vertex { position: [x, 64.0, z1] })
+        verts.push(q1fs.Vertex { position: [x, 0.0, z1] })
+        let fe = surfedges.len().to_i32()
+        for c in 0..4u64 {
+            edges.push(q1fs.Edge { v: [(base + c).to_u16(), (base + c).to_u16()] })
+            surfedges.push((base + c).to_i32())
+        }
+        faces.push(q1fs.Face { planenum: pn, side: 0, flags: 0, firstedge: fe, numedges: 4, texinfo: 0, texturemins: [0, 0], extents: [0, 0], styles: [0, 255, 255, 255], lightofs: -1, lightmap_len: 0 })
+    }
+    // Floor quad at z=0 (normal +Z: not a wall).
+    let b6 = verts.len()
+    verts.push(q1fs.Vertex { position: [0.0, 0.0, 0.0] })
+    verts.push(q1fs.Vertex { position: [64.0, 0.0, 0.0] })
+    verts.push(q1fs.Vertex { position: [64.0, 64.0, 0.0] })
+    verts.push(q1fs.Vertex { position: [0.0, 64.0, 0.0] })
+    let fe6 = surfedges.len().to_i32()
+    for c in 0..4u64 {
+        edges.push(q1fs.Edge { v: [(b6 + c).to_u16(), (b6 + c).to_u16()] })
+        surfedges.push((b6 + c).to_i32())
+    }
+    faces.push(q1fs.Face { planenum: 6, side: 0, flags: 0, firstedge: fe6, numedges: 4, texinfo: 0, texturemins: [0, 0], extents: [0, 0], styles: [0, 255, 255, 255], lightofs: -1, lightmap_len: 0 })
+
+    // (planenum, front child, back child); negative = leaf code -(leaf+1):
+    // leaf 0 solid (-1), leaf 1 empty (-2), leaf 2 water (-3).
+    let nodes: Vec<q1fs.BspNode> = []
+    let nspec: Vec<(u64, i16, i16)> = [
+        (7, 1, -1),
+        (8, 2, -1),
+        (9, 3, 7),
+        (10, 4, -1),
+        (11, 5, -1),
+        (12, 6, -1),
+        (13, -2, -1),
+        (14, -3, -2),
+    ]
+    for i in 0..nspec.len() {
+        let (pn, c0, c1) = nspec[i]
+        nodes.push(q1fs.BspNode { planenum: pn, children: [c0, c1], mins: [0, 0, 0], maxs: [0, 0, 0], firstface: 0, numfaces: 0 })
+    }
+    let leafs: Vec<q1fs.BspLeaf> = [
+        q1fs.BspLeaf { contents: q1fs.CONTENTS_SOLID, visofs: -1, mins: [0, 0, 0], maxs: [0, 0, 0], firstmarksurface: 0, nummarksurfaces: 0, ambient_level: [0, 0, 0, 0] },
+        q1fs.BspLeaf { contents: q1fs.CONTENTS_EMPTY, visofs: -1, mins: [0, 0, 0], maxs: [0, 0, 0], firstmarksurface: 0, nummarksurfaces: 0, ambient_level: [0, 0, 0, 0] },
+        q1fs.BspLeaf { contents: q1fs.CONTENTS_WATER, visofs: -1, mins: [0, 0, 0], maxs: [0, 0, 0], firstmarksurface: 0, nummarksurfaces: 0, ambient_level: [0, 0, 0, 0] },
+    ]
+    let submodels: Vec<q1fs.BspSubmodel> = [q1fs.BspSubmodel { mins: [0.0, 0.0, 0.0], maxs: [128.0, 128.0, 128.0], origin: [0.0, 0.0, 0.0], headnode: [0, 0, 0, 0], visleafs: 1, firstface: 0, numfaces: 7 }]
+    let texinfos: Vec<q1fs.TexInfo> = [q1fs.TexInfo { vecs: [[0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]], mipadjust: 1.0, texture: .None, flags: 0 }]
+    let textures: Vec<Option<q1fs.Texture>> = []
+    let anim: Vec<q1fs.AnimLink> = []
+    let clipnodes: Vec<q1fs.BspClipnode> = []
+    let marksurfaces: Vec<u16> = []
+    let lightdata: Vec<u8> = []
+    let lumps: [q1fs.BspLump; 15] = [q1fs.BspLump { fileofs: 0, filelen: 0 }; 15]
+    q1fs.Bsp {
+        version: q1fs.BSPVERSION
+        lumps: lumps
+        planes: planes
+        vertices: verts
+        edges: edges
+        surfedges: surfedges
+        faces: faces
+        texinfos: texinfos
+        textures: textures
+        anim: anim
+        lightdata: lightdata
+        entities: ""
+        nodes: nodes
+        leafs: leafs
+        clipnodes: clipnodes
+        submodels: submodels
+        marksurfaces: marksurfaces
+    }
+}
+
+test "automap_floor_filter" {
+    // Probe base point: bottom-edge midpoint (average of the vertices within
+    // AM_BASE_Z_TOL of the lowest one) moved AM_FLOOR_OFFSET along the face
+    // normal into the air side and AM_PROBE_LIFT above the bottom.
+    let quad: Vec<q1fs.Vertex> = [
+        q1fs.Vertex { position: [0.0, 0.0, 0.0] },
+        q1fs.Vertex { position: [0.0, 64.0, 0.0] },
+        q1fs.Vertex { position: [0.0, 64.0, 128.0] },
+        q1fs.Vertex { position: [0.0, 0.0, 128.0] },
+    ]
+    let (bx, by, bz) = face_probe_base(quad.view_of(), [1.0, 0.0, 0.0])
+    assert bx == 2.0 && by == 32.0 && bz == 2.0
+    let (cx, cy, cz) = face_probe_base(quad.view_of(), [-1.0, 0.0, 0.0])
+    assert cx == -2.0 && cy == 32.0 && cz == 2.0
+    // Sloped face with one lowest corner: the base point is that corner.
+    let tri: Vec<q1fs.Vertex> = [
+        q1fs.Vertex { position: [10.0, 20.0, 0.0] },
+        q1fs.Vertex { position: [10.0, 30.0, 8.0] },
+        q1fs.Vertex { position: [10.0, 30.0, 40.0] },
+    ]
+    let (sx, sy, sz) = face_probe_base(tri.view_of(), [0.0, 1.0, 0.0])
+    assert sx == 10.0 && sy == 22.0 && sz == 2.0
+
+    // Pure decision: buried base or non-empty within AM_FLOOR_PROBE (24).
+    assert probe_floor_ok(q1fs.CONTENTS_SOLID, -1.0)
+    assert probe_floor_ok(q1fs.CONTENTS_WATER, -1.0)
+    assert probe_floor_ok(q1fs.CONTENTS_SLIME, -1.0)
+    assert probe_floor_ok(q1fs.CONTENTS_EMPTY, 3.0)
+    assert probe_floor_ok(q1fs.CONTENTS_EMPTY, 24.0)
+    assert !probe_floor_ok(q1fs.CONTENTS_EMPTY, 24.5)
+    assert !probe_floor_ok(q1fs.CONTENTS_EMPTY, 25.0)
+    assert !probe_floor_ok(q1fs.CONTENTS_EMPTY, 99.0)
+    assert !probe_floor_ok(q1fs.CONTENTS_EMPTY, -1.0)
+
+    // Synthetic room: floor-standing walls kept, ceiling/floating faces
+    // dropped, boundary heights respected, water surface counts as a floor.
+    let bsp = am_test_bsp()
+    // Fixture contents: room empty, below z=0 solid, x>=100 below z=32 water.
+    assert q1fs.hull_point_contents(bsp, 0, 0, [34.0, 32.0, 98.0]) == q1fs.CONTENTS_EMPTY
+    assert q1fs.hull_point_contents(bsp, 0, 0, [2.0, 32.0, 2.0]) == q1fs.CONTENTS_EMPTY
+    assert q1fs.hull_point_contents(bsp, 0, 0, [2.0, 32.0, -1.0]) == q1fs.CONTENTS_SOLID
+    assert q1fs.hull_point_contents(bsp, 0, 0, [122.0, 32.0, 31.0]) == q1fs.CONTENTS_WATER
+    assert q1fs.hull_point_contents(bsp, 0, 0, [114.0, 32.0, -14.0]) == q1fs.CONTENTS_SOLID
+    let am = automap_build(bsp)
+    assert am.faces_seen == 7 && am.faces_wall == 6
+    assert am.faces_floor == 4
+    assert am.segs.len() == 4 && am.liquids == 0
+    // Kept: x=0 (floor), x=64 (base 20 above the floor), x=112 (buried base),
+    // x=120 (rising from water). Dropped: x=32 (hanging ceiling face, bottom
+    // 96 above the floor), x=96 (base 30 above the floor: probe hits at 33).
+    let xs: Vec<i32> = []
+    for i in 0..am.segs.len() {
+        let s = am.segs[i]
+        xs.push(am_round_i64(s.x0).to_i32())
+        assert s.y0 == 0.0 && s.y1 == 64.0 && s.x0 == s.x1
+    }
+    assert xs[0] == 0 && xs[1] == 64 && xs[2] == 112 && xs[3] == 120
+    assert am.min_x == 0.0 && am.max_x == 120.0 && am.min_y == 0.0 && am.max_y == 64.0
+    // Individual face decisions via face_stands_on_floor, for clarity.
+    let pr = bsp.planes[0]
+    let nx = [pr.normal[0], pr.normal[1], pr.normal[2]]
+    for i in 0..6u64 {
+        let vs: Vec<q1fs.Vertex> = []
+        for c in 0..4u64 {
+            let vi = bsp.face_vertex_index(i, c)
+            match vi {
+                .Some(k) => {
+                    vs.push(bsp.vertices[k])
+                }
+                .None => {}
+            }
+        }
+        let ok = face_stands_on_floor(bsp, vs.view_of(), nx)
+        assert ok == (i == 0 || i == 2 || i == 4 || i == 5)
+    }
 }

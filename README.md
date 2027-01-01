@@ -41,7 +41,7 @@ and the QuakeC VM doesn't know anything about Quake.
 | `game/` (`bqgame`) | Server: entity spawn from BSP entities, `SV_ClientThink`/`SV_Physics`, touch/think/pusher/toss/step, entity AABB clipping + hitscan/damage, movers, save/load, changelevel parms, snapshot, console commands |
 | `engine/` (`bqengine`) | SDL2 + OpenGL binary: input, world/brush/alias/sprite/viewmodel renderer, per-pixel lightmaps + 64 lightstyles, dlights + occlusion + flashblend + entity-cast dlight shadows, anisotropic filtering, fixed-function GL + GLSL 1.20 liquid and per-pixel alias-lighting shaders (both with fixed-function fallback), HUD, Tab automap overlay, messages, menus, console, debug overlay, F12 screenshots, audio mixer |
 
-About 50k lines of Blood including tests, 267 tests, `blood check` and `blood lint` clean.
+About 50k lines of Blood including tests, 268 tests, `blood check` and `blood lint` clean.
 
 ## Build and run
 
@@ -152,11 +152,13 @@ The goal is to behave like id's GPL engine, not to reinvent it.
   frame vertex blending, and 10 Hz entity origin + angle interpolation for alias, sprite, pickup and
   brush entities (keyed by edict id, snaps above 128 units or 90°).
 - Front end: HUD sbar (face, health, armor, ammo, red low-ammo/health), crosshair, centerprint and
-  sprint/bprint text, Tab automap overlay (Doom-style top-down line map built from the world BSP
-  faces at map load: vertical walls only, floors/ceilings and sky/sprite faces skipped, liquid-
-  textured walls tinted, deduplicated segments, player arrow rotated by the view yaw, north
-  compass, wheel / `+`/`-` zoom; live — the game keeps running underneath and mouse-look is
-  ignored while it is open), temp-entity particles and beams, SDL audio mixer (spatial
+  sprint/bprint text, Tab automap overlay (Doom-style top-down floor plan built from the world BSP
+  faces at map load: vertical walls that stand on a floor only — the air at each wall's base is
+  probed downward for solid ground or a liquid surface, so ceiling beams/coffers, dome rims,
+  hanging trims and other ceiling structures are left out; floors/ceilings and sky/sprite faces
+  skipped, liquid-textured walls tinted, deduplicated segments, player arrow rotated by the view
+  yaw, north compass, wheel / `+`/`-` zoom; live — the game keeps running underneath and
+  mouse-look is ignored while it is open), temp-entity particles and beams, SDL audio mixer (spatial
   falloff/pan, 24 voices, ambient loops), pause/main/skill/options menus with keyboard + mouse,
   save/load, screenshots, debug overlay, resolution/window modes and a persisted VSync toggle.
 - Options → Enhanced (every non-parity feature as a live, persisted toggle — applies immediately,
@@ -206,7 +208,7 @@ The goal is to behave like id's GPL engine, not to reinvent it.
 | Gap | Why |
 |---|---|
 | Multiplayer / networking | Stub only (`engine/net.blood`; `--listen`/`--connect`/`--net-status` say single-player). The client/server protocol (SVC stream, deltas, prediction) is the biggest piece left and I'm waiting for Blood to settle before writing it. |
-| Automap limits | World model only: brush-entity doors/platforms/buttons and pickup boxes are not drawn (their submodels are outside the world face range), all walls show from the start (no fog of war, no secrets), and the map is a play-mode overlay — free-fly has none. Zoom steps are discrete (1×, 1.5×, 2×, 3×, 4×, 6×, 8×) with no panning; zoomed steps follow the player. |
+| Automap limits | World model only: brush-entity doors/platforms/buttons and pickup boxes are not drawn (their submodels are outside the world face range), all floor-standing walls show from the start (no fog of war, no secrets), and the map is a play-mode overlay — free-fly has none. It is a floor plan: faces that do not rise from a floor (ceiling beams/coffers, dome/octagon rims, hanging trims, upper walls over open space, lintels over doorways) are filtered out by a downward probe at the wall base, so raised balconies and second-storey walls that have open space beneath them are not drawn either. Zoom steps are discrete (1×, 1.5×, 2×, 3×, 4×, 6×, 8×) with no panning; zoomed steps follow the player. |
 | Demo playback/recording | `.dem` files are recorded network message streams. Until the SVC/net layer exists there's nothing to play them through. |
 | Music | Quake's soundtrack is CD audio. It isn't in the `pak` files, so there's nothing to play. |
 | Model shadows | Dlight shadows are per-face lightmap masks driven by entity AABBs (a box-shaped shadow, 16-unit lightmap texels, 12% soft remnant) — no per-triangle silhouette shadows or shadow maps. Screen-space AO and post effects aren't implemented; ambient occlusion is baked into world lightmaps only (world hull occluders, not doors/brush entities). |
