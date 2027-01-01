@@ -389,33 +389,76 @@ pub const INTERP_STEP: f32 = 0.1
 /// steps are <= ~40 units; C CL_RelinkEntities gl_main.c:498 uses 100).
 pub const INTERP_SNAP_DIST: f32 = 128.0
 
-/// Per-entity origin blend state, keyed by `RenderEntity.id` (snapshot order
-/// shifts as entities spawn/die, so a parallel Vec cannot be indexed blindly):
-/// `from` -> `to` over `t` in 0..1; `last` = origin rendered on the previous
-/// frame (for the per-frame delta stat).
-@derive(Copy) pub struct InterpEntry {
+/// Largest single-snapshot angle step (degrees) that is still blended:
+/// |dyaw| (shortest arc), |dpitch| or |droll| above this is a teleport /
+/// respawn / reused edict and snaps (a monster turning at 10 Hz moves well
+/// under this; a spawn facing change is usually 90-180).
+pub const INTERP_SNAP_ANGLE: f32 = 90.0
+
+/// Wrap an angle difference into (-180, 180] (shortest arc).
+pub fn angle_wrap(d0: f32) -> f32 {
+    let d = d0
+    let i: u64 = 0
+    while d > 180.0 && i < 64 {
+        d = d - 360.0
+        i += 1
+    }
+    while d <= -180.0 && i < 64 {
+        d = d + 360.0
+        i += 1
+    }
+    d
+}
+
+/// Blend an angle triple from `a` toward `b` by `t`: yaw (angles[1]) takes
+/// the shortest arc wrapped into (-180, 180], pitch (0) and roll (2) are
+/// linear. Same `t` as the origin blend (10 Hz snapshot cadence).
+pub fn interp_angles(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    let dy = angle_wrap(b[1] - a[1])
+    [a[0] + (b[0] - a[0]) * t, angle_wrap(a[1] + dy * t), a[2] + (b[2] - a[2]) * t]
+}
+
+/// Per-entity blend state (origin + angles), keyed by `RenderEntity.id`
+/// (snapshot order shifts as entities spawn/die, so a parallel Vec cannot be
+/// indexed blindly): `from` -> `to` over `t` in 0..1; `last` = origin rendered
+/// on the previous frame (for the per-frame delta stat); `af`/`at`/`alast` =
+/// the same for the angles; `model` detects an edict reused for another model.
+pub struct InterpEntry {
     pub id: u32 = 0
+    pub model: u32 = 0
     pub from: [f32; 3] = [0.0, 0.0, 0.0]
     pub to: [f32; 3] = [0.0, 0.0, 0.0]
     pub t: f32 = 1.0
     pub last: [f32; 3] = [0.0, 0.0, 0.0]
+    pub af: [f32; 3] = [0.0, 0.0, 0.0]
+    pub at: [f32; 3] = [0.0, 0.0, 0.0]
+    pub alast: [f32; 3] = [0.0, 0.0, 0.0]
 }
 
-/// Renderable origin interpolation state for the snapshot entities (dogs and
+/// Renderable interpolation state for the snapshot entities (dogs and
 /// monsters jump 10-40 units once per 10 Hz think at 120 fps without it).
 /// `entries[i]` is parallel to the current snapshot's entities (entities are
 /// ascending by id; `advance` merge-walks previous entries by id):
-///   - id not seen before -> static at its origin (t = 1, last = origin)
+///   - id not seen before -> static at its origin/angles (t = 1)
+///   - new `model` on an existing id -> hard snap of both origin and angles
+///     (`snaps`), the edict was reused
 ///   - origin == stored `to` -> keep blending, t += dt / INTERP_STEP
 ///   - origin differs: d = |origin - to|; d > INTERP_SNAP_DIST -> snap
 ///     (from = to = origin, t = 1); else from = current lerp(from,to,t),
 ///     to = origin, t = 0. `blends` counts the blended moves, `snaps` the
 ///     teleports; `max_step` = largest blended snapshot step, `max_frame_delta`
 ///     = largest per-frame change of a rendered origin.
+///   - angles: same rule on (pitch, yaw, roll); yaw blends along the shortest
+///     arc (angle_wrap), pitch/roll linear; |step| > INTERP_SNAP_ANGLE on any
+///     axis snaps the angles (`angle_snaps`), else rebases from the current
+///     blended angles and shares t (`angle_blends`). An angle-only change
+///     restarts t at 0 with the origin pinned (from = cur, to unchanged).
 /// Linear blend (Quake CL_LerpPoint is linear; smoothstep would pulse the
-/// velocity at every 10 Hz boundary). Angles are not interpolated. Brush
-/// entities (doors/platforms) move every frame already and keep snapshot
-/// origins; the viewmodel is not interpolated.
+/// velocity at every 10 Hz boundary). Applied to every snapshot kind (alias,
+/// sprite, standalone BSP pickup boxes and brush entities — doors move every
+/// frame, so they blend with the same 0.1 s step, i.e. they trail the server
+/// collision position by ~0.1 s at constant speed). The viewmodel is attached
+/// to the camera and is not interpolated.
 pub struct InterpState {
     pub entries: Vec<InterpEntry>
     pub blends: u64
@@ -427,10 +470,13 @@ pub struct InterpState {
     /// (average = sum / moved_frames).
     pub moved_frames: u64
     pub sum_frame_delta: f32
+    /// Angle blends vs angle snaps (teleports / model change / >90 deg step).
+    pub angle_blends: u64
+    pub angle_snaps: u64
 }
 
 pub fn InterpState.new() -> InterpState {
-    InterpState { entries: [], blends: 0, snaps: 0, max_step: 0.0, max_frame_delta: 0.0, moved_frames: 0, sum_frame_delta: 0.0 }
+    InterpState { entries: [], blends: 0, snaps: 0, max_step: 0.0, max_frame_delta: 0.0, moved_frames: 0, sum_frame_delta: 0.0, angle_blends: 0, angle_snaps: 0 }
 }
 
 pub fn InterpState.reset(mut s: InterpState) {
@@ -441,7 +487,15 @@ pub fn interp_lerp(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
 }
 
-/// Advance every entity's origin blend by `dt` for this frame's snapshot.
+priv fn interp_abs(v: f32) -> f32 {
+    if v < 0.0 {
+        -v
+    } else {
+        v
+    }
+}
+
+/// Advance every entity's origin + angle blend by `dt` for this snapshot.
 pub fn InterpState.advance(mut s: InterpState, entities: [RenderEntity], dt: f32) {
     let next: Vec<InterpEntry> = Vec.with_capacity(entities.len())
     let prev_len = s.entries.len()
@@ -453,31 +507,73 @@ pub fn InterpState.advance(mut s: InterpState, entities: [RenderEntity], dt: f32
         }
         let e = if j < prev_len && s.entries[j].id == re.id {
             let p = s.entries[j]
-            let cur = interp_lerp(p.from, p.to, p.t)
-            let dx = re.origin[0] - p.to[0]
-            let dy = re.origin[1] - p.to[1]
-            let dz = re.origin[2] - p.to[2]
-            if dx == 0.0 && dy == 0.0 && dz == 0.0 {
-                InterpEntry { id: re.id, from: p.from, to: p.to, t: p.t, last: p.last }
+            if p.model != re.model {
+                // Same id, different model: edict reused -> hard reset.
+                s.snaps += 1
+                InterpEntry { id: re.id, model: re.model, from: re.origin, to: re.origin, t: 1.0, last: p.last, af: re.angles, at: re.angles, alast: p.alast }
             } else {
-                let d = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
-                if d > INTERP_SNAP_DIST {
-                    s.snaps += 1
-                    InterpEntry { id: re.id, from: re.origin, to: re.origin, t: 1.0, last: p.last }
-                } else {
-                    s.blends += 1
-                    if d > s.max_step {
-                        s.max_step = d
+                let cur = interp_lerp(p.from, p.to, p.t)
+                let cura = interp_angles(p.af, p.at, p.t)
+                let dx = re.origin[0] - p.to[0]
+                let dy = re.origin[1] - p.to[1]
+                let dz = re.origin[2] - p.to[2]
+                let o_diff = dx != 0.0 || dy != 0.0 || dz != 0.0
+                let o_from = p.from
+                let o_to = p.to
+                let o_t = p.t
+                if o_diff {
+                    let d = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+                    if d > INTERP_SNAP_DIST {
+                        s.snaps += 1
+                        o_from = re.origin
+                        o_to = re.origin
+                        o_t = 1.0
+                    } else {
+                        s.blends += 1
+                        if d > s.max_step {
+                            s.max_step = d
+                        }
+                        o_from = cur
+                        o_to = re.origin
+                        o_t = 0.0
                     }
-                    InterpEntry { id: re.id, from: cur, to: re.origin, t: 0.0, last: p.last }
                 }
+                let dyaw = angle_wrap(re.angles[1] - p.at[1])
+                let dp = re.angles[0] - p.at[0]
+                let dr = re.angles[2] - p.at[2]
+                let a_diff = dp != 0.0 || dyaw != 0.0 || dr != 0.0
+                let a_from = p.af
+                let a_to = p.at
+                if a_diff {
+                    let big = interp_abs(dp) > INTERP_SNAP_ANGLE || interp_abs(dyaw) > INTERP_SNAP_ANGLE || interp_abs(dr) > INTERP_SNAP_ANGLE
+                    if big {
+                        s.angle_snaps += 1
+                        a_from = re.angles
+                        a_to = re.angles
+                        if !o_diff {
+                            o_t = 1.0
+                        }
+                    } else {
+                        s.angle_blends += 1
+                        a_from = cura
+                        a_to = re.angles
+                        if !o_diff {
+                            // Angle-only change: pin the origin where it is and
+                            // restart the shared blend clock.
+                            o_from = cur
+                            o_t = 0.0
+                        }
+                    }
+                }
+                InterpEntry { id: re.id, model: re.model, from: o_from, to: o_to, t: o_t, last: p.last, af: a_from, at: a_to, alast: p.alast }
             }
         } else {
-            InterpEntry { id: re.id, from: re.origin, to: re.origin, t: 1.0, last: re.origin }
+            InterpEntry { id: re.id, model: re.model, from: re.origin, to: re.origin, t: 1.0, last: re.origin, af: re.angles, at: re.angles, alast: re.angles }
         }
         let nt = e.t + dt / INTERP_STEP
-        let e2 = InterpEntry { id: e.id, from: e.from, to: e.to, t: if nt > 1.0 { 1.0 } else { nt }, last: e.last }
+        let e2 = InterpEntry { id: e.id, model: e.model, from: e.from, to: e.to, t: if nt > 1.0 { 1.0 } else { nt }, last: e.last, af: e.af, at: e.at, alast: e.alast }
         let now_pos = interp_lerp(e2.from, e2.to, e2.t)
+        let now_ang = interp_angles(e2.af, e2.at, e2.t)
         let ddx = now_pos[0] - e2.last[0]
         let ddy = now_pos[1] - e2.last[1]
         let ddz = now_pos[2] - e2.last[2]
@@ -489,7 +585,7 @@ pub fn InterpState.advance(mut s: InterpState, entities: [RenderEntity], dt: f32
             s.moved_frames += 1
             s.sum_frame_delta += fdelta
         }
-        next.push(InterpEntry { id: e2.id, from: e2.from, to: e2.to, t: e2.t, last: now_pos })
+        next.push(InterpEntry { id: e2.id, model: e2.model, from: e2.from, to: e2.to, t: e2.t, last: now_pos, af: e2.af, at: e2.at, alast: now_ang })
     }
     s.entries = next
 }
@@ -498,6 +594,16 @@ pub fn InterpState.advance(mut s: InterpState, entities: [RenderEntity], dt: f32
 pub fn InterpState.origin_at(s: InterpState, i: u64) -> [f32; 3] {
     if i < s.entries.len() {
         s.entries[i].last
+    } else {
+        [0.0, 0.0, 0.0]
+    }
+}
+
+/// Rendered angles for snapshot index `i` (the interpolated triple; yaw
+/// along the shortest arc).
+pub fn InterpState.angles_at(s: InterpState, i: u64) -> [f32; 3] {
+    if i < s.entries.len() {
+        s.entries[i].alast
     } else {
         [0.0, 0.0, 0.0]
     }
@@ -948,6 +1054,89 @@ test "interp_math" {
     // reset drops all entries.
     st2.reset()
     assert st2.entries.len() == 0
+
+    // ---- angles (R12) ----
+    // Shortest arc wraps into (-180, 180].
+    assert angle_wrap(10.0) > 9.99 && angle_wrap(10.0) < 10.01
+    assert angle_wrap(350.0) > -10.01 && angle_wrap(350.0) < -9.99
+    assert angle_wrap(-350.0) > 9.99 && angle_wrap(-350.0) < 10.01
+    assert angle_wrap(180.0) == 180.0 && angle_wrap(-180.0) == 180.0
+    // Yaw 350 -> 10 blends +20 through 0 (not -340); the result is wrapped
+    // back into (-180, 180] (360 -> 0, 190 -> -170).
+    let ia = interp_angles([0.0, 350.0, 0.0], [0.0, 10.0, 0.0], 0.5)
+    assert ia[1] > -0.01 && ia[1] < 0.01
+    let ia2 = interp_angles([0.0, 350.0, 0.0], [0.0, 10.0, 0.0], 0.25)
+    assert ia2[1] > -5.01 && ia2[1] < -4.99
+    // Pitch and roll are linear; yaw wraps.
+    let ib = interp_angles([-20.0, 10.0, 4.0], [20.0, 30.0, -4.0], 0.5)
+    assert ib[0] == 0.0 && ib[1] > 19.99 && ib[1] < 20.01 && ib[2] == 0.0
+    // Yaw turning monster at 10 Hz: 30 deg steps at 120 fps blend smoothly.
+    let st3 = InterpState.new()
+    let z90: [f32; 3] = [0.0, 90.0, 0.0]
+    let t1: Vec<RenderEntity> = [RenderEntity { id: 11, model: 1, origin: [0.0, 0.0, 0.0], angles: z90, frame: 0, skin: 0, effects: 0 }]
+    st3.advance(t1.view_of(), 0.008333333)
+    assert st3.angle_blends == 0 && st3.angle_snaps == 0 && st3.angles_at(0)[1] == 90.0
+    let t2: Vec<RenderEntity> = [RenderEntity { id: 11, model: 1, origin: [0.0, 0.0, 0.0], angles: [0.0, 120.0, 0.0], frame: 0, skin: 0, effects: 0 }]
+    st3.advance(t2.view_of(), 0.008333333)
+    assert st3.angle_blends == 1 && st3.angle_snaps == 0 && st3.blends == 0
+    assert st3.entries[0].af[1] == 90.0 && st3.entries[0].at[1] == 120.0
+    // 1/12 of the 30 deg step after one frame -> 92.5.
+    let a0 = st3.angles_at(0)[1]
+    assert a0 > 92.4 && a0 < 92.6
+    for _ in 0..20 {
+        st3.advance(t2.view_of(), 0.008333333)
+    }
+    assert st3.angles_at(0)[1] == 120.0 && st3.entries[0].t == 1.0
+    // Shortest arc across 0: 170 -> -170 turns +20 through 180, not -340.
+    let t3: Vec<RenderEntity> = [RenderEntity { id: 11, model: 1, origin: [0.0, 0.0, 0.0], angles: [0.0, 170.0, 0.0], frame: 0, skin: 0, effects: 0 }]
+    st3.advance(t3.view_of(), 0.008333333)
+    for _ in 0..20 {
+        st3.advance(t3.view_of(), 0.008333333)
+    }
+    assert st3.angles_at(0)[1] == 170.0
+    let t4: Vec<RenderEntity> = [RenderEntity { id: 11, model: 1, origin: [0.0, 0.0, 0.0], angles: [0.0, -170.0, 0.0], frame: 0, skin: 0, effects: 0 }]
+    st3.advance(t4.view_of(), 0.008333333)
+    assert st3.angle_blends == 3 && st3.angle_snaps == 0
+    assert st3.entries[0].af[1] == 170.0 && st3.entries[0].at[1] == -170.0
+    let a1 = st3.angles_at(0)[1]
+    assert a1 > 171.6 && a1 < 171.8
+    for _ in 0..20 {
+        st3.advance(t4.view_of(), 0.008333333)
+    }
+    assert st3.angles_at(0)[1] == -170.0
+    // A > 90 deg angle step snaps (teleport / face change): no blend counted.
+    let t5: Vec<RenderEntity> = [RenderEntity { id: 11, model: 1, origin: [0.0, 0.0, 0.0], angles: [0.0, 0.0, 0.0], frame: 0, skin: 0, effects: 0 }]
+    st3.advance(t5.view_of(), 0.008333333)
+    // -170 -> 0 is +170 (> 90): snap.
+    assert st3.angle_snaps == 1 && st3.angle_blends == 3 && st3.angles_at(0)[1] == 0.0
+    // Pitch and roll blend linearly alongside yaw.
+    let t6: Vec<RenderEntity> = [RenderEntity { id: 11, model: 1, origin: [0.0, 0.0, 0.0], angles: [20.0, 40.0, -10.0], frame: 0, skin: 0, effects: 0 }]
+    st3.advance(t6.view_of(), 0.05)
+    assert st3.angle_blends == 4 && st3.angle_snaps == 1
+    // Half the step (t = 0.5 after the 0.05 s advance): pitch 10, yaw 20, roll -5.
+    let a2 = st3.angles_at(0)
+    assert a2[0] > 9.99 && a2[0] < 10.01 && a2[1] > 19.99 && a2[1] < 20.01 && a2[2] > -5.01 && a2[2] < -4.99
+    // Model change on the same id: hard snap of origin and angles.
+    let t7: Vec<RenderEntity> = [RenderEntity { id: 11, model: 2, origin: [50.0, 0.0, 0.0], angles: [0.0, 300.0, 0.0], frame: 0, skin: 0, effects: 0 }]
+    st3.advance(t7.view_of(), 0.008333333)
+    assert st3.snaps == 1 && st3.angles_at(0)[1] == -60.0 && st3.origin_at(0)[0] == 50.0
+    // Angle-only change mid-origin-blend keeps the origin blend running.
+    let st4 = InterpState.new()
+    let u1: Vec<RenderEntity> = [RenderEntity { id: 3, model: 1, origin: [0.0, 0.0, 0.0], angles: [0.0, 0.0, 0.0], frame: 0, skin: 0, effects: 0 }]
+    st4.advance(u1.view_of(), 0.008333333)
+    let u2: Vec<RenderEntity> = [RenderEntity { id: 3, model: 1, origin: [20.0, 0.0, 0.0], angles: [0.0, 30.0, 0.0], frame: 0, skin: 0, effects: 0 }]
+    st4.advance(u2.view_of(), 0.05)
+    // Origin 0 -> 20 and angles 0 -> 30 both at t = 0.5: x 10, yaw 15.
+    assert st4.origin_at(0)[0] > 9.99 && st4.origin_at(0)[0] < 10.01 && st4.angles_at(0)[1] > 14.99 && st4.angles_at(0)[1] < 15.01
+    assert st4.blends == 1 && st4.angle_blends == 1
+    let u3: Vec<RenderEntity> = [RenderEntity { id: 3, model: 1, origin: [20.0, 0.0, 0.0], angles: [0.0, 50.0, 0.0], frame: 0, skin: 0, effects: 0 }]
+    st4.advance(u3.view_of(), 0.008333333)
+    // Angle-only step mid-origin-blend: angles rebased from 15 toward 50
+    // (+35) -> 15 + 35/12 = 17.9; the origin blend keeps running 10 -> 20
+    // (10 + 10/12 = 10.83), it is not restarted or pinned.
+    let uy = st4.angles_at(0)[1]
+    let ux = st4.origin_at(0)[0]
+    assert st4.angle_blends == 2 && st4.blends == 1 && uy > 17.9 && uy < 18.0 && ux > 10.82 && ux < 10.85
 }
 
 test "alias_dlight_rgb_math" {

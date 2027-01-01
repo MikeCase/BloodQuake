@@ -366,14 +366,26 @@ priv struct PlayRender {
     /// has its own textures + a small lightmap atlas (atlas textures live in
     /// `texture_ids` so `clear_play_textures` frees them).
     bsp_ids: Vec<u64>
+    /// ModelId per cached instance (an edict id reused for another model
+    /// rebuilds the instance in place).
+    bsp_models: Vec<u64>
     bsp_lit: Vec<Vec<LitBatch>>
     bsp_lms: Vec<LightmapSet>
+    /// Occlusion cache per standalone BSP instance (world-space face frames).
+    bsp_occ: Vec<OcclCache>
+    /// World origin / angles the instance's lightmap frames were placed for.
+    bsp_o: Vec<[f32; 3]>
+    bsp_a: Vec<[f32; 3]>
     /// Per-snapshot-index alias light cache: recomputed only when the entity
     /// origin moved or the lightstyle epoch changed (static items pickups and
     /// monsters standing still sample the lightmap once).
     light_cache: Vec<LcEntry>
     /// Alias entities that got a dlight set (dset.count > 0) this frame.
     alias_dl_ents: u64
+    /// Alias dlight entries dropped by occlusion this frame (shadowed entity
+    /// <-> light pairs) and over the whole run.
+    alias_dl_dropped: u64
+    alias_dl_dropped_total: u64
     warnings: u64
     entity_brush: u64
     entity_bsp: u64
@@ -463,26 +475,63 @@ priv fn sprite_tex(mut pr: PlayRender, store: q1fs.ModelStore, id: q1fs.ModelId,
     tex
 }
 
-/// Get (or build once) the lit draw data for a standalone BSP model
-/// (`maps/b_*.bsp`, ModelHandle.BspModel): expand its own WorldTexture list to
-/// GL textures (mips), pack `BspModelData.lightmaps` into a small
-/// LM_MODEL_ATLAS_SIZE LightmapSet (filled + uploaded with the default
-/// lightstyle value; lightstyles are re-applied every frame in run_play like
-/// the world atlases) and convert its WorldBatches to LitBatches (base uv +
-/// atlas lightmap uv; vertices with lm == 0xFFFFFFFF get the white texel).
-/// Empty lightmaps -> an empty set -> every LitBatch has lightmap 0, which
-/// disables unit 1 in `draw_lit_mesh` (unlit white fallback).
-/// Returns the cache index in `pr.bsp_lit`, or .None on failure.
-priv fn bsp_model_batches(mut pr: PlayRender, store: q1fs.ModelStore, id: q1fs.ModelId) -> Option<u64> needs { Gl } {
-    let key = id.to_u64()
+/// Move a LightmapSet's face frames from model-local to world space for the
+/// brush transform T(p) = origin + R(angles) * p with R = brush_vertex
+/// (Rz(yaw) Ry(+pitch) Rx(roll), the R_DrawBrushModel matrix). The model's
+/// own FaceLightmap origin/s_step/t_step are model-local; moving them lets the
+/// world-space dlight pass (`update_lit`) and the occlusion tracer (which
+/// works on world positions) treat a pickup box exactly like the world.
+priv fn bsp_place_frames(mut lms: LightmapSet, lightmaps: [q1fs.FaceLightmap], o: [f32; 3], a: [f32; 3]) {
+    for fi in 0..lms.faces.len() {
+        if fi >= lightmaps.len() {
+            break
+        }
+        let src = lightmaps[fi]
+        let (rx, ry, rz) = brush_vertex(a, src.origin[0], src.origin[1], src.origin[2])
+        let (sx, sy, sz) = brush_vertex(a, src.s_step[0], src.s_step[1], src.s_step[2])
+        let (tx, ty, tz) = brush_vertex(a, src.t_step[0], src.t_step[1], src.t_step[2])
+        lms.faces[fi].origin = [o[0] + rx, o[1] + ry, o[2] + rz]
+        lms.faces[fi].s_step = [sx, sy, sz]
+        lms.faces[fi].t_step = [tx, ty, tz]
+    }
+}
+
+/// Get (or build once) the lit draw data for one standalone BSP model ENTITY
+/// (`maps/b_*.bsp`, ModelHandle.BspModel — the pickup boxes). Keyed by entity
+/// id (`pr.bsp_ids`) with its own small LM_MODEL_ATLAS_SIZE LightmapSet and
+/// GL atlas, its own OcclCache and its model's textures expanded to GL
+/// textures (mips). The lightmap face frames are placed in WORLD space with
+/// `bsp_place_frames` so `update_lit` receives world-space dlights and the
+/// occlusion helper traces real world positions. `lms.fill()` runs here (base
+/// lightmaps; the per-frame dlight/style pass then keeps the atlas current).
+/// An instance whose edict now carries another model rebuilds in place; a
+/// transform change re-places the frames and resets the occlusion cache.
+/// Empty lightmaps -> an empty set -> every LitBatch has lightmap 0 (unit 1
+/// off, unlit white fallback). Returns the cache index or .None on failure.
+priv fn bsp_model_batches(mut pr: PlayRender, store: q1fs.ModelStore, ent: u32, o: [f32; 3], a: [f32; 3], id: q1fs.ModelId) -> Option<u64> needs { Gl } {
+    let key = ent.to_u64()
+    let mid = id.to_u64()
+    let slot: u64 = 0xFFFFFFFFFFFFFFFF
     for i in 0..pr.bsp_ids.len() {
         if pr.bsp_ids[i] == key {
-            return .Some(i)
+            slot = i
         }
     }
     let .Some(data) = store.bsp_model(id) else {
         pr.warnings += 1
         return .None
+    }
+    if slot != 0xFFFFFFFFFFFFFFFF && pr.bsp_models[slot] == mid {
+        // Existing instance: if the entity moved/rotated, re-place the frames.
+        let moved = pr.bsp_o[slot][0] != o[0] || pr.bsp_o[slot][1] != o[1] || pr.bsp_o[slot][2] != o[2] || pr.bsp_a[slot][0] != a[0] || pr.bsp_a[slot][1] != a[1] || pr.bsp_a[slot][2] != a[2]
+        if moved {
+            bsp_place_frames(mut pr.bsp_lms[slot], data.lightmaps.view_of(), o, a)
+            pr.bsp_o[slot] = o
+            pr.bsp_a[slot] = a
+            pr.bsp_occ[slot].reset()
+            pr.bsp_lms[slot].dl_version = 0xFFFFFFFFFFFFFFFF
+        }
+        return .Some(slot)
     }
     let tex_count = data.textures.len()
     let tids: Vec<u32> = Vec.with_capacity(tex_count)
@@ -500,22 +549,39 @@ priv fn bsp_model_batches(mut pr: PlayRender, store: q1fs.ModelStore, id: q1fs.M
         }
         tids.push(tex)
     }
-    let lms = lm_build_set_sized(data.lightmaps.view_of(), LM_MODEL_ATLAS_SIZE)
-    lms.fill()
-    lms.upload()
-    for ai in 0..lms.atlases.len() {
-        let at = lms.atlas_tex(ai)
+    let lms0 = lm_build_set_sized(data.lightmaps.view_of(), LM_MODEL_ATLAS_SIZE)
+    bsp_place_frames(mut lms0, data.lightmaps.view_of(), o, a)
+    lms0.fill()
+    lms0.upload()
+    for ai in 0..lms0.atlases.len() {
+        let at = lms0.atlas_tex(ai)
         if at != 0 {
             pr.texture_ids.push(at)
         }
     }
     let sky0: Vec<SkyBatch> = []
     let turb0: Vec<TurbBatch> = []
-    let conv = convert_world_batches(data.batches.view_of(), tids.view_of(), lms, data.textures.view_of(), mut sky0, mut turb0)
-    pr.bsp_ids.push(key)
-    pr.bsp_lit.push(conv.0)
-    pr.bsp_lms.push(lms)
-    .Some(pr.bsp_ids.len() - 1)
+    let conv = convert_world_batches(data.batches.view_of(), tids.view_of(), lms0, data.textures.view_of(), mut sky0, mut turb0)
+    let occ = OcclCache.new()
+    if slot == 0xFFFFFFFFFFFFFFFF {
+        pr.bsp_ids.push(key)
+        pr.bsp_models.push(mid)
+        pr.bsp_lit.push(conv.0)
+        pr.bsp_lms.push(lms0)
+        pr.bsp_occ.push(occ)
+        pr.bsp_o.push(o)
+        pr.bsp_a.push(a)
+        slot = pr.bsp_ids.len() - 1
+    } else {
+        // Same edict id, different model: overwrite the slot.
+        pr.bsp_models[slot] = mid
+        pr.bsp_lit[slot] = conv.0
+        pr.bsp_lms[slot] = lms0
+        pr.bsp_occ[slot] = occ
+        pr.bsp_o[slot] = o
+        pr.bsp_a[slot] = a
+    }
+    .Some(slot)
 }
 
 /// Count snapshot entities by ModelStore handle kind:
@@ -552,12 +618,15 @@ pub fn snapshot_counts(store: q1fs.ModelStore, entities: [RenderEntity]) -> (u64
 ///   - Sprite -> camera-facing billboard quad (`store.sprite`), fullbright
 ///     (C R_DrawSpriteModel) RGBA alpha test.
 ///   - None -> placeholder count.
-/// Alias/Sprite/BspModel entities are drawn at `interp.origin_at(i)` (the
-/// 10 Hz origin blend, entity_models.blood InterpState) and lit with the
-/// cached R_LightPoint base + per-vertex dlight RGB at that origin;
-/// brush entities keep the snapshot origin (doors move every frame already).
-/// Counts are recorded in `pr` for the end-of-run summary.
-priv fn draw_snapshot_entities(mut pr: PlayRender, store: q1fs.ModelStore, brush_meshes: [Vec<LitBatch>], entities: [RenderEntity], camera: Camera, bsp: q1fs.Bsp, styles: LightStyles, style_epoch: u64, anim: AnimState, interp: InterpState, dls: DlightState, now: f32) needs { Gl } {
+/// Every entity kind — brush, alias, sprite, standalone BSP — is drawn at
+/// `interp.origin_at(i)` and `interp.angles_at(i)` (the 10 Hz origin + angle
+/// blend, entity_models.blood InterpState) and lit with the cached
+/// R_LightPoint base + per-vertex dlight RGB at that origin. Alias dlights are
+/// shadowed per entity: `alias_dl_occlude` drops a light that cannot see the
+/// entity origin through the world hull (only the lights the alias set
+/// selected are traced, at most 4 per entity). Counts are recorded in `pr`
+/// for the end-of-run summary.
+priv fn draw_snapshot_entities(mut pr: PlayRender, store: q1fs.ModelStore, brush_meshes: [Vec<LitBatch>], entities: [RenderEntity], camera: Camera, bsp: q1fs.Bsp, phys: q1fs.PhysWorld, styles: LightStyles, style_epoch: u64, anim: AnimState, interp: InterpState, dls: DlightState, now: f32) needs { Gl } {
     pr.sprites.clear()
     pr.entity_brush = 0
     pr.entity_bsp = 0
@@ -565,6 +634,7 @@ priv fn draw_snapshot_entities(mut pr: PlayRender, store: q1fs.ModelStore, brush
     pr.entity_sprite = 0
     pr.entity_placeholder = 0
     pr.alias_dl_ents = 0
+    pr.alias_dl_dropped = 0
     if pr.light_cache.len() < entities.len() {
         pr.light_cache = Vec.filled(entities.len(), LcEntry {})
     }
@@ -582,11 +652,13 @@ priv fn draw_snapshot_entities(mut pr: PlayRender, store: q1fs.ModelStore, brush
                 if sub_count == 0 {
                     continue
                 }
+                let bo = interp.origin_at(i)
+                let ba = interp.angles_at(i)
                 Gl.push_matrix()
-                Gl.translatef(re.origin[0], re.origin[1], re.origin[2])
-                Gl.rotatef(re.angles[1], 0.0, 0.0, 1.0)
-                Gl.rotatef(re.angles[0], 0.0, 1.0, 0.0)
-                Gl.rotatef(re.angles[2], 1.0, 0.0, 0.0)
+                Gl.translatef(bo[0], bo[1], bo[2])
+                Gl.rotatef(ba[1], 0.0, 0.0, 1.0)
+                Gl.rotatef(ba[0], 0.0, 1.0, 0.0)
+                Gl.rotatef(ba[2], 1.0, 0.0, 0.0)
                 for bi in 0..sub_count {
                     draw_lit_mesh(brush_meshes[sm][bi].texture, brush_meshes[sm][bi].lightmap, brush_meshes[sm][bi].mesh.view_of())
                 }
@@ -594,19 +666,21 @@ priv fn draw_snapshot_entities(mut pr: PlayRender, store: q1fs.ModelStore, brush
                 pr.entity_brush += 1
             }
             .BspModel { .. } => {
-                // Standalone brush model (maps/b_*.bsp): shared cached GL
-                // batches in map-local coordinates, entity origin + the
-                // R_DrawBrushModel transform (Rz(yaw) Ry(+pitch) Rx(roll)).
-                let cached = bsp_model_batches(mut pr, store, id)
+                // Standalone brush model (maps/b_*.bsp): per-entity cached
+                // GL batches in map-local coordinates (own lightmap atlas
+                // whose face frames are placed in world space), entity origin
+                // + the R_DrawBrushModel transform (Rz(yaw) Ry(+pitch) Rx(roll)).
+                let o = interp.origin_at(i)
+                let ang = interp.angles_at(i)
+                let cached = bsp_model_batches(mut pr, store, re.id, o, ang, id)
                 if cached is .Some(k) {
                     let count = pr.bsp_lit[k].len()
                     if count > 0 {
-                        let o = interp.origin_at(i)
                         Gl.push_matrix()
                         Gl.translatef(o[0], o[1], o[2])
-                        Gl.rotatef(re.angles[1], 0.0, 0.0, 1.0)
-                        Gl.rotatef(re.angles[0], 0.0, 1.0, 0.0)
-                        Gl.rotatef(re.angles[2], 1.0, 0.0, 0.0)
+                        Gl.rotatef(ang[1], 0.0, 0.0, 1.0)
+                        Gl.rotatef(ang[0], 0.0, 1.0, 0.0)
+                        Gl.rotatef(ang[2], 1.0, 0.0, 0.0)
                         for bi in 0..count {
                             draw_lit_mesh(pr.bsp_lit[k][bi].texture, pr.bsp_lit[k][bi].lightmap, pr.bsp_lit[k][bi].mesh.view_of())
                         }
@@ -649,16 +723,24 @@ priv fn draw_snapshot_entities(mut pr: PlayRender, store: q1fs.ModelStore, brush
                     pr.light_cache[i] = LcEntry { o, epoch: style_epoch, raw }
                 }
                 let shade = alias_light_values(raw, false).1
-                let dset = dl_alias_set(dls, now, o)
+                let dset0 = dl_alias_set(dls, now, o)
+                // R12: shadow the per-entity dlights (trace light -> entity
+                // origin through the world hull; blocked lights are dropped).
+                let dset = alias_dl_occlude(dset0, phys, o)
+                let dropped = dset0.count - dset.count
+                if dropped > 0 {
+                    pr.alias_dl_dropped += dropped
+                }
                 if dset.count > 0 {
                     pr.alias_dl_ents += 1
                 }
+                let aang = interp.angles_at(i)
                 let ae = anim.entry(i)
                 if ae.model == re.model && ae.prev != ae.cur && ae.t < 1.0 {
-                    let meshb = mdl_mesh_blend_dl(mdl, ae.prev.to_i64(), ae.cur.to_i64(), ae.t, o, re.angles, shade, dset)
+                    let meshb = mdl_mesh_blend_dl(mdl, ae.prev.to_i64(), ae.cur.to_i64(), ae.t, o, aang, shade, dset)
                     draw_textured_mesh(tex, meshb.view_of())
                 } else {
-                    let mesh = mdl_mesh_dl(mdl, re.frame.to_i64(), o, re.angles, shade, dset)
+                    let mesh = mdl_mesh_dl(mdl, re.frame.to_i64(), o, aang, shade, dset)
                     draw_textured_mesh(tex, mesh.view_of())
                 }
                 pr.entity_alias += 1
@@ -761,8 +843,12 @@ priv fn clear_play_textures(mut pr: PlayRender) needs { Gl } {
     pr.texture_ids.clear()
     pr.tex_cache = Map.new<str, u32>()
     pr.bsp_ids.clear()
+    pr.bsp_models.clear()
     pr.bsp_lit.clear()
     pr.bsp_lms.clear()
+    pr.bsp_occ.clear()
+    pr.bsp_o.clear()
+    pr.bsp_a.clear()
     pr.light_cache.clear()
 }
 
@@ -983,10 +1069,16 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
         texture_ids: Vec.with_capacity(32)
         sprites: Vec.with_capacity(8)
         bsp_ids: []
+        bsp_models: []
         bsp_lit: []
         bsp_lms: []
+        bsp_occ: []
+        bsp_o: []
+        bsp_a: []
         light_cache: Vec.new<LcEntry>()
         alias_dl_ents: 0
+        alias_dl_dropped: 0
+        alias_dl_dropped_total: 0
         warnings: 0
         entity_brush: 0
         entity_bsp: 0
@@ -1222,6 +1314,15 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
     // R9: dynamic lights + entity origin interpolation, and the previous
     // view_effects / weaponframe used for the player muzzle-flash edge.
     let dls = DlightState.new()
+    let occ = OcclCache.new()
+    // --freeze-styles: every lightstyle pinned to 'm' (264); used in place of
+    // game.srv.lightstyles for the lightmap fills so A/B captures are stable.
+    let frozen_styles: Vec<str> = []
+    if opts.freeze_styles {
+        for _ in 0..LM_STYLES {
+            frozen_styles.push("m")
+        }
+    }
     let interp = InterpState.new()
     let prev_view_effects: u32 = 0
     let prev_weaponframe: f32 = 0.0
@@ -1627,6 +1728,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
             fx.reset()
             fx.consume(game.srv.tempents.view_of(), game.srv.particles.view_of())
             dls.reset()
+            occ.reset()
             interp.reset()
             prev_view_effects = 0
             prev_weaponframe = 0.0
@@ -1661,6 +1763,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
                     fx.reset()
                     fx.consume(game.srv.tempents.view_of(), game.srv.particles.view_of())
                     dls.reset()
+                    occ.reset()
                     interp.reset()
                     prev_view_effects = 0
                     prev_weaponframe = 0.0
@@ -1735,6 +1838,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
             fx.reset()
             fx.consume(game.srv.tempents.view_of(), game.srv.particles.view_of())
             dls.reset()
+            occ.reset()
             interp.reset()
             prev_view_effects = 0
             prev_weaponframe = 0.0
@@ -1922,14 +2026,26 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
             // rebuild + re-upload the lightmap atlases when any of the 64
             // values changed (~10 Hz for flickering styles).
             let t_lm0 = std.perf.now_ns()
-            if scene.lightmaps.update_lit(game.srv.lightstyles.view_of(), snap.time, dls) {
+            let style_strs: [str] = if opts.freeze_styles { frozen_styles.view_of() } else { game.srv.lightstyles.view_of() }
+            // R12 dlight occlusion: per-light visibility grids + per-face masks
+            // for the world lightmaps (no-op while dls.version is unchanged).
+            // Traces against the game's PhysWorld: world hull + live SOLID_BSP
+            // brush entities (doors); SOLID_BBOX monsters do not occlude.
+            if !opts.no_dlight_occl {
+                occl_update(mut occ, game.srv.phys, scene.lightmaps, dls, snap.time)
+            }
+            if scene.lightmaps.update_lit(style_strs, snap.time, dls, occ) {
                 lm_last_change_time = snap.time
             }
-            // Standalone BSP pickup models share the lightstyles + dlights: each
-            // model's small atlas rebuilds only when a style changed or a live
-            // dlight reaches it (dirty-face block uploads).
-            for m in mut pr.bsp_lms {
-                m.update_lit(game.srv.lightstyles.view_of(), snap.time, dls)
+            // Standalone BSP pickup models (one LightmapSet + Atlas per entity
+            // instance, face frames in world space): same lightstyles, dlights
+            // and occlusion as the world; each small atlas rebuilds only when
+            // a style changed or a live dlight reaches it.
+            for k in 0..pr.bsp_lms.len() {
+                if !opts.no_dlight_occl {
+                    occl_update(mut pr.bsp_occ[k], game.srv.phys, pr.bsp_lms[k], dls, snap.time)
+                }
+                pr.bsp_lms[k].update_lit(style_strs, snap.time, dls, pr.bsp_occ[k])
             }
             let lm_us = (std.perf.now_ns() - t_lm0).to_f64() * 0.001
             lm_update_us_sum += lm_us
@@ -1986,6 +2102,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
                     anim.reset()
                     vm_anim = AnimEntry {}
                     dls.reset()
+                    occ.reset()
                     interp.reset()
                     prev_view_effects = 0
                     prev_weaponframe = 0.0
@@ -2022,7 +2139,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
         begin_frame_3d(camera, screen_w, screen_h)
         Gl.clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
         draw_world_scene(scene, camera, snap.time)
-        draw_snapshot_entities(mut pr, game.srv.models, scene.brush_meshes.view_of(), snap.entities.view_of(), camera, bsp, scene.lightmaps.styles, scene.lightmaps.style_changes, anim, interp, dls, snap.time)
+        draw_snapshot_entities(mut pr, game.srv.models, scene.brush_meshes.view_of(), snap.entities.view_of(), camera, bsp, game.srv.phys, scene.lightmaps.styles, scene.lightmaps.style_changes, anim, interp, dls, snap.time)
         draw_fx(fx, pr.palette, camera)
         // gl_flashblend: additive halo quad per live dlight (GLQuake
         // R_RenderDlights) over the world/entities/fx and under the viewmodel.
@@ -2229,7 +2346,32 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
     }
     out.push_str("dlights: spawned=${dls.spawned} active_peak=${dls.active_peak} rebuilds=$dl_lm_rebuilds fx_entities=$fx_entity_lights dl_faces=${scene.lightmaps.dl_faces_total} last=${scene.lightmaps.dl_faces} flashblend=${bool_text(!opts.no_flashblend && halo_tex != 0)} alias_lit=${pr.alias_dl_ents}\n")
     let interp_avg = if interp.moved_frames > 0 { interp.sum_frame_delta / interp.moved_frames.to_f32() } else { 0.0 }
-    out.push_str("entity interp: blends=${interp.blends} snaps=${interp.snaps} max_step=${fmt1(interp.max_step)} max_frame_delta=${fmt2(interp.max_frame_delta)} moved_frames=${interp.moved_frames} avg_frame_delta=${fmt2(interp_avg)} dt_clamped=$dt_clamped\n")
+    out.push_str("entity interp: blends=${interp.blends} snaps=${interp.snaps} angle_blends=${interp.angle_blends} angle_snaps=${interp.angle_snaps} max_step=${fmt1(interp.max_step)} max_frame_delta=${fmt2(interp.max_frame_delta)} moved_frames=${interp.moved_frames} avg_frame_delta=${fmt2(interp_avg)} dt_clamped=$dt_clamped\n")
+    // R12 dlight occlusion: grid builds, traces and time (occl_update no-ops
+    // while the dlight set is unchanged, so updates == dlight-version changes).
+    let occ_ms = occ.ns.to_f64() * 0.000001
+    let occ_max_ms = occ.max_ns.to_f64() * 0.000001
+    let occ_last_ms = occ.last_ns.to_f64() * 0.000001
+    out.push_str("occl: traces=${occ.traces} traces_last=${occ.traced_last} blocked=${occ.blocked} blocked_last=${occ.blocked_last} builds=${occ.builds} faces=${occ.faces_built} updates=${occ.updates} mask_faces=${occ.mask_faces} total_ms=${fmt2(occ_ms.to_f32())} max_ms=${fmt2(occ_max_ms.to_f32())} last_ms=${fmt2(occ_last_ms.to_f32())} alias_dropped=${pr.alias_dl_dropped_total}\n")
+    // R12 standalone BSP pickup instances: each has its own LightmapSet +
+    // OcclCache (world-space face frames); aggregate their counters here.
+    let pk_builds: u64 = 0
+    let pk_faces: u64 = 0
+    let pk_updates: u64 = 0
+    let pk_masks: u64 = 0
+    let pk_traces: u64 = 0
+    let pk_dl_reb: u64 = 0
+    let pk_ns: u64 = 0
+    for k in 0..pr.bsp_lms.len() {
+        pk_dl_reb += pr.bsp_lms[k].dl_rebuilds
+        pk_builds += pr.bsp_occ[k].builds
+        pk_faces += pr.bsp_occ[k].faces_built
+        pk_updates += pr.bsp_occ[k].updates
+        pk_masks += pr.bsp_occ[k].mask_faces
+        pk_traces += pr.bsp_occ[k].traces
+        pk_ns += pr.bsp_occ[k].ns
+    }
+    out.push_str("pickups: instances=${pr.bsp_lms.len()} dl_rebuilds=$pk_dl_reb occl_builds=$pk_builds occl_faces=$pk_faces occl_updates=$pk_updates occl_mask_faces=$pk_masks occl_traces=$pk_traces occl_ms=${fmt2((pk_ns.to_f64() * 0.000001).to_f32())}\n")
     // Entity-light sanity: R_LightPoint raw value at the final view origin and
     // the R_DrawAliasModel (ambient, shadelight/200) result.
     let view_raw = light_at(bsp, snap.view.origin, scene.lightmaps.styles)

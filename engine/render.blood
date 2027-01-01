@@ -53,6 +53,10 @@ pub extern service Gl {
     fn tex_sub_image_2d(target: u32, level: i32, xoffset: i32, yoffset: i32, width: i32, height: i32, format: u32, kind: u32, @ptr pixels: [u8]) = "glTexSubImage2D"
     fn read_pixels(x: i32, y: i32, width: i32, height: i32, format: u32, kind: u32, @ptr pixels: [u8]) = "glReadPixels"
     fn tex_parameteri(target: u32, pname: u32, param: i32) = "glTexParameteri"
+    // GL 1.0/1.1 (exported directly by libGL and opengl32.dll): anisotropic
+    // filtering extension (R12).
+    fn tex_parameterf(target: u32, pname: u32, param: f32) = "glTexParameterf"
+    fn get_floatv(pname: u32, @ptr mut params: [f32]) = "glGetFloatv"
     fn alpha_func(func: u32, threshold: f32) = "glAlphaFunc"
     fn blend_func(sfactor: u32, dfactor: u32) = "glBlendFunc"
     // client-side arrays and indexed draw
@@ -121,6 +125,14 @@ priv const GL_TEXTURE_ENV: u32 = 0x2300
 priv const GL_TEXTURE_ENV_MODE: u32 = 0x2200
 priv const GL_MODULATE: i32 = 0x2100
 pub const GL_LUMINANCE: u32 = 0x1909
+/// GL_EXTENSIONS (glGetString) and the GL_EXT_texture_filter_anisotropic
+/// tokens (glext.h; glGetString(GL_EXTENSIONS) substring test, GL 1.x compat).
+pub const GL_EXTENSIONS: u32 = 0x1F03
+pub const GL_TEXTURE_MAX_ANISOTROPY_EXT: u32 = 0x84FE
+pub const GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT: u32 = 0x84FF
+/// Anisotropy requested on mipmapped textures when the extension is present:
+/// min(ANISO_MAX, GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT).
+pub const ANISO_MAX: f32 = 8.0
 
 /// Vertical field of view in radians: 74 deg, matching GLQuake's 90 deg horizontal
 /// at 4:3 (2*atan(tan(45) * 3/4) = 73.74 deg).
@@ -337,6 +349,95 @@ pub fn upload_texture_rgba(width: u64, height: u64, rgba: [u8]) -> u32 needs { G
 /// base, each next level half size): MIN_FILTER GL_LINEAR_MIPMAP_LINEAR when
 /// more than one level was given (else GL_LINEAR), MAG_FILTER GL_LINEAR,
 /// REPEAT. Used for world textures (q1fs WorldTexture.mips).
+/// Substring search over printable ASCII (GL_EXTENSIONS is a space-separated
+/// list, possibly a few KB long in a compat profile).
+pub fn ascii_contains(haystack: str, needle: str) -> bool {
+    let hn = haystack.len()
+    let nn = needle.len()
+    if nn == 0 {
+        return true
+    }
+    if nn > hn {
+        return false
+    }
+    let i: u64 = 0
+    while i + nn <= hn {
+        let j: u64 = 0
+        let ok = true
+        while j < nn && ok {
+            if haystack.byte(i + j) != needle.byte(j) {
+                ok = false
+            }
+            j += 1
+        }
+        if ok {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Clamp the queried GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT to the level we request.
+pub fn aniso_clamp(max_supported: f32) -> f32 {
+    if max_supported <= 1.0 {
+        1.0
+    } else if max_supported > ANISO_MAX {
+        ANISO_MAX
+    } else {
+        max_supported
+    }
+}
+
+/// Anisotropy level to apply: 0.0 when GL_EXT_texture_filter_anisotropic is
+/// absent (no-op, nothing is set), else min(ANISO_MAX, the driver maximum)
+/// (>= 1.0; 1.0 means the extension exists but anisotropic filtering is off).
+/// One glGetString(GL_EXTENSIONS) + one glGetFloatv — called at startup for the
+/// `aniso:` log line and per mipmapped texture upload (load-time only).
+pub fn aniso_level() -> f32 needs { Gl } {
+    let have = match Gl.get_string(GL_EXTENSIONS) {
+        .Some(s) => ascii_contains(s.to_str() ?? "", "GL_EXT_texture_filter_anisotropic")
+        .None => false
+    }
+    if !have {
+        return 0.0
+    }
+    let v: [f32; 1] = [1.0]
+    Gl.get_floatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, mut v)
+    let m = aniso_clamp(v[0])
+    if m <= 1.0 {
+        1.0
+    } else {
+        m
+    }
+}
+
+/// `aniso: off` / `aniso: on(8x)` text for the startup log.
+pub fn aniso_text() -> str needs { Gl } {
+    let lvl = aniso_level()
+    if lvl <= 1.0 {
+        "off"
+    } else {
+        let out = "on("
+        out.push(std.text.show(lvl.to_i64().to_u64()))
+        out.push("x)")
+        out
+    }
+}
+
+/// Apply the extension to the CURRENTLY BOUND texture: sets
+/// GL_TEXTURE_MAX_ANISOTROPY_EXT only when the extension is present (no GL
+/// call at all when it is not, so no GL_INVALID_ENUM on the error counter).
+/// Called by the mipmapped upload paths: world + brush-model textures
+/// (upload_texture_mips) and alias skins / package textures
+/// (upload_texture_linear_mips).
+pub fn apply_aniso() needs { Gl } {
+    let lvl = aniso_level()
+    if lvl > 1.0 {
+        Gl.tex_parameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, lvl)
+    }
+}
+
 pub fn upload_texture_mips(width: u64, height: u64, mips: [Vec<u8>]) -> u32 needs { Gl } {
     if width == 0 || height == 0 || mips.len() == 0 || mips[0].len() < width * height * 3 {
         return 0
@@ -369,6 +470,8 @@ pub fn upload_texture_mips(width: u64, height: u64, mips: [Vec<u8>]) -> u32 need
     Gl.tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR.to_i32())
     Gl.tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT.to_i32())
     Gl.tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT.to_i32())
+    // R12: anisotropic filtering on the mipmapped chain when available.
+    apply_aniso()
     Gl.bind_texture(GL_TEXTURE_2D, 0)
     id
 }
@@ -390,6 +493,8 @@ pub fn upload_texture_linear_mips(width: u64, height: u64, rgb: [u8]) -> u32 nee
     Gl.tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR.to_i32())
     Gl.tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT.to_i32())
     Gl.tex_parameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT.to_i32())
+    // R12: anisotropic filtering on the generated mip chain when available.
+    apply_aniso()
     Gl.bind_texture(GL_TEXTURE_2D, 0)
     id
 }
@@ -745,4 +850,20 @@ test "matrices" {
     assert near(p[14], (2.0 * 4096.0 * 4.0) / (4.0 - 4096.0))
     let p2 = perspective_matrix(std.f32.PI * 0.5, 2.0, 4.0, 4096.0)
     assert near(p2[0], 0.5) && near(p2[5], 1.0)
+}
+
+test "aniso_helpers" {
+    // GL_EXTENSIONS substring probe (pure ASCII search).
+    let exts = "GL_ARB_multitexture GL_EXT_texture_filter_anisotropic GL_EXT_bgra"
+    assert ascii_contains(exts, "GL_EXT_texture_filter_anisotropic")
+    assert ascii_contains(exts, "GL_ARB_multitexture")
+    assert !ascii_contains(exts, "GL_EXT_texture_lod_bias")
+    assert !ascii_contains("GL_EXT_texture_filter", "GL_EXT_texture_filter_anisotropic")
+    assert ascii_contains(exts, "")
+    assert !ascii_contains("", "GL_EXT_texture_filter_anisotropic")
+    // Anisotropy clamp: driver max 16 -> 8 (ANISO_MAX), 4 -> 4, 1/0 -> 1.
+    assert aniso_clamp(16.0) == ANISO_MAX && aniso_clamp(8.0) == 8.0 && aniso_clamp(4.0) == 4.0
+    assert aniso_clamp(1.0) == 1.0 && aniso_clamp(0.0) == 1.0 && aniso_clamp(-3.0) == 1.0
+    assert GL_TEXTURE_MAX_ANISOTROPY_EXT == 0x84FE && GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT == 0x84FF
+    assert GL_EXTENSIONS == 0x1F03
 }

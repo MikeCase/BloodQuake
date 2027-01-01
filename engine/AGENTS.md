@@ -1071,3 +1071,157 @@ Run `blood check` and `blood test` after edits (both auto-sync disk).
 - Verified from Linux: `clang --target=x86_64-pc-windows-msvc -fsyntax-only gl_loader_win.c` and
   `blood build bqengine.main --target windows-x64 --emit ir` (x86_64-pc-windows-msvc IR, 65 shards).
   Final link/run needs Windows (MSVC SDK) — not yet exercised.
+
+## Scars (blood 0.0.23, R12: dlight occlusion, anisotropic filtering, full entity interpolation, pickup dlights)
+
+- Files: `occlusion.blood` (new: `OcclCache`/`OclLight`/`OclFace`, `occ_nodes`, `occ_node_idx`,
+  `occ_sample`, `occl_ray_clear`, `occl_update`, `occl_build_light`, `occl_compose`, `ocl_find`,
+  `alias_dl_keep_mask`, `alias_dl_occlude`, tests `occl_lattice_math`, `occl_alias_compact`);
+  `dlights.blood` (`dl_light_hits_box` extracted; `dl_collect_near` uses it); `lightmap.blood`
+  (`lm_eval_face` + `fill_lit` + `update_dlights` + `update_lit` take `occ: OcclCache` and multiply
+  the dlight add by `occ.masks[fi]`); `entity_models.blood` (`INTERP_SNAP_ANGLE`, `angle_wrap`,
+  `interp_angles`, `InterpEntry` + `model`/`af`/`at`/`alast` (no longer Copy), `InterpState` +
+  `angle_blends`/`angle_snaps`, `angles_at`; `interp_math` extended); `play.blood` (state `occ`,
+  per-instance pickup caches `bsp_models`/`bsp_occ`/`bsp_o`/`bsp_a`, `bsp_place_frames`, pickup
+  lightmap loop, alias occlusion in `draw_snapshot_entities(..., phys, ...)`, summary lines `occl:`
+  and `pickups:`, `entity interp:` gained `angle_blends=/angle_snaps=`, `--freeze-styles` styles
+  slice); `render.blood` (`Gl.tex_parameterf`/`Gl.get_floatv`, aniso constants, `ascii_contains`,
+  `aniso_clamp`, `aniso_level`, `aniso_text`, `apply_aniso` in `upload_texture_mips` +
+  `upload_texture_linear_mips`, test `aniso_helpers`); `window.blood` (`--no-dlight-occl`,
+  `--freeze-styles` options + USAGE + tests, `aniso:` startup line).
+- DLINE OCCLUSION: every live dlight is shadowed by a `q1fs.sv_move(phys, light, 0, 0, end,
+  MOVE_NOMONSTERS, .None)` point trace to its lightmap texels. `phys` is the game's `PhysWorld`
+  (`game.srv.phys`: world hull 0 + live SOLID_BSP brush entities — doors/platforms occlude;
+  SOLID_BBOX monsters are not in `phys.brushes`, same as PF_traceline's nomonsters). Trace endpoint
+  stops `OCCL_BACKOFF = 1.5` units short of the texel (`occl_ray_clear`) so the texel's own face is
+  never its occluder; `occluded = fraction < 1.0 && !startsolid` — a trace that STARTS in solid
+  (light embedded in a wall, e.g. muzzle flash at eye+70 hugging geometry) counts as visible, so a
+  light in geometry keeps lighting instead of going black. Granularity: per face a lattice with
+  `OCCL_STRIDE = 2` texels (nodes at 0 and w-1, `occ_nodes(w) = (w-1+1)/2+1 = 1..17`), one trace
+  per node, bilinearly interpolated to per-texel visibility (`occ_sample`); measured 10.5 samples
+  per face (e1m1 muzzle faces avg 26 texels), ~5.5x fewer traces than per-texel, smooth penumbra
+  over ~2 texels (32 world units). Occluded texels keep `OCCL_VIS_OCCLUDED = 30` (12% of the add —
+  soft shadow, not black). Per-light grids (`OclLight { have, origin, radius, faces: Vec<OclFace
+  { face, gw, gh, v }> }`, sorted by face, binary search `ocl_find`); cache validity = same origin
+  and radius did not grow (`radius <= cached + 0.001`), so a decaying explosion is NEVER retraced
+  (visibility depends on the origin only) and a static keyed light is traced once; expiry/new
+  origin rebuilds. `occl_compose` builds the per-face combined mask (`masks: Vec<Vec<u8>>`
+  parallel to `lms.faces`, `w*h` bytes, min over the near lights' grids, empty = fully lit) once
+  per changed set (`dirty`). `occl_update` early-returns while `dls.version` and the face count are
+  unchanged. Build budget `OCCL_BUILDS_PER_UPDATE = 1`: a frame that spawns several lights (--
+  fx-demo: 4) builds one per frame (`version` stays stale while pending, the waiting light is
+  unshadowed for that frame) -> per-frame hitch = one light's cost.
+  - Cost (llvmpipe, load ~1): ONE point trace = 0.70 us (1000 traces 699 us, 865 hits from the
+    e1m1 spawn eye). `--debug-dlight` (radius 260, 150 ahead): 137 faces, 1443 traces, 697 blocked
+    (48%), 1.3-1.7 ms per build, compose pass ~0.05 ms; standing = 2 builds total (21-24 frames),
+    walking with `--debug-dlight` = a full retrace every frame (debug only: e1m2 firefight with
+    the walking debug light + muzzle: 439k traces / 320 frames, 2.35 ms avg, max 5.04 ms).
+    Radius-350 explosion (--fx-demo): 175 faces/light, ~1.9k traces, worst single update 2.88 ms
+    (before the build budget 4 lights in one frame = 6.69 ms). Normal play smoke (muzzle only):
+    1255 traces / 112 faces / 1 build, 1.28-1.35 ms one-time, total 1.35 ms in the whole run;
+    fps with vs without occlusion 59.7/60.9 vs 61.3/60.3 (noise; the hitch is the spawn frame).
+  - Alias dlights: `alias_dl_occlude(dl_alias_set(...), phys, entity_origin)` drops lights whose
+    origin cannot see the entity origin (`occl_ray_clear`), `alias_dl_keep_mask` compacts the flat
+    arrays; viewmodel dlights stay unoccluded (gun attached to camera, GLQuake never shadowed it).
+    `alias_dropped` in `occl:` counted 0 in the e1m1/e1m2 scripts (no shadowed entity<->light pair
+    occurred) — the shared `occl_ray_clear` path is what the lightmap masks use.
+  - `--no-dlight-occl` (debug): skips `occl_update` -> masks stay empty = distance-only falloff
+    (pre-R12 look) for A/B captures. `--freeze-styles` (debug): all 64 lightstyles pinned to 'm'
+    (264) -> the 10 Hz world flicker (R10 friction 1) no longer confounds A/B screenshots.
+  - Results (e1m1 spawn, `--debug-dlight`, `--no-flashblend --freeze-styles`, frame 30,
+    `--screenshot-at`): lightmap dlight add (pixel - no-dlight baseline) >10: 627,458 px
+    unoccluded -> 391,808 px occluded (38% of the lit area removed: the studded arch wall the
+    light sits behind + near floor); 697/1443 samples blocked. With halos on: 267,946 px (34.1%)
+    dimmed >10 vs `--no-dlight-occl`. e1m2 `--play-look "13,285" --debug-dlight 330`: 158 faces,
+    1974 traces, 1154 blocked (58%, walls around the door corners), 2.1-2.5 ms build.
+  - Screenshots: `/tmp/opencode/bq_dlight_occl.png` (occluded, halos on), `bq_dlight_occl_before.png`
+    (`--no-dlight-occl`), `bq_dlight_occl_lightmap_only.png` / `bq_dlight_occl_before_lightmap_only.png`
+    (no-flashblend pair), `bq_dlight_occl_diff.png` (R = dlight add without occlusion, G = with
+    occlusion, Y = both: the arch wall is red-only, corridor interior yellow).
+- ANISOTROPIC FILTERING: `render.blood` `aniso_level()` = 0.0 when `glGetString(GL_EXTENSIONS)`
+  (`ascii_contains`) lacks `GL_EXT_texture_filter_anisotropic`, else `aniso_clamp(glGetFloatv(
+  GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT))` = min(8.0, max). `apply_aniso()` sets
+  `glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, level)` on the bound texture ONLY
+  when level > 1 (no GL call -> no GL_INVALID_ENUM when the extension is absent; glGetError stayed
+  0 on llvmpipe). Called from the two mipmapped upload paths: `upload_texture_mips` (world
+  textures, pickup model textures) and `upload_texture_linear_mips` (alias skins); sprites, HUD,
+  menus, lightmap atlases and sky/turb (unmipmapped) are untouched. `glTexParameterf`/`glGetFloatv`
+  are GL 1.0/1.1 -> exported by opengl32 on Windows, no shim needed. Startup log line after
+  GL_VERSION: `aniso: on(8x)` (llvmpipe/Mesa 26.1.6 here supports the extension; driver max 16 ->
+  capped 8). Cost on llvmpipe: draw 13.47 ms (off) vs 14.97/15.12 ms (4x/8x) -> ~1.5 ms/frame
+  software cost, fps 67.9 -> 60.6; 4x is NOT cheaper than 8x on llvmpipe; on a real GPU it is
+  ~free. Test `aniso_helpers`. Screenshot `/tmp/opencode/bq_aniso.png` (e1m1 spawn, frozen styles).
+- FULL ENTITY INTERPOLATION: `InterpState` now carries angles for every entity and covers brush
+  entities. `InterpEntry` (no longer `@derive(Copy)` — 80+ bytes would trip unmarked_copy):
+  `{ id, model, from, to, t, last, af, at, alast }`. `angle_wrap(d)` into (-180, 180];
+  `interp_angles(a, b, t)` = yaw shortest arc (result wrapped back into (-180, 180]; 350 -> 10 at
+  t=0.5 gives 0, 170 -> -170 at t=1 gives -170) and linear pitch/roll. `advance`: same id + new
+  `model` -> hard snap of origin and angles (`snaps++`); angle step with |dpitch| or |dyaw| or
+  |droll| > `INTERP_SNAP_ANGLE = 90` -> snap (`angle_snaps++`), else rebase from the current
+  blended angles with the shared t (`angle_blends++`); an angle-only change pins the origin
+  (`from = cur`, `to` kept; an in-flight origin blend keeps running, t restarts) — origin rule
+  unchanged (128-unit snap, linear 0.1 s). `play.blood`: brush branch now translates/rotates by
+  `interp.origin_at(i)` / `angles_at(i)` (was snapshot origin+angles), BspModel by interpolated
+  origin+angles, alias mesh gets interpolated angles, sprites keep interpolated origin (billboard
+  ignores angles). Moving brush entities (doors/platforms move every frame in the snapshot) blend
+  with the same 0.1 s step, i.e. they trail the server collision position by ~0.1 s at constant
+  speed — acceptable, noted. Viewmodel unchanged (attached to the camera). Log: `entity interp:`
+  gained `angle_blends=N angle_snaps=M`. Counts: e1m1 smoke 300 frames blends=349 angle_blends=56;
+  e1m1 idle 200 frames blends=200 angle_blends=49 (one continuously moving/rotating brush entity);
+  e1m2 `walk=120` 300 frames blends=702 angle_blends=146 snaps=3; e1m2 firefight 320 frames
+  blends=946 angle_blends=276 angle_snaps=0. Test `interp_math` extended: wrap, shortest-arc
+  blend, 10 Hz 30-deg turn at 120 fps (92.5 after one frame), 170 -> -170 +20 through 180,
+  >90 snap, pitch/roll linear, model-change snap, angle-only change mid-origin-blend.
+- PICKUP BOXES + DLIGHTS: BEFORE this lane `pr.bsp_lms` was one LightmapSet per pickup MODEL
+  (shared by all its instances) and its `FaceLightmap` origin/s_step/t_step were model-local
+  (from the model's own BSP), so the world-space dlight add compared against model-local texels —
+  pickups effectively got lightstyles only. NOW `bsp_model_batches(mut pr, store, ent, o, a, id)`
+  is keyed by ENTITY id (`pr.bsp_ids`) with `pr.bsp_models` (model id; an edict reused for another
+  model rebuilds the slot), and each instance owns its `LightmapSet` (128^2 atlas), `OcclCache`
+  (`pr.bsp_occ`) and `bsp_o`/`bsp_a` (the transform the frames were placed for).
+  `bsp_place_frames(lms, data.lightmaps, o, a)` moves each face frame into WORLD space with
+  `brush_vertex` (R = Rz(yaw) Ry(+pitch) Rx(roll); origin' = o + R*origin, s_step' = R*s_step,
+  t_step' = R*t_step) — the world-space dlight pass, the occlusion tracer and `dl_light_hits_box`
+  then work on pickups unchanged. A moved/rotated instance re-places the frames, resets its occ
+  cache and dl_version. run_play per frame: for every instance `if !opts.no_dlight_occl {
+  occl_update(mut pr.bsp_occ[k], game.srv.phys, pr.bsp_lms[k], dls, snap.time) }` then
+  `pr.bsp_lms[k].update_lit(style_strs, snap.time, dls, pr.bsp_occ[k])`. Summary line `pickups:
+  instances=N dl_rebuilds=.. occl_builds=.. occl_faces=.. occl_updates=.. occl_mask_faces=..
+  occl_traces=.. occl_ms=..`. Verified e1m2 (`--debug-dlight 330/380`): 38 instances,
+  `dl_rebuilds=18-298` (pickup atlases rebuilt by dlights), `occl_mask_faces=8-12` (pickup faces
+  shadowed), `occl_traces=216-8096`; e1m1 smoke: 20 instances, `dl_rebuilds=0` (no dlight reaches
+  one in that walk). Crop A/B (`--map e1m2 --play-look "13,285" --debug-dlight 380
+  --no-flashblend --freeze-styles` vs no light): blue pickup box at (388-432,400-470) +4.0/+6.1/+6.0
+  mean rgb (bluish, max +22), small box at (452-500,395-425) +10.9/+9.6/+3.9 (max +86).
+  Screenshot `/tmp/opencode/bq_pickup_dlight.png` vs `bq_pickup_dlight_base.png`.
+- PNG SCREENSHOTS: skipped. `screenshot.blood` already writes valid PNGs with STORED deflate
+  blocks (2,360,744 bytes for 1024x768 RGB); adding LZ77 + fixed-Huffman in Blood is >200 lines
+  (match finder, bit writer, distance codes) and would run per capture in the interpreter — not
+  worth it for a debug screenshot; stored deflate is fine on disk.
+- Gates: workspace `blood check` ok, `blood lint` 0, `blood test` 234/234 (engine 62/62,
+  `--engine native`), engine `blood build` ok. Smoke `--frames 300 --play-input
+  "walk=60,jump=8,fire=20" --mute`: 300/300, glGetError 0, fps 60.0-60.6 frame 16.7-16.9 ms
+  (draw 14.9 ms; with `--no-dlight-occl` 61.3/16.5, without aniso 67.9/14.9), `dlights: spawned=1
+  active_peak=1 rebuilds=1 ... dl_faces=112`, `occl: traces=1255 traces_last=0 blocked=625
+  builds=1 faces=112 updates=3 mask_faces=0 total_ms=1.35 max_ms=1.28`, `pickups: instances=20
+  dl_rebuilds=0 ... occl_ms=0.09`, `entity interp: blends=349 ... angle_blends=56 angle_snaps=0`.
+  `--fx-demo --frames 120`: glGetError 0, 4 lights, `occl: builds=4 faces=700 traces=7424
+  max_ms=2.88 total_ms=11.45`. `--debug-dlight --frames 60`: glGetError 0, `occl: builds=2
+  faces=274 traces=2886 blocked=1394 max_ms=1.36`. `--no-flashblend` variant the same.
+- Friction: (1) Blood fixed-array index init: `let idx: [u32; 32] = [0; 32]` is ALL ZERO, not "none"
+  — using 0xFFFFFFFF as the "no grid" sentinel without initialising every slot per face trapped
+  (`bounds_check ... len 0`) as soon as a near light had no grid (pending build); reset `idx[k] =
+  0xFFFFFFFF` for k in 0..n at the start of each face. (2) `let lms = pr.bsp_lms[slot]` borrows
+  `pr` and blocks `pr.bsp_lms[slot] = lms` (view_escapes) — pass the indexed element straight to a
+  `mut` param (`bsp_place_frames(mut pr.bsp_lms[slot], ...)`). (3) `let mut` is refused and `let x:
+  [str] = if c { a.view_of() } else { b.view_of() }` IS allowed (slice-typed local from an if) —
+  used for the `--freeze-styles` slice. (4) Test names vs fns: `angle_wrap`/`interp_angles` are
+  fns, tests named `occl_lattice_math`, `occl_alias_compact`, `aniso_helpers`. (5) Angle
+  interpolation wraparound subtleties: `interp_angles` wraps the yaw RESULT into (-180,180], so
+  `interp(170, -170, 1.0) = -170` but `interp(350, 10, 0.25) = -5` (not 355) and a snap of
+  angles [0,300,0] renders as -60 — tests must expect the wrapped value. (6) A/B screenshots
+  without `--freeze-styles` are useless (style flicker moved ~34% of pixels between identical
+  runs); with frozen styles the occlusion diff is exactly the dlight add. (7) The dlight add on
+  wall lightmaps is a sum with no normal term, so a light BEHIND a wall lights the wall's front
+  face in the pre-R12 look — that is why the occlusion diff is so large (arch wall front face
+  fully lit before, shadowed now), not a bug.

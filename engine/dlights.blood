@@ -280,6 +280,22 @@ pub fn dl_alias_set(d: DlightState, now: f32, origin: [f32; 3]) -> AliasDlights 
     out
 }
 
+/// True when light `l`'s sphere touches the world AABB [bmin, bmax] (squared
+/// distance from the light origin to the box, clamped per axis). Shared by
+/// dl_collect_near and the occlusion grid builder (occlusion.blood).
+pub fn dl_light_hits_box(l: Dlight, bmin: [f32; 3], bmax: [f32; 3]) -> bool {
+    if l.radius <= 0.0 {
+        return false
+    }
+    let cx = clamp_axis(l.origin[0], bmin[0], bmax[0])
+    let cy = clamp_axis(l.origin[1], bmin[1], bmax[1])
+    let cz = clamp_axis(l.origin[2], bmin[2], bmax[2])
+    let dx = cx - l.origin[0]
+    let dy = cy - l.origin[1]
+    let dz = cz - l.origin[2]
+    dx * dx + dy * dy + dz * dz <= l.radius * l.radius
+}
+
 /// Collect indices of live lights whose sphere touches the world AABB
 /// [bmin, bmax] into `near` (returns the count, <= DL_MAX). Used to skip faces
 /// (and per-texel work) no dlight reaches.
@@ -293,14 +309,7 @@ pub fn dl_collect_near(d: DlightState, now: f32, bmin: [f32; 3], bmax: [f32; 3],
         if !l.alive || l.die < now || l.radius <= 0.0 {
             continue
         }
-        // squared distance from the light origin to the box (clamp per axis)
-        let cx = clamp_axis(l.origin[0], bmin[0], bmax[0])
-        let cy = clamp_axis(l.origin[1], bmin[1], bmax[1])
-        let cz = clamp_axis(l.origin[2], bmin[2], bmax[2])
-        let dx = cx - l.origin[0]
-        let dy = cy - l.origin[1]
-        let dz = cz - l.origin[2]
-        if dx * dx + dy * dy + dz * dz <= l.radius * l.radius {
+        if dl_light_hits_box(l, bmin, bmax) {
             near[n] = i.to_u8()
             n += 1
         }

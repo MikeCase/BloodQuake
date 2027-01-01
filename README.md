@@ -142,8 +142,8 @@ The target is behavioural parity with id's GPL engine, not a reimagining.
 | Multiplayer / networking | Only a documented stub (`engine/net.blood`, `--listen`/`--connect`/`--net-status` print "single-player only"). The client/server protocol (SVC stream, deltas, prediction) is the largest remaining piece and is deferred until Blood is more stable. |
 | Demo playback/recording | `.dem` files are recorded network message streams; without the SVC/net layer there is nothing to play them back through. |
 | Music | Quake's soundtrack is CD audio, not in the `pak` files; there is no data to play. |
-| Dlight occlusion / shadows | Dlights add per-texel with normal-facing falloff; no shadowing or per-pixel light occlusion. Alias dlights are per-vertex, pickups use lightmap texels only. |
-| Brush/viewmodel/angle interpolation | Origins are interpolated for alias, sprite and pickup entities; doors already move every frame, viewmodel/angles are not blended. |
+| Dlight shadows on models | World/brush/pickup lightmap texels are occluded by world-hull + brush traces, and alias/viewmodel dlight tints do a per-entity origin ray; BBOX monsters don't cast shadows, and lighting on alias models is per-vertex (fixed-function GL), not per-pixel. |
+| Interpolation limits | Origins + angles are interpolated for alias, sprite, pickup and brush entities (snaps >128 units / >90°); brush doors trail their collision position by ~0.1 s while moving; the viewmodel follows the camera per frame. |
 | Save format | `quicksave.bqs` is our own compact VM/server dump (not WinQuake `.sav` compatible); same-map only. |
 | Console scripting | No `exec`/autoconfig/aliases; command set covers gameplay/debug needs only. |
 | PNG size | Screenshots are uncompressed PNGs (2.3 MB at 1024×768). |

@@ -1,0 +1,515 @@
+// Copyright (C) 1996-1997 Id Software, Inc.
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License
+// as published by the Free Software Foundation; either version 2
+// of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+//
+// See the GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program; if not, write to the Free Software
+// Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+//
+// R12 dlight occlusion ("dline occlusion"): GLQuake dlights fall off by
+// distance only; here every dlight is shadowed by the world hull. For a live
+// light we trace from the light origin to a lattice of samples on every
+// lightmap face inside its radius (q1fs.sv_move, MOVE_NOMONSTERS -> world
+// hull + live SOLID_BSP brush entities such as doors; SOLID_BBOX monsters are
+// not in PhysWorld.brushes, matching PF_traceline's nomonsters flag) and keep
+// the result as a per-light grid of visibility bytes. The per-face mask that
+// `lightmap.blood` multiplies into the dlight add is the min over the grids
+// of the lights reaching that face (255 = fully visible, OCCL_VIS_OCCLUDED
+// for a braced texel — a soft 12% remnant instead of 0 so a shadowed corner
+// is dimmed, not black).
+//
+// Cost model (measured on llvmpipe, load ~1): one sv_move point trace is
+// ~0.7 us; a radius-260 light touches ~137 faces / ~3.6k texels. Sampling
+// every OCCL_STRIDE-th texel on each face axis (OCCL_STRIDE 2 -> ~1.3k
+// traces, ~0.9 ms one-time per light build) and bilinearly interpolating the
+// grid to per-texel visibility keeps the shadow edge smooth over ~2 texels
+// (32 world units). A light is re-gridded only when its origin changes or its
+// radius grows (muzzle flash: once at spawn; a decaying explosion: never,
+// the grid depends on the origin only; --debug-dlight while walking: every
+// frame, debug only). Expiry/new light triggers a mask recomposition pass.
+//
+// Fallbacks: a trace that starts inside solid (light inside a wall, e.g. a
+// muzzle flash at eye+70 right against geometry) counts as visible, so a
+// light stuck in geometry keeps lighting instead of going black; the proxy
+// pickup models' lightmap faces are moved to world space by play.blood so
+// they share the same helper.
+
+namespace bqengine
+
+/// Sample lattice stride in texels along each face axis: a face samples
+/// texels 0, OCCL_STRIDE, 2*OCCL_STRIDE, ..., w-1 (so small faces are exact
+/// and large walls stay at <= ~(w/2+1)*(h/2+1) traces).
+pub const OCCL_STRIDE: u64 = 2
+/// Visibility byte kept for a shadowed texel: 30/255 = ~12% of the dlight
+/// add (soft shadow — a braced texel is strongly reduced, not black).
+pub const OCCL_VIS_OCCLUDED: u8 = 30
+/// The trace endpoint stops this many world units short of the texel so the
+/// surface the texel lies on is never its own occluder.
+pub const OCCL_BACKOFF: f32 = 1.5
+/// Light grids built per occl_update call: one. A frame that spawns several
+/// lights at once (--fx-demo: Explosion + LavaSplash + Teleport + Lightning)
+/// spreads their grid traces over the next frames (each new light is simply
+/// unshadowed for the frame(s) it waits — invisible at 0.1-0.5 s lifetimes)
+/// so the per-frame hitch stays at one light's cost (~1.3-2 ms).
+pub const OCCL_BUILDS_PER_UPDATE: u64 = 1
+
+/// One face's visibility lattice for one light: `gw x gh` bytes, 255 = the
+/// sample is visible from the light, OCCL_VIS_OCCLUDED = blocked.
+pub struct OclFace {
+    pub face: u32
+    pub gw: u16
+    pub gh: u16
+    pub v: Vec<u8>
+}
+
+/// Cached grids for one light slot (indexed like `DlightState.lights`).
+/// `have` = the grids match the light's current origin; `faces` is empty for
+/// a light in solid or one that reaches no face.
+pub struct OclLight {
+    pub have: bool = false
+    pub origin: [f32; 3] = [0.0, 0.0, 0.0]
+    pub radius: f32 = 0.0
+    pub faces: Vec<OclFace> = []
+}
+
+/// Occlusion cache for one LightmapSet: per-light sample grids + the per-face
+/// combined mask (parallel to `lms.faces`; an empty mask = no shadow on that
+/// face). Counters feed the `occl:` summary line.
+pub struct OcclCache {
+    pub lights: Vec<OclLight>
+    pub masks: Vec<Vec<u8>>
+    /// `DlightState.version` the masks were built for.
+    pub version: u64 = 0xFFFFFFFFFFFFFFFF
+    /// Face count the masks/grids were built for (map change detection).
+    pub nfaces: u64 = 0
+    /// Total sv_move traces made by occl_update (whole run).
+    pub traces: u64 = 0
+    /// Traces made by the last occl_update.
+    pub traced_last: u64 = 0
+    /// Per-light grid builds and per-face grids built (whole run).
+    pub builds: u64 = 0
+    pub faces_built: u64 = 0
+    /// occl_update calls that did work, and total/peak time in ns.
+    pub updates: u64 = 0
+    pub ns: u64 = 0
+    pub max_ns: u64 = 0
+    pub last_ns: u64 = 0
+    /// Faces with a non-empty mask after the last update.
+    pub mask_faces: u64 = 0
+    /// Grid samples traced / blocked (whole run) and in the last build.
+    pub samples: u64 = 0
+    pub blocked: u64 = 0
+    pub blocked_last: u64 = 0
+}
+
+pub fn OcclCache.new() -> OcclCache {
+    OcclCache { lights: Vec.filled(DL_MAX, OclLight {}), masks: [], version: 0xFFFFFFFFFFFFFFFF, nfaces: 0, traces: 0, traced_last: 0, builds: 0, faces_built: 0, updates: 0, ns: 0, max_ns: 0, last_ns: 0, mask_faces: 0, samples: 0, blocked: 0, blocked_last: 0 }
+}
+
+/// Drop every cached grid and mask (new game / restart / load / changelevel).
+pub fn OcclCache.reset(mut c: OcclCache) {
+    for i in 0..DL_MAX {
+        c.lights[i].have = false
+        c.lights[i].faces.clear()
+    }
+    c.masks = []
+    c.version = 0xFFFFFFFFFFFFFFFF
+    c.nfaces = 0
+    c.mask_faces = 0
+}
+
+/// Number of lattice nodes along an axis of `w` texels (1 for w <= 1).
+pub fn occ_nodes(w: u64) -> u64 {
+    if w <= 1 {
+        1
+    } else {
+        (w - 1 + OCCL_STRIDE - 1) / OCCL_STRIDE + 1
+    }
+}
+
+/// Texel index of lattice node `k` on an axis of `w` texels with `gn` nodes:
+/// nodes sit at 0 and w-1 with at most OCCL_STRIDE texels between them.
+pub fn occ_node_idx(k: u64, gn: u64, w: u64) -> u64 {
+    if gn <= 1 || w <= 1 {
+        0
+    } else {
+        k * (w - 1) / (gn - 1)
+    }
+}
+
+/// Per-texel visibility from a `gw x gh` lattice over a `w x h` texel grid:
+/// bilinear between the four nearest nodes (the node mapping is
+/// occ_node_idx, so the lattice's 0 and w-1 nodes land exactly on the first
+/// and last texel). Returns 0..255.
+pub fn occ_sample(gw: u64, gh: u64, w: u64, h: u64, v: [u8], sx: u64, sy: u64) -> u8 {
+    if gw == 0 || gh == 0 || v.len() < gw * gh {
+        return 255
+    }
+    let fx: f32 = if w > 1 && gw > 1 { (sx.to_f32() * (gw - 1).to_f32()) / (w - 1).to_f32() } else { 0.0 }
+    let fy: f32 = if h > 1 && gh > 1 { (sy.to_f32() * (gh - 1).to_f32()) / (h - 1).to_f32() } else { 0.0 }
+    let x0r = fx.to_i64()
+    let y0r = fy.to_i64()
+    let x0 = if x0r < 0 { 0 } else if x0r.to_u64() >= gw { gw - 1 } else { x0r.to_u64() }
+    let y0 = if y0r < 0 { 0 } else if y0r.to_u64() >= gh { gh - 1 } else { y0r.to_u64() }
+    let x1 = if x0 + 1 < gw { x0 + 1 } else { x0 }
+    let y1 = if y0 + 1 < gh { y0 + 1 } else { y0 }
+    let tx = fx - x0.to_f32()
+    let ty = fy - y0.to_f32()
+    let v00 = v[y0 * gw + x0].to_f32()
+    let v10 = v[y0 * gw + x1].to_f32()
+    let v01 = v[y1 * gw + x0].to_f32()
+    let v11 = v[y1 * gw + x1].to_f32()
+    let top = v00 + (v10 - v00) * tx
+    let bot = v01 + (v11 - v01) * tx
+    let r = top + (bot - top) * ty + 0.5
+    if r <= 0.0 {
+        0
+    } else if r >= 255.0 {
+        255
+    } else {
+        r.to_u8()
+    }
+}
+
+/// True when nothing in `phys` blocks the segment from `light` to the texel
+/// position `pos`: the trace ends OCCL_BACKOFF units short of the texel and a
+/// trace that starts inside solid counts as visible (light embedded in
+/// geometry must not black out). World hull + live SOLID_BSP brushes; BBOX
+/// entities do not occlude (MOVE_NOMONSTERS).
+pub fn occl_ray_clear(phys: q1fs.PhysWorld, light: [f32; 3], pos: [f32; 3]) -> bool {
+    let dx = pos[0] - light[0]
+    let dy = pos[1] - light[1]
+    let dz = pos[2] - light[2]
+    let d2 = dx * dx + dy * dy + dz * dz
+    if d2 <= OCCL_BACKOFF * OCCL_BACKOFF {
+        return true
+    }
+    let d = std.f32.sqrt(d2)
+    let k = 1.0 - OCCL_BACKOFF / d
+    let end = [light[0] + dx * k, light[1] + dy * k, light[2] + dz * k]
+    let zero = [0.0f32, 0.0, 0.0]
+    let tr = q1fs.sv_move(phys, light, zero, zero, end, q1fs.MOVE_NOMONSTERS, .None)
+    !(tr.fraction < 1.0 && !tr.startsolid)
+}
+
+/// Build the per-light visibility grids for light slot `slot` at its current
+/// origin/radius: every face whose lightmap AABB the light sphere touches
+/// gets an (occ_nodes(w) x occ_nodes(h)) lattice of occl_ray_clear samples.
+/// Returns the number of traces made.
+priv fn occl_build_light(mut c: OcclCache, slot: u64, phys: q1fs.PhysWorld, lms: LightmapSet, l: Dlight) -> u64 {
+    let faces: Vec<OclFace> = []
+    let traced: u64 = 0
+    let blocked: u64 = 0
+    for fi in 0..lms.faces.len() {
+        let f = lms.faces[fi]
+        let w = f.w.to_u64()
+        let h = f.h.to_u64()
+        if w == 0 || h == 0 {
+            continue
+        }
+        let (bmin, bmax) = lm_face_aabb(f)
+        if !dl_light_hits_box(l, bmin, bmax) {
+            continue
+        }
+        let gw = occ_nodes(w)
+        let gh = occ_nodes(h)
+        let v: Vec<u8> = Vec.with_capacity(gw * gh)
+        for j in 0..gh {
+            let iy = occ_node_idx(j, gh, h).to_f32()
+            for i in 0..gw {
+                let ix = occ_node_idx(i, gw, w).to_f32()
+                let pos = [
+                    f.origin[0] + ix * f.s_step[0] + iy * f.t_step[0],
+                    f.origin[1] + ix * f.s_step[1] + iy * f.t_step[1],
+                    f.origin[2] + ix * f.s_step[2] + iy * f.t_step[2],
+                ]
+                let vis: u8 = if occl_ray_clear(phys, l.origin, pos) { 255 } else { OCCL_VIS_OCCLUDED }
+                if vis != 255 {
+                    blocked += 1
+                }
+                v.push(vis)
+                traced += 1
+            }
+        }
+        faces.push(OclFace { face: fi.to_u32(), gw: gw.to_u16(), gh: gh.to_u16(), v })
+    }
+    c.lights[slot] = OclLight { have: true, origin: l.origin, radius: l.radius, faces }
+    c.samples += traced
+    c.blocked += blocked
+    c.blocked_last = blocked
+    traced
+}
+
+/// Index of face `face` in light `cl`'s sorted grid list, or 0xFFFFFFFF.
+priv fn ocl_find(cl: OclLight, face: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = cl.faces.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let f = cl.faces[mid].face
+        if f == face {
+            return mid
+        } else if f < face {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    0xFFFFFFFF
+}
+
+/// Recompute the per-face combined masks from the per-light grids: for every
+/// face, the min of the visibility sampled from each light grid that covers
+/// it; a face no gridded light covers gets an empty mask (fully lit).
+/// Returns the number of faces with a non-empty mask.
+priv fn occl_compose(mut c: OcclCache, lms: LightmapSet, dls: DlightState, now: f32) -> u64 {
+    let near: [u8; 32] = [0; 32]
+    let idx: [u32; 32] = [0; 32]
+    let masked: u64 = 0
+    for fi in 0..lms.faces.len() {
+        let f = lms.faces[fi]
+        let w = f.w.to_u64()
+        let h = f.h.to_u64()
+        if w == 0 || h == 0 {
+            if c.masks[fi].len() > 0 {
+                c.masks[fi].clear()
+            }
+            continue
+        }
+        let (bmin, bmax) = lm_face_aabb(f)
+        let n = dl_collect_near(dls, now, bmin, bmax, mut near)
+        let ngrids: u64 = 0
+        if n > 0 {
+            for k in 0..n {
+                // Reset per face: idx[k] must not carry a previous face's slot.
+                idx[k] = 0xFFFFFFFF
+                let cl = c.lights[near[k].to_u64()]
+                if !cl.have {
+                    continue
+                }
+                let gi = ocl_find(cl, fi.to_u32())
+                if gi != 0xFFFFFFFF {
+                    idx[k] = gi.to_u32()
+                    ngrids += 1
+                }
+            }
+        }
+        if ngrids == 0 {
+            if c.masks[fi].len() > 0 {
+                c.masks[fi].clear()
+            }
+            continue
+        }
+        let out: Vec<u8> = Vec.with_capacity(w * h)
+        for sy in 0..h {
+            for sx in 0..w {
+                let m = 255
+                for k in 0..n {
+                    if idx[k] == 0xFFFFFFFF {
+                        continue
+                    }
+                    let gf = c.lights[near[k].to_u64()].faces[idx[k].to_u64()]
+                    let g = occ_sample(gf.gw.to_u64(), gf.gh.to_u64(), w, h, gf.v.view_of(), sx, sy)
+                    if g < m {
+                        m = g
+                    }
+                }
+                out.push(m)
+            }
+        }
+        c.masks[fi] = out
+        masked += 1
+    }
+    masked
+}
+
+/// Bring the occlusion cache up to date with `dls` for the faces of `lms`.
+/// Cheap no-op when `dls.version` and the face count are unchanged (the
+/// caller runs it every frame; a steady light set costs nothing). Otherwise:
+///   - every live light whose origin changed (or whose radius grew, or that
+///     was not cached yet) gets its face lattices traced, at most
+///     OCCL_BUILDS_PER_UPDATE lights per call (the rest on the following
+///     frames; `version` stays stale until all are done);
+///   - if any light was (re)built or dropped, every face's combined mask is
+///     recomposed (a decaying light does not trigger this: visibility depends
+///     on the origin only).
+/// `phys` is the game's PhysWorld (world hull + live brush doors).
+pub fn occl_update(mut c: OcclCache, phys: q1fs.PhysWorld, lms: LightmapSet, dls: DlightState, now: f32) -> bool {
+    let nf = lms.faces.len()
+    if c.nfaces == nf && c.version == dls.version {
+        return false
+    }
+    let t0 = std.perf.now_ns()
+    if c.nfaces != nf {
+        // First call or map change: face indices differ, drop everything.
+        for i in 0..DL_MAX {
+            c.lights[i].have = false
+            c.lights[i].faces.clear()
+        }
+        c.masks = Vec.filled(nf, Vec.new<u8>())
+        c.nfaces = nf
+        c.version = 0xFFFFFFFFFFFFFFFF
+    }
+    let traced: u64 = 0
+    let dirty = false
+    let built: u64 = 0
+    let pending = false
+    for i in 0..DL_MAX {
+        let l = dls.lights[i]
+        let cl = c.lights[i]
+        let live = l.alive && l.die >= now && l.radius > 0.0
+        if !live {
+            if cl.have {
+                c.lights[i].have = false
+                c.lights[i].faces.clear()
+                dirty = true
+            }
+            continue
+        }
+        let same = cl.have && cl.origin[0] == l.origin[0] && cl.origin[1] == l.origin[1] && cl.origin[2] == l.origin[2] && l.radius <= cl.radius + 0.001
+        if same {
+            continue
+        }
+        if built >= OCCL_BUILDS_PER_UPDATE {
+            // Budget spent: this light waits for the next frame (no grid ->
+            // no mask -> lit unshadowed for a frame), keep the version stale.
+            pending = true
+            continue
+        }
+        let n = occl_build_light(mut c, i, phys, lms, l)
+        traced += n
+        built += 1
+        c.builds += 1
+        c.faces_built += c.lights[i].faces.len()
+        dirty = true
+    }
+    if dirty {
+        c.mask_faces = occl_compose(mut c, lms, dls, now)
+    }
+    if !pending {
+        c.version = dls.version
+    }
+    c.traced_last = traced
+    c.traces += traced
+    let dt = std.perf.now_ns() - t0
+    c.last_ns = dt
+    c.ns += dt
+    if dt > c.max_ns {
+        c.max_ns = dt
+    }
+    c.updates += 1
+    true
+}
+
+/// Keep only the alias lights whose `keep` flag is true, compacting the flat
+/// arrays (alias_dl_occlude's pure half).
+pub fn alias_dl_keep_mask(set: AliasDlights, keep: [bool; 4]) -> AliasDlights {
+    let out = AliasDlights {}
+    if set.count == 0 {
+        return out
+    }
+    let n: u64 = 0
+    for k in 0..ALIAS_DL_MAX {
+        if k >= set.count || !keep[k] {
+            continue
+        }
+        let k3 = k * 3
+        let n3 = n * 3
+        out.org[n3] = set.org[k3]
+        out.org[n3 + 1] = set.org[k3 + 1]
+        out.org[n3 + 2] = set.org[k3 + 2]
+        out.col[n3] = set.col[k3]
+        out.col[n3 + 1] = set.col[k3 + 1]
+        out.col[n3 + 2] = set.col[k3 + 2]
+        out.rad[n] = set.rad[k]
+        n += 1
+    }
+    out.count = n
+    out
+}
+
+/// Shadow the alias dlights for an entity at `origin`: a light whose origin
+/// cannot see the entity origin through the world hull (occl_ray_clear) is
+/// dropped from the set. (The viewmodel's own dlight set is left unoccluded:
+/// the gun is attached to the camera, GLQuake never shadowed it.)
+pub fn alias_dl_occlude(set: AliasDlights, phys: q1fs.PhysWorld, origin: [f32; 3]) -> AliasDlights {
+    let keep: [bool; 4] = [false, false, false, false]
+    for k in 0..ALIAS_DL_MAX {
+        if k >= set.count {
+            continue
+        }
+        let k3 = k * 3
+        let lo = [set.org[k3], set.org[k3 + 1], set.org[k3 + 2]]
+        keep[k] = occl_ray_clear(phys, lo, origin)
+    }
+    alias_dl_keep_mask(set, keep)
+}
+
+test "occl_lattice_math" {
+    // Lattice node counts: w=1 -> 1, w=2 -> 2, w=3 -> 2 (nodes 0,2),
+    // w=5 -> 3 (0,2,4), w=6 -> 4 (0,1,3,5), w=32 -> 17 (0,1,3,..,31).
+    assert occ_nodes(0) == 1 && occ_nodes(1) == 1 && occ_nodes(2) == 2 && occ_nodes(3) == 2
+    assert occ_nodes(4) == 3 && occ_nodes(5) == 3 && occ_nodes(6) == 4 && occ_nodes(32) == 17
+    // Node texel indices cover 0 and w-1 and stay within OCCL_STRIDE apart.
+    assert occ_node_idx(0, 3, 5) == 0 && occ_node_idx(1, 3, 5) == 2 && occ_node_idx(2, 3, 5) == 4
+    assert occ_node_idx(0, 4, 6) == 0 && occ_node_idx(1, 4, 6) == 1 && occ_node_idx(2, 4, 6) == 3 && occ_node_idx(3, 4, 6) == 5
+    assert occ_node_idx(0, 1, 1) == 0 && occ_node_idx(0, 1, 9) == 0
+    // Bilinear sample: 2x2 lattice over a 3x3 texel grid, only node (0,0)
+    // visible -> corner 255, opposite corner 30, centre halfway.
+    let v: [u8] = [255, 30, 30, 30]
+    assert occ_sample(2, 2, 3, 3, v, 0, 0) == 255
+    assert occ_sample(2, 2, 3, 3, v, 2, 2) == 30
+    let c = occ_sample(2, 2, 3, 3, v, 1, 1)
+    assert c > 80 && c < 96
+    let e = occ_sample(2, 2, 3, 3, v, 1, 0)
+    assert e > 138 && e < 150
+    // A 1x1 lattice (or a bad grid) is constant.
+    let one: [u8] = [30]
+    assert occ_sample(1, 1, 9, 9, one, 7, 4) == 30
+    assert occ_sample(2, 2, 3, 3, [], 1, 1) == 255
+    // All-visible lattice stays 255 everywhere.
+    let all: [u8] = [255, 255, 255, 255]
+    assert occ_sample(2, 2, 5, 5, all, 3, 2) == 255
+    // A per-texel (stride 1) lattice is the identity.
+    let id: [u8] = [255, 30, 30, 255, 30, 30, 255, 30, 30]
+    assert occ_sample(3, 3, 3, 3, id, 0, 0) == 255 && occ_sample(3, 3, 3, 3, id, 1, 2) == 30
+}
+
+test "occl_alias_compact" {
+    // 3 lights: keep #0 and #2, drop #1 -> compacted arrays, count 2.
+    let set = AliasDlights {
+        count: 3
+        org: [10.0, 0.0, 0.0, 20.0, 0.0, 0.0, 30.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        col: [1.0, 0.5, 0.25, 0.2, 0.4, 0.6, 0.9, 0.8, 0.7, 0.0, 0.0, 0.0]
+        rad: [100.0, 200.0, 300.0, 0.0]
+    }
+    let k: [bool; 4] = [true, false, true, false]
+    let out = alias_dl_keep_mask(set, k)
+    assert out.count == 2
+    assert out.org[0] == 10.0 && out.org[3] == 30.0 && out.org[6] == 0.0
+    assert out.col[0] == 1.0 && out.col[3] == 0.9 && out.col[5] == 0.7
+    assert out.rad[0] == 100.0 && out.rad[1] == 300.0
+    // Nothing kept -> empty set; empty set -> empty set.
+    let none: [bool; 4] = [false, false, false, false]
+    let z = alias_dl_keep_mask(set, none)
+    assert z.count == 0
+    let empty = AliasDlights {}
+    let e2 = alias_dl_keep_mask(empty, k)
+    assert e2.count == 0
+    // Flags beyond count are ignored even when true.
+    let set2 = AliasDlights { count: 1, org: [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], col: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], rad: [5.0, 9.0, 0.0, 0.0] }
+    let all: [bool; 4] = [true, true, true, true]
+    let o2 = alias_dl_keep_mask(set2, all)
+    assert o2.count == 1 && o2.org[0] == 1.0 && o2.rad[0] == 5.0
+    // Constants: the occluded remnant is ~12%.
+    assert OCCL_VIS_OCCLUDED == 30 && OCCL_STRIDE == 2
+}

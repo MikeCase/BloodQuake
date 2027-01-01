@@ -381,9 +381,11 @@ pub fn lm_face_aabb(f: LmFace) -> ([f32; 3], [f32; 3]) {
 /// block texel (0,0) = atlas (x-1,y-1)): base intensity from lm_texel_at plus,
 /// when `count` > 0, the R_AddDynamicLights contribution for the texel's world
 /// position (`origin + sx*s_step + sy*t_step`, gutter texels reuse the edge
-/// sample's position) from the lights in `near`/`count`. Returns true when any
-/// texel received a dlight add.
-priv fn lm_eval_face(f: LmFace, vals: [i32], dls: DlightState, now: f32, near: [u8; 32], count: u64, mut buf: Vec<u8>) -> bool {
+/// sample's position) from the lights in `near`/`count`, multiplied by the
+/// face's occlusion mask `occ.masks[fi]` (w*h bytes, 255 = visible; an empty
+/// or missing mask = fully lit — R12 dlight shadowing, occlusion.blood).
+/// Returns true when any texel received a dlight add.
+priv fn lm_eval_face(f: LmFace, fi: u64, vals: [i32], dls: DlightState, now: f32, near: [u8; 32], count: u64, occ: OcclCache, mut buf: Vec<u8>) -> bool {
     let w = f.w.to_u64()
     let h = f.h.to_u64()
     let samples = f.samples.view_of()
@@ -403,6 +405,7 @@ priv fn lm_eval_face(f: LmFace, vals: [i32], dls: DlightState, now: f32, near: [
         0
     }
     let lit = false
+    let have_mask = count > 0 && fi < occ.masks.len() && occ.masks[fi].len() == w * h
     for yy in 0..(h + 2) {
         let sy = if yy == 0 {
             0
@@ -439,6 +442,12 @@ priv fn lm_eval_face(f: LmFace, vals: [i32], dls: DlightState, now: f32, near: [
                     f.origin[2] + sf * f.s_step[2] + tf * f.t_step[2],
                 ]
                 let add = dl_texel_add(dls, now, pos, near, count)
+                if have_mask {
+                    let k = occ.masks[fi][sy * w + sx].to_f32() / 255.0
+                    add[0] = add[0] * k
+                    add[1] = add[1] * k
+                    add[2] = add[2] * k
+                }
                 if add[0] > 0.0 || add[1] > 0.0 || add[2] > 0.0 {
                     lit = true
                     r += add[0]
@@ -484,6 +493,7 @@ priv fn lm_white_texel(mut lms: LightmapSet) {
 pub fn LightmapSet.fill(mut lms: LightmapSet) {
     let vals = lms.styles.values.view_of()
     let no_dl = DlightState.new()
+    let no_occ = OcclCache.new()
     let near: [u8; 32] = [0; 32]
     // One scratch block buffer reused for every face (no per-face allocation).
     let buf: Vec<u8> = Vec.with_capacity(64 * 64 * 3)
@@ -497,7 +507,7 @@ pub fn LightmapSet.fill(mut lms: LightmapSet) {
         let bw = w + 2
         let bh = h + 2
         buf.clear()
-        lm_eval_face(f, vals, no_dl, 0.0, near, 0, mut buf)
+        lm_eval_face(f, fi, vals, no_dl, 0.0, near, 0, no_occ, mut buf)
         lm_blit_block(mut lms, f.atlas.to_u64(), f.x.to_u64() - 1, f.y.to_u64() - 1, bw, bh, buf.view_of())
         lms.faces[fi].lit = false
     }
@@ -506,8 +516,9 @@ pub fn LightmapSet.fill(mut lms: LightmapSet) {
 
 /// Recompute every atlas pixel from the current `styles.values` AND the active
 /// dlights (R_BuildLightMap + R_AddDynamicLights: texel RGB = clamp(intensity
-/// + sum of dlight adds, 0..255)); faces record `lit` when they got any add.
-pub fn LightmapSet.fill_lit(mut lms: LightmapSet, dls: DlightState, now: f32) {
+/// + sum of dlight adds, 0..255), dlight adds scaled by the occlusion masks
+/// in `occ`); faces record `lit` when they got any add.
+pub fn LightmapSet.fill_lit(mut lms: LightmapSet, dls: DlightState, now: f32, occ: OcclCache) {
     let vals = lms.styles.values.view_of()
     let near: [u8; 32] = [0; 32]
     let buf: Vec<u8> = Vec.with_capacity(64 * 64 * 3)
@@ -523,7 +534,7 @@ pub fn LightmapSet.fill_lit(mut lms: LightmapSet, dls: DlightState, now: f32) {
         let bw = w + 2
         let bh = h + 2
         buf.clear()
-        let was = lm_eval_face(f, vals, dls, now, near, n, mut buf)
+        let was = lm_eval_face(f, fi, vals, dls, now, near, n, occ, mut buf)
         lm_blit_block(mut lms, f.atlas.to_u64(), f.x.to_u64() - 1, f.y.to_u64() - 1, bw, bh, buf.view_of())
         lms.faces[fi].lit = was
     }
@@ -535,7 +546,7 @@ pub fn LightmapSet.fill_lit(mut lms: LightmapSet, dls: DlightState, now: f32) {
 /// (w+2)x(h+2) block at atlas (x-1, y-1)). Faces no light reaches are skipped
 /// entirely, so a muzzle flash costs a handful of small blocks instead of the
 /// whole atlas. Returns true when any face was recomputed.
-pub fn LightmapSet.update_dlights(mut lms: LightmapSet, dls: DlightState, now: f32) -> bool needs { Gl } {
+pub fn LightmapSet.update_dlights(mut lms: LightmapSet, dls: DlightState, now: f32, occ: OcclCache) -> bool needs { Gl } {
     let vals = lms.styles.values.view_of()
     let near: [u8; 32] = [0; 32]
     let buf: Vec<u8> = Vec.with_capacity(64 * 64 * 3)
@@ -556,7 +567,7 @@ pub fn LightmapSet.update_dlights(mut lms: LightmapSet, dls: DlightState, now: f
         let bw = w + 2
         let bh = h + 2
         buf.clear()
-        let was = lm_eval_face(f, vals, dls, now, near, n, mut buf)
+        let was = lm_eval_face(f, fi, vals, dls, now, near, n, occ, mut buf)
         let ai = f.atlas.to_u64()
         let bx = f.x.to_u64() - 1
         let by = f.y.to_u64() - 1
@@ -619,11 +630,11 @@ pub fn LightmapSet.upload(mut lms: LightmapSet) needs { Gl } {
 ///    dlight-touched faces are recomputed and uploaded as blocks
 ///    (`update_dlights`); when the version is unchanged nothing happens.
 /// Returns true when the atlases were modified.
-pub fn LightmapSet.update_lit(mut lms: LightmapSet, strings: [str], time: f32, dls: DlightState) -> bool needs { Gl } {
+pub fn LightmapSet.update_lit(mut lms: LightmapSet, strings: [str], time: f32, dls: DlightState, occ: OcclCache) -> bool needs { Gl } {
     if lms.styles.animate(strings, time) {
         lms.style_changes += 1
         let t0 = std.perf.now_ns()
-        lms.fill_lit(dls, time)
+        lms.fill_lit(dls, time, occ)
         let t1 = std.perf.now_ns()
         let size = lms.size
         for ai in 0..lms.atlases.len() {
@@ -643,7 +654,7 @@ pub fn LightmapSet.update_lit(mut lms: LightmapSet, strings: [str], time: f32, d
         return false
     }
     lms.dl_version = dls.version
-    if lms.update_dlights(dls, time) {
+    if lms.update_dlights(dls, time, occ) {
         lms.dl_rebuilds += 1
         lms.rebuilds += 1
         return true
@@ -810,7 +821,7 @@ test "lm_dlight_fill" {
     let d = DlightState.new()
     dl_spawn(mut d, 0.0, 0, [0.0, 0.0, 0.0], [1.0, 0.5, 0.25], 100.0, 10.0, 0.0, 0.0)
     dl_advance(mut d, 0.0, 0.016)
-    set.fill_lit(d, 0.0)
+    set.fill_lit(d, 0.0, OcclCache.new())
     // Atlas (x,y) = face (1,1) + local; texel (0,0) at world (0,0,0):
     // raw add = 100*2 = 200 -> r clamped to DL_TEXEL_MAX 120; g = 100, b = 50
     // stay under the cap -> (120, 100, 50).
@@ -836,7 +847,7 @@ test "lm_dlight_fill" {
     let d2 = DlightState.new()
     dl_spawn(mut d2, 0.0, 0, [500.0, 500.0, 500.0], [1.0, 1.0, 1.0], 50.0, 10.0, 0.0, 0.0)
     dl_advance(mut d2, 0.0, 0.016)
-    set.fill_lit(d2, 0.0)
+    set.fill_lit(d2, 0.0, OcclCache.new())
     assert !set.faces[0].lit
     assert set.atlases[0].pixels[t00] == 0 && set.atlases[0].pixels[t00 + 1] == 0 && set.atlases[0].pixels[t00 + 2] == 0
     // Two lights sum then clamp at DL_TEXEL_MAX 120 per channel: raw
@@ -845,7 +856,7 @@ test "lm_dlight_fill" {
     dl_spawn(mut d3, 0.0, 0, [0.0, 0.0, 0.0], [1.0, 0.5, 0.25], 100.0, 10.0, 0.0, 0.0)
     dl_spawn(mut d3, 0.0, 0, [0.0, 0.0, 0.0], [1.0, 0.5, 0.25], 100.0, 10.0, 0.0, 0.0)
     dl_advance(mut d3, 0.0, 0.016)
-    set.fill_lit(d3, 0.0)
+    set.fill_lit(d3, 0.0, OcclCache.new())
     assert set.atlases[0].pixels[t00] == 120 && set.atlases[0].pixels[t00 + 1] == 120 && set.atlases[0].pixels[t00 + 2] == 100
     // Base + dlight: raw 100 (-> 206 with 'm') + colour add (100, 50, 25) at
     // half radius -> (255, 255, 231).
@@ -861,7 +872,7 @@ test "lm_dlight_fill" {
     }
     let lb: Vec<q1fs.FaceLightmap> = [lm_b]
     let setb = lm_build_set(lb.view_of())
-    setb.fill_lit(d, 0.0)
+    setb.fill_lit(d, 0.0, OcclCache.new())
     let tb = ((1 * setb.size) + 1) * 3
     // base 206 + add 100/50/25 -> (255, 255, 231).
     assert setb.atlases[0].pixels[tb] == 255 && setb.atlases[0].pixels[tb + 1] == 255 && setb.atlases[0].pixels[tb + 2] == 231
