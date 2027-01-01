@@ -1,0 +1,174 @@
+// Copyright (C) 1996-1997 Id Software, Inc.
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License
+// as published by the Free Software Foundation; either version 2
+// of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+//
+// See the GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program; if not, write to the Free Software
+// Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+//
+// R13 performance pass: per-frame section timers. `Timings` accumulates
+// nanoseconds per section (one std.perf.now_ns pair per guard, ~25 guards per
+// frame -> <2 us overhead). run_play prints the averages as `draw sections:`
+// and `loop sections:` in the end-of-run summary; the F3 overlay FULL page
+// shows them as two lines (built by `timings_overlay_lines`).
+
+namespace bqengine
+
+/// Accumulated nanoseconds per section plus the frame count to average over.
+/// Sections marked "(GL)" end in GL calls (the driver may batch the work until
+/// the swap, so on a GPU they mostly measure CPU time; on llvmpipe the raster
+/// work happens synchronously inside the draw calls).
+pub struct Timings {
+    pub frames: u64 = 0
+    /// begin_frame_3d + clear.
+    pub clear: u64 = 0
+    /// draw_world_scene: lit world/brush batch runs, sky and turb separately.
+    pub world: u64 = 0
+    pub sky: u64 = 0
+    pub turb: u64 = 0
+    /// Brush entities (map submodel batches through the brush transform).
+    pub brush: u64 = 0
+    /// Standalone BSP pickup instances (incl. one-time cache build).
+    pub bsp: u64 = 0
+    /// Alias entities: CPU mesh build (mdl_mesh_dl / blend) ...
+    pub alias_cpu: u64 = 0
+    /// ... and the GL draw of the built mesh.
+    pub alias_gl: u64 = 0
+    /// Sprite billboards.
+    pub sprite: u64 = 0
+    /// Viewmodel: CPU build (light + dlight set + mesh) ...
+    pub vm_cpu: u64 = 0
+    /// ... and GL draw.
+    pub vm_gl: u64 = 0
+    /// draw_fx particles + beams.
+    pub fx: u64 = 0
+    /// draw_dlight_halos + inside flash blend.
+    pub halo: u64 = 0
+    /// tint_blend quad.
+    pub tint: u64 = 0
+    /// draw_hud + status labels.
+    pub hud: u64 = 0
+    /// draw_messages.
+    pub msgs: u64 = 0
+    /// draw_menu / draw_console / debug overlay / cursor.
+    pub overlay: u64 = 0
+    /// SDL event polling.
+    pub events: u64 = 0
+    /// Dlight pass before drawing: tempents, entity effects, muzzle edge,
+    /// --debug-dlight spawn, dl_advance.
+    pub dlight: u64 = 0
+    /// World `update_lit` (+ pickup `update_lit`s).
+    pub lm: u64 = 0
+    /// `occl_update` calls (world + pickup instances).
+    pub occl: u64 = 0
+    /// Sound: play_events + mixer.mix + SDL queue.
+    pub sound: u64 = 0
+    /// gl_swap_window.
+    pub swap: u64 = 0
+    /// capture_screenshot (when taken).
+    pub shot: u64 = 0
+    /// Whole draw block (begin_frame_3d .. before swap).
+    pub draw: u64 = 0
+    /// Whole frame (loop top .. after swap).
+    pub frame: u64 = 0
+}
+
+pub fn Timings.new() -> Timings {
+    Timings {}
+}
+
+/// Average microseconds per frame for a nanosecond accumulator.
+pub fn tm_avg_us(total_ns: u64, frames: u64) -> f32 {
+    if frames == 0 {
+        0.0
+    } else {
+        (total_ns.to_f64() / frames.to_f64() / 1000.0).to_f32()
+    }
+}
+
+/// Overlay FULL-page line 1: world/sky/turb/brush/pickup averages (us/frame).
+pub fn timings_draw_line(t: Timings) -> str {
+    let n = t.frames
+    let s = "sec draw: clr "
+    s.push(fmt0(tm_avg_us(t.clear, n)))
+    s.push(" wld ")
+    s.push(fmt0(tm_avg_us(t.world, n)))
+    s.push(" sky ")
+    s.push(fmt0(tm_avg_us(t.sky, n)))
+    s.push(" trb ")
+    s.push(fmt0(tm_avg_us(t.turb, n)))
+    s.push(" brs ")
+    s.push(fmt0(tm_avg_us(t.brush, n)))
+    s.push(" bsp ")
+    s.push(fmt0(tm_avg_us(t.bsp, n)))
+    s
+}
+
+/// Overlay FULL-page line 2: entities / fx / ui averages (us/frame).
+pub fn timings_more_line(t: Timings) -> str {
+    let n = t.frames
+    let s = "sec more: alC "
+    s.push(fmt0(tm_avg_us(t.alias_cpu, n)))
+    s.push(" alG ")
+    s.push(fmt0(tm_avg_us(t.alias_gl, n)))
+    s.push(" vm ")
+    s.push(fmt0(tm_avg_us(t.vm_cpu + t.vm_gl, n)))
+    s.push(" fx ")
+    s.push(fmt0(tm_avg_us(t.fx, n)))
+    s.push(" halo ")
+    s.push(fmt0(tm_avg_us(t.halo, n)))
+    s.push(" hud ")
+    s.push(fmt0(tm_avg_us(t.hud, n)))
+    s.push(" ovl ")
+    s.push(fmt0(tm_avg_us(t.overlay, n)))
+    s
+}
+
+/// Overlay FULL-page line 3: loop-side averages (us/frame).
+pub fn timings_loop_line(t: Timings) -> str {
+    let n = t.frames
+    let s = "sec loop: ev "
+    s.push(fmt0(tm_avg_us(t.events, n)))
+    s.push(" dl ")
+    s.push(fmt0(tm_avg_us(t.dlight, n)))
+    s.push(" occl ")
+    s.push(fmt0(tm_avg_us(t.occl, n)))
+    s.push(" lm ")
+    s.push(fmt0(tm_avg_us(t.lm, n)))
+    s.push(" snd ")
+    s.push(fmt0(tm_avg_us(t.sound, n)))
+    s.push(" draw ")
+    s.push(fmt0(tm_avg_us(t.draw, n)))
+    s.push(" swap ")
+    s.push(fmt0(tm_avg_us(t.swap, n)))
+    s
+}
+
+test "timings_avg" {
+    let t = Timings.new()
+    assert t.frames == 0 && t.world == 0 && tm_avg_us(1000000, 0) == 0.0
+    // 1 ms over 2 frames = 500 us; 0 over anything = 0.
+    assert tm_avg_us(1000000, 2) == 500.0 && tm_avg_us(0, 5) == 0.0
+    let l = timings_draw_line(t)
+    assert l.len() > 0 && ascii_contains(l, "sec draw: clr 0")
+    let l2 = timings_loop_line(t)
+    assert ascii_contains(l2, "sec loop: ev 0")
+    assert ascii_contains(timings_more_line(t), "sec more: alC 0")
+    // Nonzero values show up rounded in the lines; each overlay line fits
+    // 1024 px at scale 2.0 (<= 63 chars).
+    t.world = 2500000
+    t.draw = 8000000
+    t.frames = 4
+    assert ascii_contains(timings_draw_line(t), "wld 625")
+    assert ascii_contains(timings_loop_line(t), "draw 2000")
+    assert timings_draw_line(t).len() <= 63 && timings_more_line(t).len() <= 63 && timings_loop_line(t).len() <= 63
+}

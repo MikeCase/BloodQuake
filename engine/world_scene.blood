@@ -46,6 +46,15 @@ pub struct LitBatch {
     pub texture: u32
     pub lightmap: u32
     pub mesh: Vec<f32>
+    /// R13: GL_ARRAY_BUFFER holding `mesh` (STATIC_DRAW), 0 = not uploaded
+    /// (client-side draw fallback). Static world/brush/pickup geometry never
+    /// changes, so `draw_lit_batch` draws straight from the VBO and the driver
+    /// stops copying ~1.8 MB of client vertices per frame.
+    pub vbo: u32 = 0
+    /// R13: world-space bounding sphere (cx, cy, cz, r) for frustum culling
+    /// (r = 0 = no bounds, never culled). World-submodel batches only: brush
+    /// submodel and pickup batches are in map/local space and are not culled.
+    pub bsph: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
 }
 
 /// Sky surface batch (WorldBatch kind 1): world-space triangle positions only
@@ -62,6 +71,51 @@ pub struct SkyBatch {
 pub struct TurbBatch {
     pub texture: u32
     pub verts: Vec<f32>
+    /// R13: interleaved draw mesh (8 f32/vertex: pos, uv, colour 1) built
+    /// once at load; `draw_turb` rewrites only the two uv floats per vertex
+    /// each frame (e1m1 has 44,730 subdivided turb verts, so rebuilding the
+    /// whole mesh with 8 pushes per vertex was the top draw cost).
+    pub mesh: Vec<f32>
+    /// R13: world-space bounding sphere for frustum culling.
+    pub bsph: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+}
+
+/// Bounding sphere (cx, cy, cz, r) of an x,y,z-interleaved flat buffer with
+/// `stride` floats per vertex (centre of the AABB, half its diagonal; r = 0
+/// for an empty buffer, which `sphere_in_view` never culls).
+pub fn flat_bounds_sphere(flat: [f32], stride: u64) -> [f32; 4] {
+    let n = flat.len() / stride
+    if n == 0 || stride < 3 {
+        return [0.0, 0.0, 0.0, 0.0]
+    }
+    let min = [flat[0], flat[1], flat[2]]
+    let max = [flat[0], flat[1], flat[2]]
+    for i in 1..n {
+        for k in 0..3u64 {
+            let v = flat[i * stride + k]
+            if v < min[k] {
+                min[k] = v
+            }
+            if v > max[k] {
+                max[k] = v
+            }
+        }
+    }
+    let dx = max[0] - min[0]
+    let dy = max[1] - min[1]
+    let dz = max[2] - min[2]
+    let r = 0.5 * std.f32.pow(dx * dx + dy * dy + dz * dz, 0.5)
+    [(min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5, (min[2] + max[2]) * 0.5, r]
+}
+
+/// Build a turb batch's draw mesh skeleton: positions + white colour, uv 0.
+priv fn turb_make_mesh(vs: [f32]) -> Vec<f32> {
+    let n = vs.len() / 5
+    let out: Vec<f32> = Vec.with_capacity(n * VERTEX_FLOATS)
+    for i in 0..n {
+        push_vertex(mut out, vs[i * 5], vs[i * 5 + 1], vs[i * 5 + 2], 0.0, 0.0, 1.0, 1.0, 1.0)
+    }
+    out
 }
 
 /// Camera-facing sprite quad: GL texture name, world origin, and the frame
@@ -473,7 +527,7 @@ priv fn convert_world_batches(batches: [q1fs.WorldBatch], texture_ids: [u32], lm
                 i += 3
             }
             if verts.len() > 0 {
-                turb.push(TurbBatch { texture: tid, verts })
+                turb.push(TurbBatch { texture: tid, verts, mesh: turb_make_mesh(verts.view_of()), bsph: flat_bounds_sphere(verts.view_of(), 5) })
             }
             continue
         }
@@ -490,7 +544,7 @@ priv fn convert_world_batches(batches: [q1fs.WorldBatch], texture_ids: [u32], lm
         total_verts += vs.len()
         for a in 0..meshes.len() {
             if meshes[a].len() > 0 {
-                out.push(LitBatch { texture: tid, lightmap: lms.atlas_tex(a), mesh: meshes[a].clone() })
+                out.push(LitBatch { texture: tid, lightmap: lms.atlas_tex(a), mesh: meshes[a].clone(), vbo: 0, bsph: [0.0, 0.0, 0.0, 0.0] })
             }
         }
     }
@@ -622,26 +676,39 @@ pub fn draw_sky(solid: u32, alpha: u32, batches: [SkyBatch], camera: Camera, rea
 /// `is = (int)((ot*0.125 + realtime) * TURBSCALE)`;
 /// `s = (os + 8*sin(2*pi*(is & 255)/256)) / 64`, and `t` swapping os/ot
 /// (gl_warp.c EmitWaterPolys:210-214).
-pub fn draw_turb(batches: [TurbBatch], realtime: f32) needs { Gl } {
+pub fn draw_turb(mut batches: [TurbBatch], realtime: f32, fr: ViewFrustum) needs { Gl } {
     if batches.len() == 0 {
         return
     }
-    let mesh = Vec.with_capacity(4096)
+    // R13: the two `turb_sin_idx` calls per vertex ran sin_cos every frame
+    // (draw_turb was the top draw cost on the GPU and 2.2 ms on llvmpipe).
+    // Build the 256-entry table once per call with the exact same expression
+    // (bit-identical values), look it up by (idx & 255), and write only the
+    // two uv floats of the cached mesh per vertex.
+    let sin_tab: [f32; 256] = [0.0; 256]
+    for i in 0..256u64 {
+        let (sv, _) = std.f32.sin_cos(6.283185307 * i.to_f32() / 256.0)
+        sin_tab[i] = sv * 8.0
+    }
     for bi in 0..batches.len() {
-        let b = batches[bi]
-        mesh.clear()
-        let vs = b.verts.view_of()
-        let n = vs.len() / 5
+        // R13: skip turbulent batches fully outside the view frustum (e1m1's
+        // 44.7k-vert slime pit is in another room and cost ~1.5 ms/frame on
+        // llvmpipe and ~275 us on the GPU for nothing when not visible).
+        if !frustum_has_sphere(fr, batches[bi].bsph[0], batches[bi].bsph[1], batches[bi].bsph[2], batches[bi].bsph[3]) {
+            continue
+        }
+        let n = batches[bi].verts.len() / 5
         for i in 0..n {
-            let os = vs[i * 5 + 3]
-            let ot = vs[i * 5 + 4]
+            let os = batches[bi].verts[i * 5 + 3]
+            let ot = batches[bi].verts[i * 5 + 4]
             let is = ((ot * 0.125 + realtime) * TURB_SCALE).to_i64()
             let it = ((os * 0.125 + realtime) * TURB_SCALE).to_i64()
-            let s = (os + turb_sin_idx(is)) * (1.0 / 64.0)
-            let t = (ot + turb_sin_idx(it)) * (1.0 / 64.0)
-            push_vertex(mut mesh, vs[i * 5], vs[i * 5 + 1], vs[i * 5 + 2], s, t, 1.0, 1.0, 1.0)
+            let ns = (os + sin_tab[(is & 255).to_u64()]) * (1.0 / 64.0)
+            let nt = (ot + sin_tab[(it & 255).to_u64()]) * (1.0 / 64.0)
+            batches[bi].mesh[i * 8 + 3] = ns
+            batches[bi].mesh[i * 8 + 4] = nt
         }
-        draw_textured_mesh(b.texture, mesh.view_of())
+        draw_textured_mesh(batches[bi].texture, batches[bi].mesh.view_of())
     }
 }
 
@@ -702,6 +769,24 @@ pub fn sky_bounds(batches: Vec<SkyBatch>) -> Option<(f32, f32, f32, f32, f32, f3
 }
 
 /// Average position of the first turbulent batch (debug: where water sits).
+/// Total sky vertices across all batches (debug/summary).
+pub fn sky_vert_count(batches: [SkyBatch]) -> u64 {
+    let n: u64 = 0
+    for i in 0..batches.len() {
+        n += batches[i].pos.len() / 3
+    }
+    n
+}
+
+/// Total turbulent vertices across all batches (debug/summary).
+pub fn turb_vert_count(batches: [TurbBatch]) -> u64 {
+    let n: u64 = 0
+    for i in 0..batches.len() {
+        n += batches[i].verts.len() / 5
+    }
+    n
+}
+
 pub fn turb_centroid(batches: Vec<TurbBatch>) -> Option<(f32, f32, f32)> {
     let .Some(b) = batches.get_view(0) else {
         return .None
@@ -712,13 +797,99 @@ pub fn turb_centroid(batches: Vec<TurbBatch>) -> Option<(f32, f32, f32)> {
 /// Draw the whole world: lit batches (multitexture: base x lightmap atlas),
 /// then sky layers, then turbulent surfaces. `realtime` drives the sky scroll
 /// and water warp (`snap.time` in play; elapsed seconds in the free-fly viewer).
-pub fn draw_world_scene(scene: Scene, camera: Camera, realtime: f32) needs { Gl } {
-    let nb = scene.batches.len()
-    for bi in 0..nb {
-        draw_lit_mesh(scene.batches[bi].texture, scene.batches[bi].lightmap, scene.batches[bi].mesh.view_of())
+/// R13: upload each batch's static lit mesh into a GL_ARRAY_BUFFER
+/// (STATIC_DRAW) and record the id in `LitBatch.vbo`.
+pub fn upload_lit_vbos(mut batches: Vec<LitBatch>) needs { Gl } {
+    for b in mut batches {
+        b.vbo = lit_vbo_upload(b.mesh.view_of())
     }
+}
+
+/// Free the VBOs of a batch list (0 ids are no-ops).
+pub fn delete_lit_vbos(batches: [LitBatch]) needs { Gl } {
+    for i in 0..batches.len() {
+        delete_lit_vbo(batches[i].vbo)
+    }
+}
+
+/// Upload VBOs for a scene's world batches and every brush submodel mesh.
+pub fn upload_scene_vbos(mut scene: Scene) needs { Gl } {
+    upload_lit_vbos(mut scene.batches)
+    for si in 0..scene.brush_meshes.len() {
+        upload_lit_vbos(mut scene.brush_meshes[si])
+    }
+}
+
+/// Free every VBO a scene owns (changelevel / exit).
+pub fn delete_scene_vbos(scene: Scene) needs { Gl } {
+    delete_lit_vbos(scene.batches.view_of())
+    for si in 0..scene.brush_meshes.len() {
+        delete_lit_vbos(scene.brush_meshes[si].view_of())
+    }
+}
+
+/// Draw one lit batch: from its VBO when uploaded, else from the client mesh
+/// (the synthetic demo scene / any batch built without `upload_lit_vbos`).
+pub fn draw_lit_batch(b: LitBatch) needs { Gl } {
+    if b.vbo != 0 {
+        draw_lit_vbo(b.texture, b.lightmap, b.vbo, b.mesh.len())
+    } else {
+        draw_lit_mesh(b.texture, b.lightmap, b.mesh.view_of())
+    }
+}
+
+/// R13: draw a whole batch list. When every batch has a VBO (all loaded map /
+/// pickup mesh lists do) one `lit_pass_begin/end` wraps the run and each
+/// batch costs only its buffer bind, array offsets, texture bind and draw;
+/// the fallback path (any batch without a VBO) uses the isolated per-batch
+/// draw for all of them.
+pub fn draw_lit_batches(batches: [LitBatch], fr: ViewFrustum, cull: bool) needs { Gl } {
+    let n = batches.len()
+    if n == 0 {
+        return
+    }
+    // The shared lit-pass state keeps BOTH texture units enabled, so the run
+    // path needs every batch to have a VBO and a lightmap (tex1 != 0); a list
+    // with an unlit batch (empty pickup lightmaps -> tex1 == 0) or without
+    // VBOs uses the isolated per-batch draw instead (unit 1 handled per call).
+    let all_pass = true
+    for i in 0..n {
+        if batches[i].vbo == 0 || batches[i].lightmap == 0 {
+            all_pass = false
+        }
+    }
+    if !all_pass {
+        for i in 0..n {
+            let b = batches[i]
+            if cull && !frustum_has_sphere(fr, b.bsph[0], b.bsph[1], b.bsph[2], b.bsph[3]) {
+                continue
+            }
+            draw_lit_batch(b)
+        }
+        return
+    }
+    lit_pass_begin()
+    for i in 0..n {
+        let b = batches[i]
+        if cull && !frustum_has_sphere(fr, b.bsph[0], b.bsph[1], b.bsph[2], b.bsph[3]) {
+            continue
+        }
+        draw_lit_vbo_pass(b.texture, b.lightmap, b.vbo, b.mesh.len())
+    }
+    lit_pass_end()
+}
+
+pub fn draw_world_scene(mut scene: Scene, camera: Camera, aspect: f32, realtime: f32, mut tm: Timings) needs { Gl } {
+    let fr = view_frustum(camera, aspect)
+    let t_w0 = std.perf.now_ns()
+    draw_lit_batches(scene.batches.view_of(), fr, true)
+    let t_w1 = std.perf.now_ns()
+    tm.world += t_w1 - t_w0
     draw_sky(scene.sky_solid, scene.sky_alpha, scene.sky.view_of(), camera, realtime)
-    draw_turb(scene.turb.view_of(), realtime)
+    let t_w2 = std.perf.now_ns()
+    tm.sky += t_w2 - t_w1
+    draw_turb(mut scene.turb, realtime, fr)
+    tm.turb += std.perf.now_ns() - t_w2
 }
 
 /// Upload (or reuse) the RGB texture for skin `skin_req` of the alias model
@@ -906,7 +1077,7 @@ priv fn append_entities(mut loader: EntityLoader, mut fs: q1fs.Fs, mut store: q1
 /// submodel's map-space batches, restore. Mirrors R_DrawBrushModel +
 /// R_RotateForEntity; shared submodel meshes mean dynamic entities only update
 /// their BrushInstance origin/angles.
-pub fn draw_brushes(instances: [BrushInstance], meshes: [Vec<LitBatch>]) needs { Gl } {
+pub fn draw_brushes(instances: [BrushInstance], meshes: [Vec<LitBatch>], fr: ViewFrustum) needs { Gl } {
     for i in 0..instances.len() {
         let inst = instances[i]
         let sm = inst.submodel.to_u64()
@@ -923,9 +1094,7 @@ pub fn draw_brushes(instances: [BrushInstance], meshes: [Vec<LitBatch>]) needs {
         Gl.rotatef(inst.angles[1], 0.0, 0.0, 1.0)
         Gl.rotatef(inst.angles[0], 0.0, 1.0, 0.0)
         Gl.rotatef(inst.angles[2], 1.0, 0.0, 0.0)
-        for bi in 0..sub_count {
-            draw_lit_mesh(meshes[sm][bi].texture, meshes[sm][bi].lightmap, meshes[sm][bi].mesh.view_of())
-        }
+        draw_lit_batches(meshes[sm].view_of(), fr, false)
         Gl.pop_matrix()
     }
 }
@@ -1136,6 +1305,13 @@ priv fn load_map_geometry(target: str, map_file: str, with_entities: bool) -> (S
         texture_ids: loader.texture_ids
         spawn
     }
+    // R13: static lit meshes into VBOs (world + brush submodels). The world
+    // batches (submodel 0, world coordinates) also get bounding spheres for
+    // frustum culling; brush submodel meshes stay in map space (not culled).
+    for i in 0..scene.batches.len() {
+        scene.batches[i].bsph = flat_bounds_sphere(scene.batches[i].mesh.view_of(), WVERTEX_FLOATS)
+    }
+    upload_scene_vbos(mut scene)
     (scene, stats, palette, bsp)
 }
 
@@ -1269,4 +1445,23 @@ test "brush_angle_rule" {
     assert brush_angles_consumed("trigger_multiple") && brush_angles_consumed("trigger_teleport")
     assert !brush_angles_consumed("func_rotating") && !brush_angles_consumed("misc_explobox")
     assert !brush_angles_consumed("monster_army")
+}
+
+test "flat_bounds_sphere_math" {
+    // Three vertices at (0,0,0), (10,0,0), (0,20,0) with stride 5 (turb
+    // layout: x,y,z,os,ot): AABB 10x20x0 -> centre (5,10,0), r = 0.5*sqrt(500).
+    let vs: Vec<f32> = [0.0, 0.0, 0.0, 9.0, 9.0, 10.0, 0.0, 0.0, 9.0, 9.0, 0.0, 20.0, 0.0, 9.0, 9.0]
+    let b = flat_bounds_sphere(vs.view_of(), 5)
+    assert b[0] == 5.0 && b[1] == 10.0 && b[2] == 0.0
+    assert b[3] > 11.18 && b[3] < 11.19
+    // Empty / too-short buffers -> radius 0 (never culled).
+    let e: Vec<f32> = []
+    let be = flat_bounds_sphere(e.view_of(), 5)
+    assert be[3] == 0.0
+    let two: Vec<f32> = [1.0, 2.0]
+    assert flat_bounds_sphere(two.view_of(), 5)[3] == 0.0
+    // Single vertex: centre at the vertex, radius 0.
+    let one: Vec<f32> = [3.0, -4.0, 5.0]
+    let b1 = flat_bounds_sphere(one.view_of(), 3)
+    assert b1[0] == 3.0 && b1[1] == -4.0 && b1[2] == 5.0 && b1[3] == 0.0
 }

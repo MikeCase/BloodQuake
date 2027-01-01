@@ -1225,3 +1225,160 @@ Run `blood check` and `blood test` after edits (both auto-sync disk).
   wall lightmaps is a sum with no normal term, so a light BEHIND a wall lights the wall's front
   face in the pre-R12 look — that is why the occlusion diff is so large (arch wall front face
   fully lit before, shadowed now), not a bug.
+
+## Scars (blood 0.0.30, R13: performance pass — section timers, lightmap partial style updates, VBOs, alias mesh cache, turb sin table)
+
+- Files: `timings.blood` (new: `Timings`, `tm_avg_us`, `timings_draw_line`/`timings_more_line`/
+  `timings_loop_line`, test `timings_avg`); `debug.blood` (`DebugInfo.sec_draw`/`sec_more`/`sec_loop`,
+  FULL overlay page adds 3 lines, tests); `lightmap.blood` (`LightStyles.animate_mask`,
+  `lm_face_uses_style`, `lm_update_faces`, `lm_merge_dirty` + `DirtyBlock`/`DirtyRect`,
+  `lm_update_faces`/`update_dlights`/`update_lit` rewritten, `LightmapSet.dirty/style_faces_total`,
+  `LM_GL_UNPACK_ROW_LENGTH`, test `lm_partial_update_math`); `render.blood` (`lit_vbo_upload`,
+  `delete_lit_vbo`, `draw_lit_vbo`, `lit_pass_begin`/`draw_lit_vbo_pass`/`lit_pass_end`,
+  `ViewFrustum`/`view_frustum`/`frustum_has_sphere`/`sphere_in_view`, test `sphere_cull`, VBO
+  externs); `world_scene.blood` (`LitBatch.vbo`/`bsph`, `TurbBatch.mesh`/`bsph`, `turb_make_mesh`,
+  `flat_bounds_sphere` (+test), `upload_lit_vbos`/`upload_scene_vbos`/`delete_scene_vbos`/
+  `draw_lit_batches`, `draw_world_scene(mut scene, camera, aspect, realtime, mut tm)`, `draw_turb`
+  rewrite, `turb_vert_count`/`sky_vert_count`); `entity_models.blood` (`mdl_mesh_blend_dl_into`,
+  `alias_dl_eq`, per-mesh shade LUT, test `alias_shade_lut_exact`); `play.blood` (`PlayRender.
+  alias_mesh`/`vm_mesh`/`alias_rebuilds`/`alias_reuses`, `AliasCacheEntry`, `alias_mesh_prepare`,
+  `tm` section timers, `load:` line, `--fixed-dt` dt, summary `draw sections:`/`loop sections:`,
+  pickup VBO upload/free, `draw_snapshot_entities(..., aspect, ..., mut tm)`, `draw_viewmodel(...,
+  move dl, mut tm)`); `window.blood` (`--fixed-dt`, free-fly `fr_dt`, `draw_world_scene(mut scene,...,
+  aspect, ..., mut tm)`, `draw_brushes(..., fr)`); `gl_loader_win.c` (glGenBuffers/glBindBuffer/
+  glBufferData/glDeleteBuffers for Windows; `clang --target=x86_64-pc-windows-msvc -fsyntax-only`
+  passes).
+- INSTRUMENTATION: `Timings` accumulates ns per section (one `std.perf.now_ns` pair per guard, ~25
+  guards/frame, <3 us; overhead checked: fps before/after instrumentation 64.8-67.2 Xvfb, 120/481
+  GPU — unchanged). Summary lines: `draw sections: clear_us world_us sky_us turb_us brush_us bsp_us
+  alias_cpu_us alias_gl_us alias_rebuilds=N alias_reuses=M sprite_us vm_cpu_us vm_gl_us fx_us halo_us
+  tint_us hud_us msgs_us overlay_us` and `loop sections: events_us dlight_us occl_us lm_us sound_us
+  shot_us draw_us swap_us frame_us frames=N`. F3 overlay FULL page adds 3 short lines (<=63 chars):
+  `sec draw: clr .. wld .. sky .. trb .. brs .. bsp ..`, `sec more: alC .. alG .. vm .. fx .. halo
+  .. hud .. ovl ..`, `sec loop: ev .. dl .. occl .. lm .. snd .. draw .. swap ..`. `blood profile
+  --lines` needs `perf` (not installed) and `--sample` needs libprof.so -> the in-engine timers are
+  the profiler.
+- WHERE THE TIME WENT (baseline, before any R13 optimization):
+  - Xvfb llvmpipe 1024x768, `--frames 300 --play-input "walk=60,jump=8,fire=20" --mute`: fps 64.3-
+    64.6 frame 15.7 ms draw 13.9-14.0: world batches ~5.5 ms (mostly 40k world verts vertex work, NOT
+    fill — 320x240 gave the same), vm_gl 5.6 ms (viewmodel fill — llvmpipe raster), alias_cpu 0.71,
+    alias_gl 0.76, turb 2.24 (hidden inside "world" until split!), brush 0.35, bsp 0.28, hud 0.09,
+    clear 0.04; lm avg 0.80 ms, max 5.8 ms, 45-46 style rebuilds (fill 2.94-2.97 ms + upload
+    1.64-1.65 ms each).
+  - Omen DP-3 1024x768: vsync 120 fps frame 8.33 draw 2176 swap 5670 lm avg 355 max 5016; novsync
+    496.5 fps frame 2.04 draw 1939. Section split showed world batches only ~20 us (after VBO) /
+    ~250 us (client arrays) — 889 us of the 1.13 ms "world_us" was `draw_turb` (2 sin_cos per vertex
+    over 44,730 subdivided verts in e1m1: `turb_verts=44730`)! Lesson: instrument inside
+    `draw_world_scene` before blaming world batches.
+- OPTIMIZATIONS (all visual-preserving; fixed-dt A/B below):
+  1. Lightmap style updates are PARTIAL: `LightStyles.animate_mask` returns a bitmask of changed
+     styles; `lm_face_uses_style` selects faces; `lm_update_faces` refills only those faces (e1m1
+     style 1 touches ~120 of 4563 faces = 2.6%; style_faces=4740-4911 per 300 frames) and dlight-
+     dirty faces (`n > 0 || lit`), blits each block into `pixels`, queues it in `lms.dirty`
+     (`DirtyBlock`), then `lm_merge_dirty` coalesces the shelf-pack-ordered blocks into per-row
+     `DirtyRect`s uploaded with `glTexSubImage2D` + `GL_UNPACK_ROW_LENGTH` (0x0CF2, reset to 0
+     after) from `px[off..]` (computed slice of the atlas Vec). `update_lit` no longer calls
+     `fill_lit` on style changes (`fill_lit` stays for initial fill/tests). Counters: `fill_ns`
+     = fill pass, `upload_ns` = upload pass, `full_rebuilds` = style updates, `style_faces_total`.
+     RESULTS: Xvfb lm avg 797-809 -> 41-43 us, max 5813 -> 1492-1531, fill 2944-2971 -> 146-149,
+     upload 1641-1650 -> 74-76; GPU vsync lm avg 355 -> 31, max 5016 -> 1594, fill 3142 -> 189,
+     upload 601 -> 48; GPU novsync avg 123 -> 12, max 5800 -> 1013.
+  2. Alias mesh cache: `AliasCacheEntry { valid, id, model, cur, prev, blend, t, o, a, shade, dl,
+     mesh }` per snapshot index (parallel to `light_cache`, keyed by entity id) + `vm_mesh` for the
+     viewmodel; `alias_mesh_prepare(mut e, mdl, id, model, cur, prev, blend, t, o, a, shade, move
+     dl)` returns true (reuse) while every input is identical, else stores them and rebuilds INTO
+     `e.mesh` via `mdl_mesh_blend_dl_into` (clear + push, capacity kept). `alias_dl_eq` compares
+     AliasDlights (count + rad[4] + org/col[12]). Caches cleared in `clear_play_textures`.
+     `alias_rebuilds=1828 alias_reuses=7172` (novsync smoke), `6251/2749` at 120 fps (blends last
+     ~12 frames at 120 fps, so animated aliases legitimately rebuild more). GPU alias_cpu 631 ->
+     34-47 us (novsync).
+  3. Per-mesh shade LUT in `mdl_mesh_blend_dl_into`: `alias_vertex_light` went through
+     `alias_shade_dot` = sin_cos + pow PER VERTEX; the shade vector depends only on yaw ->
+     `shade_tab[162]` built once per mesh with the exact same operation order; colour read per
+     vertex from `shade_tab[lni]`. Test `alias_shade_lut_exact` asserts bit-exact equality with
+     `alias_vertex_light` for 6 yaws x 3 pitches and the into-variant round trip.
+  4. VBOs for static lit geometry (world batches, brush submodels, pickup instances):
+     `LitBatch.vbo` filled by `upload_lit_vbos`/`upload_scene_vbos` (map load) and in
+     `bsp_model_batches` (pickup create); `draw_lit_batches(batches, fr, cull)` takes a shared
+     `lit_pass_begin()/lit_pass_end()` run when every batch has a VBO AND a lightmap (8 GL calls per
+     batch instead of ~30: bind buffer, 4 array offsets, 2 texture binds, draw), else the isolated
+     `draw_lit_batch`/`draw_lit_vbo`; `LitBatch.mesh` is kept for the fallback + vertex count.
+     Buffers deleted in `clear_play_textures` (pickups), changelevel, run_play exit, free-fly exit.
+     Net: world batches GPU ~250 us -> ~20-27 us (llvmpipe ~300 us saved). `lit_vbo_upload` copies
+     the mesh with one trailing 1.0 float (see colour-pointer note below).
+  5. `draw_turb`: 256-entry sin table built once per call with the exact `turb_sin_idx` expression
+     (bit-identical), per-frame uv-only update of the `TurbBatch.mesh` built once at load (8 floats
+     per vertex; only floats +3/+4 rewritten), no per-frame Vec growth. e1m1 has 44,730 turb verts.
+     GPU turb 889 -> 275-337 us, Xvfb 2235 -> 1399-1416 us.
+  6. Frustum culling: `ViewFrustum` (eye, rolled basis, tan_x/tan_y from DEFAULT_FOV_Y + aspect,
+     built once per frame — no per-batch trig) + `frustum_has_sphere` (6 conservative plane tests)
+     + `flat_bounds_sphere` (AABB centre, half diagonal; r = 0 never culled). World `LitBatch.bsph`
+     and `TurbBatch.bsph` culled in `draw_lit_batches(..., fr, true)` / `draw_turb(..., fr)`; brush
+     submodel and pickup batches are map/local space -> `cull=false`. (At the e1m1 spawn view
+     nothing is culled: batches are grouped by texture across the map so their spheres span it, and
+     the slime pit is in the frustum but behind walls; the cull helps looking away.)
+  7. `--fixed-dt MS` (Options.fixed_dt; play + free-fly): constant frame delta instead of the wall
+     clock so a scripted run is frame-deterministic (player position, 10 Hz animation, interp,
+     sky/turb scroll) and two builds at different fps compare pixel-for-pixel. `--freeze-styles`
+     alone was not enough.
+  8. `load: engine_geom_ms=.. game_ms=..` at boot: e1m1 ~63-71 ms engine geometry (BSP parse, world
+     build, lightmap atlas fill, texture upload, VBO upload) + ~40 ms `bqgame.load_game_skill`.
+- RESULTS (old = baseline binary built in a worktree with ONLY `--fixed-dt` added; same script):
+  - Xvfb 1024x768 smoke: fps 64.3-64.6 -> 75.9-76.8, frame 15.7 -> 13.0-13.2 ms, draw 13.9-14.0 ->
+    12.1-12.3 ms. New sections: clear 31-32, world 2907-2927, sky 81-84, turb 1399-1416, brush
+    340-342, bsp 270-271, alias_cpu 247-254, alias_gl 738-739, vm_gl 5403-5405, hud 73-75, fx 4,
+    msgs 12; loop: events 6, dlight 1, occl 5, lm 34-35, draw 11.6-12.1 ms, swap ~0.7, frame
+    12.5-13.1.
+  - Omen DP-3 1024x768 vsync: fps 120.0 -> 122.7, draw 2176 -> 1199 us (swap 5670 -> ~7000: the
+    frame waits on vsync), lm avg 355 -> 31, max 5016 -> 1594. Sections: clear 22, world 27, sky
+    15, turb 297, brush 63, bsp 51, alias_cpu 244 (6251 rebuilds at 120 fps), alias_gl 93, vm 8,
+    hud 11; loop events 10, occl 5, lm 20, draw 865, swap 7383.
+  - Omen DP-3 1024x768 novsync: fps 496.5 -> 1570.5, frame 2.04 -> 0.65 ms, draw 1939 -> 574 us.
+    Sections: clear 23, world 22, sky 13, turb 337, brush 54, bsp 55, alias_cpu 47, alias_gl 114,
+    hud 9; loop events 6, occl 5, lm 11, draw 721, swap 185/33, frame 964.
+  - Omen DP-3 1920x1080: vsync fps 120 -> 120 (draw 2249 -> 905 us); novsync 485.9 -> 1516.3 fps,
+    frame 2.10 -> 0.67 ms, draw 1976 -> 595 us.
+  - `--fx-demo --frames 150` Xvfb: fx_us=319 with 3024 particles (alive_end 1024), fps 91.4,
+    glGetError 0. Sound (unmuted Xvfb): sound_us=11, mixed_frames=169432/300 frames, 7 sounds
+    decoded, audio=on -> not a bottleneck. `--debug-dlight --frames 60`: occl total 3.2 ms max 1.65,
+    glGetError 0.
+- VISUAL A/B (`--freeze-styles --fixed-dt 16.6667`, Xvfb, old vs new, ImageMagick AE of 1024x768):
+  `--play-input "walk=60,jump=8,fire=20" --frames 150 --screenshot-at 120`: 1164 px differ (0.15%;
+  blue channel only, +<=18) = the 2 pickup boxes' last-vertex colour (see below); idle
+  (`jump=60`): 0; static frame 50: 49 px (same box); `--debug-dlight --frames 60 --screenshot-at
+  50`: 49 px; free-fly water (`--freefly --spawn 1002,1960,-380,90 --frames 40 --screenshot-at 30`):
+  0 px (turb rewrite is bit-identical). Baseline old-vs-old walk = 0 px (so these are real R13
+  deltas, all from the pickup last-vertex colour).
+- COLOUR-POINTER QUIRK (kept for visual parity): the lit vertex layout is x,y,z,u0,v0,u1,v1,r,g,b
+  (10 floats) but `draw_lit_mesh` has always pointed the colour array at float 8 = (g, b, NEXT
+  vertex's x). Fixed-function clamps coordinates >1 so white world vertices render white, and the
+  mesh's LAST vertex reads one float PAST the Vec (stable heap garbage in practice; pickups read
+  ~0, world meshes >=1). "Fixing" the pointer to float 7 changed 2956 px vs baseline (faces where
+  next.x < 1 or < 0) -> reverted. The VBO path uses offset 32 (float 8) and pads the uploaded
+  data with one trailing 1.0 so the last vertex reads 1.0; pickups' baseline garbage was ~0, hence
+  the residual 49-1164 px above. A proper fix is a padded stride-11 layout (insert a pad float
+  after v1 so colour at float 8 is the real r,g,b) for both paths + VBOs at once.
+- REMAINING BOTTLENECKS / IDEAS: GPU novsync (0.65 ms) is turb (300-340 us: 44.7k verts uv rewrite
+  in Blood + 1.43 MB client upload per frame) and alias CPU (up to 244 us at 120 fps while
+  animated aliases blend). Ideas: turb static pos/colour VBO + dynamic uv VBO (glBufferSubData) or
+  precomputed uv tables per wave phase; world/brush/pickup geometry as one buffer; portal/leaf
+  occlusion culling (frustum cull cannot remove the behind-walls slime pit); lightmap dlight path
+  for muzzle flashes was not re-measured this lane. llvmpipe is rasterization-bound (vm_gl 5.4 ms,
+  world 2.9 ms vertex work, turb 1.4 ms, alias_gl 0.74) — nothing more without LOD.
+- GATES: workspace `blood check` ok, `blood lint` 0, `blood test` 239/239 (engine 67/67,
+  `--engine native`), engine `blood build` ok; `gl_loader_win.c` syntax-checked for windows-msvc.
+- Friction: (1) A failed `cp` ("same file") in an `&&` chain aborted the chain before a worktree
+  `cd`, so the next `blood build` + `cp` silently overwrote the baseline binary with the NEW build
+  and the A/B compared new-vs-new (AE 0!). Verify a baseline binary by md5/size or by a new
+  output line being ABSENT. (2) GL_TEXTURE_COORD_ARRAY client state is per CLIENT-ACTIVE texture
+  unit: enabling it once while `client_active_texture` is TEXTURE0 leaves unit 1's array disabled
+  -> unit 1 samples texcoord (0,0) -> the whole world rendered ~3x darker when switching to the
+  shared lit pass (680k-px diff); must `client_active_texture(TEXTURE1)` before enabling it. (3)
+  In a lit pass with both units ON, a batch with `tex1 == 0` would sample the previous batch's
+  unit-1 texture -> `draw_lit_batches` only takes the pass path when every batch has a VBO and a
+  lightmap. (4) Wall-clock dt makes scripted A/B useless across builds (different fps -> different
+  walk distance/animation frame: ~700k px); add/keep `--fixed-dt`. (5) Blood 0.0.30: `.len()` is
+  u64 (no `.to_u64()`); an indexed element view (`let vs = batches[bi].verts.view_of()`) blocks
+  writing a sibling field (`LenderKilled`) — index directly; a fixed-array literal `[0; 32]` is
+  all zeros (not "none"); `std.num.parse_f64` needs the `try { .Some(..?) } catch { std.Malformed {
+  .. } => .None }` pattern; `run_3d_loop(..., mut scene)` at call sites when the callee mutates.

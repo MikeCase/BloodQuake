@@ -674,11 +674,20 @@ pub fn mdl_mesh_blend(mdl: q1fs.Mdl, prev_frame: i64, cur_frame: i64, t: f32, or
 /// the old grey path (one cheap branch per vertex).
 pub fn mdl_mesh_blend_dl(mdl: q1fs.Mdl, prev_frame: i64, cur_frame: i64, t: f32, origin: [f32; 3], angles: [f32; 3], shade_norm: f32, dl: AliasDlights) -> Vec<f32> {
     let mesh: Vec<f32> = Vec.with_capacity(q1fs.Mdl.triangle_count(mdl) * 3 * VERTEX_FLOATS)
+    mdl_mesh_blend_dl_into(mut mesh, mdl, prev_frame, cur_frame, t, origin, angles, shade_norm, dl)
+    mesh
+}
+
+/// R13: `mdl_mesh_blend_dl` writing into a caller-owned buffer (cleared, then
+/// filled; capacity is reused across frames by the per-entity mesh cache in
+/// play.blood, so static entities cost zero allocations and zero rebuilds).
+pub fn mdl_mesh_blend_dl_into(mut mesh: Vec<f32>, mdl: q1fs.Mdl, prev_frame: i64, cur_frame: i64, t: f32, origin: [f32; 3], angles: [f32; 3], shade_norm: f32, dl: AliasDlights) {
+    mesh.clear()
     let frame_count = q1fs.Mdl.frame_count(mdl)
     let sw = mdl.skinwidth.to_f32()
     let sh = mdl.skinheight.to_f32()
     if frame_count == 0 || sw <= 0.0 || sh <= 0.0 {
-        return mesh
+        return
     }
     let cur_idx: u64 = if cur_frame < 0 || cur_frame.to_u64() >= frame_count { 0 } else { cur_frame.to_u64() }
     let prev_raw: u64 = if prev_frame < 0 || prev_frame.to_u64() >= frame_count { cur_idx } else { prev_frame.to_u64() }
@@ -686,15 +695,15 @@ pub fn mdl_mesh_blend_dl(mdl: q1fs.Mdl, prev_frame: i64, cur_frame: i64, t: f32,
     let single = blend >= 0.999 || prev_raw == cur_idx
     let prev_idx: u64 = if single { cur_idx } else { prev_raw }
     let .Some(pose) = q1fs.Mdl.frame_vertices(mdl, cur_idx, 0) else {
-        return mesh
+        return
     }
     let .Some(pose_prev) = q1fs.Mdl.frame_vertices(mdl, prev_idx, 0) else {
-        return mesh
+        return
     }
     let numtris = q1fs.Mdl.triangle_count(mdl)
     let numverts = q1fs.Mdl.vertex_count(mdl)
     if mdl.triangles.len() < numtris {
-        return mesh
+        return
     }
     let sx = mdl.scale[0]
     let sy = mdl.scale[1]
@@ -708,6 +717,17 @@ pub fn mdl_mesh_blend_dl(mdl: q1fs.Mdl, prev_frame: i64, cur_frame: i64, t: f32,
     let (pitch_s, pitch_c) = std.f32.sin_cos(-angles[0] * DEG_TO_RAD)
     let (yaw_s, yaw_c) = std.f32.sin_cos(angles[1] * DEG_TO_RAD)
     let (roll_s, roll_c) = std.f32.sin_cos(angles[2] * DEG_TO_RAD)
+    // R13: per-mesh shade LUT. `alias_vertex_light(lni, yaw, shade_norm)` ran
+    // sin_cos + pow per VERTEX (it goes through alias_shade_dot); the shade
+    // vector depends only on the yaw, so build the 162-entry table once per
+    // mesh with the exact same operations (bit-identical results).
+    let (sh_s, sh_c) = std.f32.sin_cos(-yaw_deg * DEG_TO_RAD)
+    let sh_inv = 1.0 / std.f32.pow(sh_c * sh_c + sh_s * sh_s + 1.0, 0.5)
+    let shade_tab: [f32; 162] = [0.0; 162]
+    for li in 0..NUM_NORMALS {
+        let dot = ANORMS[li * 3] * sh_c * sh_inv + ANORMS[li * 3 + 1] * sh_s * sh_inv + ANORMS[li * 3 + 2] * 1.0 * sh_inv
+        shade_tab[li] = std.f32.clamp(std.f32.clamp(1.0 + dot, 0.0, 2.0) * shade_norm, 0.0, 1.0)
+    }
     let t_i: u64 = 0
     while t_i < numtris {
         let tri = mdl.triangles[t_i]
@@ -753,7 +773,8 @@ pub fn mdl_mesh_blend_dl(mdl: q1fs.Mdl, prev_frame: i64, cur_frame: i64, t: f32,
             let ry = x2 * yaw_s + y1 * yaw_c
             let rz = z2
             let lni = pose[vi].lightnormalindex
-            let shade = alias_vertex_light(lni, yaw_deg, shade_norm)
+            let lni_idx: u64 = if lni.to_u64() >= NUM_NORMALS { 0 } else { lni.to_u64() }
+            let shade = shade_tab[lni_idx]
             let wx = rx + origin[0]
             let wy = ry + origin[1]
             let wz = rz + origin[2]
@@ -761,8 +782,7 @@ pub fn mdl_mesh_blend_dl(mdl: q1fs.Mdl, prev_frame: i64, cur_frame: i64, t: f32,
             let vg = shade
             let vb = shade
             if dl.count > 0 {
-                let idx: u64 = if lni.to_u64() >= NUM_NORMALS { 0 } else { lni.to_u64() }
-                let (mnx, mny, mnz) = rot_vec_sc(roll_s, roll_c, pitch_s, pitch_c, yaw_s, yaw_c, ANORMS[idx * 3], ANORMS[idx * 3 + 1], ANORMS[idx * 3 + 2])
+                let (mnx, mny, mnz) = rot_vec_sc(roll_s, roll_c, pitch_s, pitch_c, yaw_s, yaw_c, ANORMS[lni_idx * 3], ANORMS[lni_idx * 3 + 1], ANORMS[lni_idx * 3 + 2])
                 let add = alias_dlight_rgb(dl, wx, wy, wz, mnx, mny, mnz)
                 vr = std.f32.clamp(shade + add[0], 0.0, 1.0)
                 vg = std.f32.clamp(shade + add[1], 0.0, 1.0)
@@ -773,7 +793,25 @@ pub fn mdl_mesh_blend_dl(mdl: q1fs.Mdl, prev_frame: i64, cur_frame: i64, t: f32,
         }
         t_i += 1
     }
-    mesh
+}
+
+/// True when two alias dlight sets are identical (count + all org/col/rad
+/// floats) — the mesh cache key for the per-vertex dlight colour (R13).
+pub fn alias_dl_eq(a: AliasDlights, b: AliasDlights) -> bool {
+    if a.count != b.count {
+        return false
+    }
+    for k in 0..ALIAS_DL_MAX {
+        if a.rad[k] != b.rad[k] {
+            return false
+        }
+    }
+    for k in 0..12u64 {
+        if a.org[k] != b.org[k] || a.col[k] != b.col[k] {
+            return false
+        }
+    }
+    true
 }
 
 test "alias_rotation" {
@@ -1210,4 +1248,43 @@ test "alias_dlight_rgb_math" {
     let hot = AliasDlights { count: 1, org: [0.0, 0.0, 10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], col: [1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], rad: [100.0, 0.0, 0.0, 0.0] }
     let hl = mdl_mesh_dl(mdl, 0, origin, angles, 0.96, hot)
     assert hl[5] == 1.0 && hl[6] == 1.0 && hl[7] == 1.0
+}
+
+test "alias_shade_lut_exact" {
+    // R13: the per-mesh shade LUT hoists alias_vertex_light (sin_cos + pow per
+    // vertex) out of the vertex loop; it must give the same f32 values.
+    let mdl = anim_test_mdl()
+    let yaws: [f32; 6] = [0.0, 37.5, 90.0, -123.0, 179.5, 255.25]
+    let pitchs: [f32; 3] = [0.0, 20.0, -35.0]
+    for k in 0..6u64 {
+        let yaw = yaws[k]
+        let sn: f32 = 0.46
+        for pi in 0..3u64 {
+            let m = mdl_mesh(mdl, 0, [0.0, 0.0, 0.0], [pitchs[pi], yaw, 0.0], sn)
+            let want = alias_vertex_light(5, yaw, sn)
+            for v in 0..3u64 {
+                let c = v * VERTEX_FLOATS + 5
+                assert m[c] == want && m[c + 1] == want && m[c + 2] == want
+            }
+        }
+    }
+    // The into-variant fills the caller's buffer and reuses its capacity.
+    let buf: Vec<f32> = Vec.with_capacity(64)
+    mdl_mesh_blend_dl_into(mut buf, mdl, 0, 0, 1.0, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 0.46, AliasDlights {})
+    let ref0 = mdl_mesh(mdl, 0, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 0.46)
+    assert buf.len() == ref0.len() && buf.len() == 3 * VERTEX_FLOATS
+    for i in 0..buf.len() {
+        assert buf[i] == ref0[i]
+    }
+    // Rebuilding into the same buffer truncates first (no growth).
+    mdl_mesh_blend_dl_into(mut buf, mdl, 1, 1, 1.0, [5.0, 0.0, 0.0], [0.0, 0.0, 0.0], 0.46, AliasDlights {})
+    assert buf.len() == 3 * VERTEX_FLOATS && buf[0] > 14.99 && buf[0] < 15.01
+    // alias_dl_eq: identical sets match, a changed count/float does not.
+    let a = AliasDlights { count: 1, org: [10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], col: [1.0, 0.5, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], rad: [100.0, 0.0, 0.0, 0.0] }
+    let b = AliasDlights { count: 1, org: [10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], col: [1.0, 0.5, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], rad: [100.0, 0.0, 0.0, 0.0] }
+    assert alias_dl_eq(a, b)
+    let c2 = AliasDlights { count: 1, org: [11.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], col: [1.0, 0.5, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], rad: [100.0, 0.0, 0.0, 0.0] }
+    assert !alias_dl_eq(a, c2)
+    let d2 = AliasDlights { count: 0, org: [10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], col: [1.0, 0.5, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], rad: [100.0, 0.0, 0.0, 0.0] }
+    assert !alias_dl_eq(a, d2)
 }

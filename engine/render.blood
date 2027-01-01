@@ -66,6 +66,18 @@ pub extern service Gl {
     fn tex_coord_pointer(size: i32, kind: u32, stride: i32, @ptr pointer: [f32]) = "glTexCoordPointer"
     fn color_pointer(size: i32, kind: u32, stride: i32, @ptr pointer: [f32]) = "glColorPointer"
     fn draw_arrays(mode: u32, first: i32, count: i32) = "glDrawArrays"
+    // VBOs (GL 1.5; libGL exports them, Windows goes through gl_loader_win.c):
+    // static lightmapped world/brush/pickup meshes live in GL_ARRAY_BUFFERs
+    // so the driver does not copy the 1.7 MB of client vertices every frame.
+    fn gen_buffers(n: i32, @ptr mut ids: [u32]) = "glGenBuffers"
+    fn bind_buffer(target: u32, id: u32) = "glBindBuffer"
+    fn buffer_data(target: u32, size: u64, @ptr data: [f32], usage: u32) = "glBufferData"
+    fn delete_buffers(n: i32, @ptr ids: [u32]) = "glDeleteBuffers"
+    // With a buffer bound the last pointer argument is a byte offset; these
+    // take it as u64 (the ABI passes it exactly like a pointer).
+    fn vertex_pointer_off(size: i32, kind: u32, stride: i32, offset: u64) = "glVertexPointer"
+    fn tex_coord_pointer_off(size: i32, kind: u32, stride: i32, offset: u64) = "glTexCoordPointer"
+    fn color_pointer_off(size: i32, kind: u32, stride: i32, offset: u64) = "glColorPointer"
     // multitexture (GL 1.3; exported directly by libGL here) + texenv
     fn active_texture(texture: u32) = "glActiveTexture"
     fn client_active_texture(texture: u32) = "glClientActiveTexture"
@@ -121,6 +133,8 @@ priv const GL_TEXTURE_MAX_LEVEL: u32 = 0x813D
 pub const GL_CLAMP_TO_EDGE: u32 = 0x812F
 pub const GL_TEXTURE0: u32 = 0x84C0
 pub const GL_TEXTURE1: u32 = 0x84C1
+pub const GL_ARRAY_BUFFER: u32 = 0x8892
+pub const GL_STATIC_DRAW: u32 = 0x88E4
 priv const GL_TEXTURE_ENV: u32 = 0x2300
 priv const GL_TEXTURE_ENV_MODE: u32 = 0x2200
 priv const GL_MODULATE: i32 = 0x2100
@@ -699,7 +713,11 @@ pub fn push_wvertex(mut data: Vec<f32>, x: f32, y: f32, z: f32, u0: f32, v0: f32
 /// GL_MODULATE on both units (so the fragment is base * lightmap * vertex
 /// colour). `tex1 == 0` leaves unit 1 disabled (unlit fallback). Client arrays
 /// are interleaved at `WVERTEX_STRIDE`: positions at 0, uv0 at 3, uv1 at 5,
-/// colour at 8. Leaves unit 0 active with unit 1 disabled and every client
+/// colour at 8 (g, b, next vertex x — a pre-existing off-by-one that R13
+/// keeps on purpose: fixed-function clamps the coordinates to 1.0, so white
+/// world vertices render white; the VBO path pads the upload by one float so
+/// the last vertex reads the same 1.0 the client path used to see past the
+/// end of its buffer). Leaves unit 0 active with unit 1 disabled and every client
 /// array off, so other passes (aliases, sprites, overlays) are unaffected.
 pub fn draw_lit_mesh(tex0: u32, tex1: u32, data: [f32]) needs { Gl } {
     let verts = data.len() / WVERTEX_FLOATS
@@ -741,6 +759,215 @@ pub fn draw_lit_mesh(tex0: u32, tex1: u32, data: [f32]) needs { Gl } {
     Gl.disable_client_state(GL_TEXTURE_COORD_ARRAY)
     Gl.disable_client_state(GL_COLOR_ARRAY)
     Gl.disable_client_state(GL_VERTEX_ARRAY)
+}
+
+/// Upload a static lit mesh (WVERTEX_FLOATS interleaved floats) into a new
+/// GL_ARRAY_BUFFER with STATIC_DRAW. Returns the buffer id (0 on empty/bad
+/// data or when the GL cannot make buffers).
+pub fn lit_vbo_upload(data: [f32]) -> u32 needs { Gl } {
+    let verts = data.len() / WVERTEX_FLOATS
+    if verts == 0 || data.len() % WVERTEX_FLOATS != 0 {
+        return 0
+    }
+    let ids: [u32; 1] = [0]
+    Gl.gen_buffers(1, mut ids)
+    let id = ids[0]
+    if id == 0 {
+        return 0
+    }
+    // Copy with one trailing 1.0: the lit colour pointer sits at float 8
+    // (`g, b, next vertex x`), so the mesh's LAST vertex reads one float past
+    // the vertex data — in the client path that was heap garbage that clamped
+    // to 1.0; the pad makes the VBO read the same 1.0.
+    let up: Vec<f32> = Vec.with_capacity(data.len() + 1)
+    for i in 0..data.len() {
+        up.push(data[i])
+    }
+    up.push(1.0)
+    Gl.bind_buffer(GL_ARRAY_BUFFER, id)
+    Gl.buffer_data(GL_ARRAY_BUFFER, up.len() * 4, up.view_of(), GL_STATIC_DRAW)
+    Gl.bind_buffer(GL_ARRAY_BUFFER, 0)
+    id
+}
+
+/// Free a buffer returned by `lit_vbo_upload` (0 is a no-op).
+pub fn delete_lit_vbo(id: u32) needs { Gl } {
+    if id != 0 {
+        let ids: [u32; 1] = [id]
+        Gl.delete_buffers(1, ids)
+    }
+}
+
+/// R13: `draw_lit_mesh` from a VBO — same two-unit state machine (unit 0 base
+/// texture, unit 1 lightmap atlas, GL_MODULATE chaining), but the client
+/// arrays point into GL_ARRAY_BUFFER `vbo` at byte offsets 0 / 12 / 20 / 32,
+/// so no vertex data is copied from the client per frame. `data_len` is the
+/// mesh length in floats (only used for the vertex count).
+pub fn draw_lit_vbo(tex0: u32, tex1: u32, vbo: u32, data_len: u64) needs { Gl } {
+    let verts = data_len / WVERTEX_FLOATS
+    if vbo == 0 || verts == 0 || data_len % WVERTEX_FLOATS != 0 {
+        return
+    }
+    Gl.bind_buffer(GL_ARRAY_BUFFER, vbo)
+    Gl.enable_client_state(GL_VERTEX_ARRAY)
+    Gl.enable_client_state(GL_COLOR_ARRAY)
+    Gl.vertex_pointer_off(3, GL_FLOAT, WVERTEX_STRIDE, 0)
+    Gl.color_pointer_off(3, GL_FLOAT, WVERTEX_STRIDE, 32)
+    Gl.active_texture(GL_TEXTURE0)
+    Gl.client_active_texture(GL_TEXTURE0)
+    Gl.enable(GL_TEXTURE_2D)
+    Gl.enable_client_state(GL_TEXTURE_COORD_ARRAY)
+    Gl.tex_coord_pointer_off(2, GL_FLOAT, WVERTEX_STRIDE, 12)
+    if tex0 != 0 {
+        Gl.bind_texture(GL_TEXTURE_2D, tex0)
+    }
+    if tex1 != 0 {
+        Gl.active_texture(GL_TEXTURE1)
+        Gl.enable(GL_TEXTURE_2D)
+        Gl.bind_texture(GL_TEXTURE_2D, tex1)
+        Gl.client_active_texture(GL_TEXTURE1)
+        Gl.enable_client_state(GL_TEXTURE_COORD_ARRAY)
+        Gl.tex_coord_pointer_off(2, GL_FLOAT, WVERTEX_STRIDE, 20)
+        Gl.active_texture(GL_TEXTURE0)
+    }
+    Gl.draw_arrays(GL_TRIANGLES, 0, verts.to_i32())
+    if tex1 != 0 {
+        Gl.client_active_texture(GL_TEXTURE1)
+        Gl.disable_client_state(GL_TEXTURE_COORD_ARRAY)
+        Gl.active_texture(GL_TEXTURE1)
+        Gl.disable(GL_TEXTURE_2D)
+        Gl.active_texture(GL_TEXTURE0)
+    }
+    Gl.client_active_texture(GL_TEXTURE0)
+    Gl.disable_client_state(GL_TEXTURE_COORD_ARRAY)
+    Gl.disable_client_state(GL_COLOR_ARRAY)
+    Gl.disable_client_state(GL_VERTEX_ARRAY)
+    Gl.bind_buffer(GL_ARRAY_BUFFER, 0)
+}
+
+/// R13: state for a RUN of consecutive lit VBO draws (world batches, brush
+/// entities, pickup batches). `lit_pass_begin` enables both texture units,
+/// col/vertex client arrays and the texture coord arrays once;
+/// `draw_lit_vbo_pass` then only binds the batch's buffer, re-points the four
+/// arrays at its byte offsets, binds the base texture and draws (8 GL calls
+/// per batch instead of ~30 in `draw_lit_mesh`); `lit_pass_end` restores the
+/// neutral state (unit 1 off, client arrays off, GL_ARRAY_BUFFER 0).
+pub fn lit_pass_begin() needs { Gl } {
+    Gl.enable_client_state(GL_VERTEX_ARRAY)
+    Gl.enable_client_state(GL_COLOR_ARRAY)
+    Gl.active_texture(GL_TEXTURE0)
+    Gl.client_active_texture(GL_TEXTURE0)
+    Gl.enable(GL_TEXTURE_2D)
+    Gl.enable_client_state(GL_TEXTURE_COORD_ARRAY)
+    // GL_TEXTURE_COORD_ARRAY is per CLIENT-active texture unit: unit 1 needs
+    // its own enable while it is the client-active unit (otherwise unit 1
+    // samples texture coordinate (0,0) -> dark lightmap = bug!).
+    Gl.client_active_texture(GL_TEXTURE1)
+    Gl.enable_client_state(GL_TEXTURE_COORD_ARRAY)
+    Gl.active_texture(GL_TEXTURE1)
+    Gl.enable(GL_TEXTURE_2D)
+    Gl.active_texture(GL_TEXTURE0)
+}
+
+pub fn draw_lit_vbo_pass(tex0: u32, tex1: u32, vbo: u32, data_len: u64) needs { Gl } {
+    let verts = data_len / WVERTEX_FLOATS
+    if vbo == 0 || verts == 0 || data_len % WVERTEX_FLOATS != 0 {
+        return
+    }
+    Gl.bind_buffer(GL_ARRAY_BUFFER, vbo)
+    Gl.vertex_pointer_off(3, GL_FLOAT, WVERTEX_STRIDE, 0)
+    Gl.color_pointer_off(3, GL_FLOAT, WVERTEX_STRIDE, 32)
+    Gl.client_active_texture(GL_TEXTURE0)
+    Gl.tex_coord_pointer_off(2, GL_FLOAT, WVERTEX_STRIDE, 12)
+    if tex0 != 0 {
+        Gl.bind_texture(GL_TEXTURE_2D, tex0)
+    }
+    Gl.client_active_texture(GL_TEXTURE1)
+    Gl.tex_coord_pointer_off(2, GL_FLOAT, WVERTEX_STRIDE, 20)
+    Gl.active_texture(GL_TEXTURE1)
+    if tex1 != 0 {
+        Gl.bind_texture(GL_TEXTURE_2D, tex1)
+    }
+    Gl.active_texture(GL_TEXTURE0)
+    Gl.draw_arrays(GL_TRIANGLES, 0, verts.to_i32())
+}
+
+pub fn lit_pass_end() needs { Gl } {
+    Gl.client_active_texture(GL_TEXTURE1)
+    Gl.disable_client_state(GL_TEXTURE_COORD_ARRAY)
+    Gl.active_texture(GL_TEXTURE1)
+    Gl.disable(GL_TEXTURE_2D)
+    Gl.client_active_texture(GL_TEXTURE0)
+    Gl.disable_client_state(GL_TEXTURE_COORD_ARRAY)
+    Gl.disable_client_state(GL_COLOR_ARRAY)
+    Gl.disable_client_state(GL_VERTEX_ARRAY)
+    Gl.active_texture(GL_TEXTURE0)
+    Gl.bind_buffer(GL_ARRAY_BUFFER, 0)
+}
+
+/// R13 view frustum for batch culling: camera eye + basis (already rolled)
+/// and the horizontal/vertical half-angle tangents — the same FOV / aspect /
+/// near / far as `begin_frame_3d`. Built once per frame (`view_frustum`) so
+/// the per-batch test needs no trig (`frustum_has_sphere`).
+@derive(Copy) pub struct ViewFrustum {
+    pub px: f32 = 0.0
+    pub py: f32 = 0.0
+    pub pz: f32 = 0.0
+    pub fx: f32 = 0.0
+    pub fy: f32 = 0.0
+    pub fz: f32 = 0.0
+    pub rx: f32 = 0.0
+    pub ry: f32 = 0.0
+    pub rz: f32 = 0.0
+    pub ux: f32 = 0.0
+    pub uy: f32 = 0.0
+    pub uz: f32 = 0.0
+    pub tx: f32 = 1.0
+    pub ty: f32 = 0.75
+}
+
+pub fn view_frustum(c: Camera, aspect: f32) -> ViewFrustum {
+    let (fx, fy, fz) = camera_forward(c)
+    let (rx, ry, rz) = camera_right(c)
+    let (ux, uy, uz) = camera_up(c)
+    let (sp, cp) = std.f32.sin_cos(DEFAULT_FOV_Y * 0.5)
+    let ty = sp / cp
+    ViewFrustum { px: c.x, py: c.y, pz: c.z, fx, fy, fz, rx, ry, rz, ux, uy, uz, tx: ty * aspect, ty }
+}
+
+/// Conservative frustum test for a world-space bounding sphere: false only
+/// when the sphere is fully outside one of the six planes (near, far, four
+/// side planes through the eye) of `f`. r <= 0 means "no bounds" -> true.
+pub fn frustum_has_sphere(f: ViewFrustum, cx: f32, cy: f32, cz: f32, r: f32) -> bool {
+    if r <= 0.0 {
+        return true
+    }
+    let dx = cx - f.px
+    let dy = cy - f.py
+    let dz = cz - f.pz
+    let zf = dx * f.fx + dy * f.fy + dz * f.fz
+    if zf + r <= NEAR_PLANE {
+        return false
+    }
+    if zf - r >= FAR_PLANE {
+        return false
+    }
+    let mx = r * std.f32.sqrt(1.0 + f.tx * f.tx)
+    let my = r * std.f32.sqrt(1.0 + f.ty * f.ty)
+    let x = dx * f.rx + dy * f.ry + dz * f.rz
+    if x > zf * f.tx + mx || x < -(zf * f.tx + mx) {
+        return false
+    }
+    let y = dx * f.ux + dy * f.uy + dz * f.uz
+    if y > zf * f.ty + my || y < -(zf * f.ty + my) {
+        return false
+    }
+    true
+}
+
+/// `frustum_has_sphere` for a camera + aspect (convenience/test entry).
+pub fn sphere_in_view(c: Camera, aspect: f32, cx: f32, cy: f32, cz: f32, r: f32) -> bool {
+    frustum_has_sphere(view_frustum(c, aspect), cx, cy, cz, r)
 }
 
 priv fn near(a: f32, b: f32) -> bool {
@@ -866,4 +1093,31 @@ test "aniso_helpers" {
     assert aniso_clamp(1.0) == 1.0 && aniso_clamp(0.0) == 1.0 && aniso_clamp(-3.0) == 1.0
     assert GL_TEXTURE_MAX_ANISOTROPY_EXT == 0x84FE && GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT == 0x84FF
     assert GL_EXTENSIONS == 0x1F03
+}
+
+test "sphere_cull" {
+    // Camera at the origin looking +X (yaw 0, pitch 0), 4:3: vertical half
+    // angle 37 deg (tan 0.75), horizontal tan 1.0.
+    let c = Camera.at(0.0, 0.0, 0.0, 0.0, 0.0)
+    // Straight ahead: inside.
+    assert sphere_in_view(c, 1.3333334, 100.0, 0.0, 0.0, 10.0)
+    // Behind the camera (near plane): culled.
+    assert !sphere_in_view(c, 1.3333334, -100.0, 0.0, 0.0, 10.0)
+    // Behind but its sphere reaches the near plane: not culled.
+    assert sphere_in_view(c, 1.3333334, -5.0, 0.0, 0.0, 10.0)
+    // Far to the right at z-depth 100: horizontal limit 100*1.0 = 100 -> at
+    // y = 200 with r 10 it is fully outside; at y = 95 it still overlaps.
+    assert !sphere_in_view(c, 1.3333334, 100.0, 200.0, 0.0, 10.0)
+    assert sphere_in_view(c, 1.3333334, 100.0, 95.0, 0.0, 10.0)
+    // Up: vertical limit 100*0.75 = 75 -> z 100 with r 10 is outside; 70 overlaps.
+    assert !sphere_in_view(c, 1.3333334, 100.0, 0.0, 100.0, 10.0)
+    assert sphere_in_view(c, 1.3333334, 100.0, 0.0, 70.0, 10.0)
+    // Beyond the far plane: culled.
+    assert !sphere_in_view(c, 1.3333334, 5000.0, 0.0, 0.0, 10.0)
+    // No bounds (r = 0) is never culled.
+    assert sphere_in_view(c, 1.3333334, -100.0, 0.0, 0.0, 0.0)
+    // Wider aspect widens the horizontal cone: y=150 is outside at 4:3, inside
+    // at 21:9 (tan_x = 0.75*2.333 = 1.75 -> limit 175).
+    assert !sphere_in_view(c, 1.3333334, 100.0, 150.0, 0.0, 5.0)
+    assert sphere_in_view(c, 2.3333333, 100.0, 150.0, 0.0, 5.0)
 }

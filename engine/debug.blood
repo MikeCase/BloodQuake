@@ -165,6 +165,11 @@ pub struct DebugInfo {
     pub console_open: bool
     pub sens: f32
     pub invert: bool
+    /// R13 section timer averages (us/frame), FULL page only:
+    /// `timings_draw_line` / `timings_loop_line` (timings.blood).
+    pub sec_draw: str
+    pub sec_more: str
+    pub sec_loop: str
 }
 
 // -- tiny float formatters (no printf in Blood) ------------------------------
@@ -241,6 +246,16 @@ pub fn overlay_lines(page: u8, d: DebugInfo) -> Vec<str> {
         out.push("GL ${d.gl_version} | ${d.gl_renderer}")
         out.push("world tex ${d.world_textures} bat ${d.world_batches} verts ${d.world_verts} tris ${d.world_tris} ids ${d.scene_textures}")
         out.push("stats frames ${d.stat_frames} calls ${d.qc_calls} thinks ${d.thinks} touches ${d.touches} impacts ${d.impacts}")
+        // R13 section timers (average us/frame): only when filled in.
+        if d.sec_draw.len() > 0 {
+            out.push(d.sec_draw.clone())
+        }
+        if d.sec_more.len() > 0 {
+            out.push(d.sec_more.clone())
+        }
+        if d.sec_loop.len() > 0 {
+            out.push(d.sec_loop.clone())
+        }
     }
     out
 }
@@ -368,6 +383,9 @@ priv fn dbg_test_info() -> DebugInfo {
         console_open: false
         sens: 1.0
         invert: false
+        sec_draw: "sec draw: clr 1 wld 200 sky 3 trb 7 brs 50 bsp 30"
+        sec_more: "sec more: alC 40 alG 60 vm 15 fx 10 halo 3 hud 8 ovl 1"
+        sec_loop: "sec loop: ev 5 dl 8 occl 2 lm 30 snd 4 draw 400 swap 100"
     }
 }
 
@@ -402,13 +420,22 @@ test "debug_overlay_lines" {
     for i in 0..c.len() {
         assert !overlay_line_is_error(c[i])
     }
-    // Full: compact + 3 lines (GL, world, stats).
+    // Full: compact + 3 lines (GL, world, stats) + the 3 R13 section lines.
     let f = overlay_lines(OVERLAY_FULL, d)
-    assert f.len() == 16
+    assert f.len() == 19
     assert f[0] == "BLOODQUAKE DEBUG [full]  F3: next page"
     assert f[13] == "GL 4.6.0 | Test GPU"
     assert f[14] == "world tex 81 bat 60 verts 44256 tris 14752 ids 81"
     assert f[15] == "stats frames 400 calls 12345 thinks 678 touches 90 impacts 45"
+    assert ascii_contains(f[16], "sec draw: clr 1 wld 200")
+    assert ascii_contains(f[17], "sec more: alC 40")
+    assert ascii_contains(f[18], "sec loop: ev 5")
+    // Empty section strings (not filled in) add no lines.
+    let d0 = dbg_test_info()
+    d0.sec_draw = ""
+    d0.sec_more = ""
+    d0.sec_loop = ""
+    assert overlay_lines(OVERLAY_FULL, d0).len() == 16
     // Nonzero glGetError adds a red "!!" line right after the header.
     let d_err = dbg_test_info()
     d_err.gl_error = 1280
