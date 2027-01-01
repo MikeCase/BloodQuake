@@ -709,68 +709,100 @@ pub fn draw_sky(solid: u32, alpha: u32, batches: [SkyBatch], camera: Camera, rea
 }
 
 /// Draw turbulent surfaces (water/lava/slime/teleporters).
-///  - R15 shader path (`liquid.ok`): the ORIGINAL un-subdivided fan triangles
-///    from a static VBO; the fragment shader warps the uv per pixel
-///    (continuous GLQuake wave, per-liquid `amp`/`freq`/`speed` uniforms,
-///    `time` = realtime, `tex` = unit 0). No per-frame vertex work.
+///  - R15/R15b shader path (`liquid.ok`): the ORIGINAL un-subdivided fan
+///    triangles from a static VBO; the fragment shader warps the uv per pixel
+///    (two wave components + flow), grades the colour per liquid (tint/glow/
+///    alpha/spec uniforms), adds crest glow and specular/Fresnel glints; water
+///    and teleport are blended with depth writes off. No per-frame vertex work.
 ///  - fixed-function fallback (`--no-shader-liquid` or shader init failure):
 ///    the R13 path — per-vertex UV warp over the 64-unit subdivided mesh
 ///    (gl_warp.c EmitWaterPolys) written into the cached `mesh` and drawn
 ///    from client arrays.
-pub fn draw_turb(mut batches: [TurbBatch], realtime: f32, fr: ViewFrustum, liquid: LiquidShader) needs { Gl } {
+pub fn draw_turb(mut batches: [TurbBatch], realtime: f32, fr: ViewFrustum, liquid: LiquidShader, camera: Camera) needs { Gl } {
     if batches.len() == 0 {
         return
     }
     if liquid.ok {
-        turb_draw_shader(batches, realtime, fr, liquid)
+        turb_draw_shader(batches, realtime, fr, liquid, camera)
     } else {
         turb_draw_vertex_warp(mut batches, realtime, fr)
     }
 }
 
-/// R15 shader liquid pass: bind the program once, then per visible batch set
-/// the uniforms (time once, amp/freq/speed per batch from `liquid_params`),
-/// bind the base texture, and draw the fast VBO with the 8-float vertex layout
-/// (pos at byte 0, uv at 12, colour at 20; all white). State restoration at
-/// the end: client arrays off, GL_ARRAY_BUFFER 0, glUseProgram(0) — the
-/// fixed-function passes after the world (entities, fx, weapons, HUD) see the
-/// same state the old vertex-warp draw left behind.
-priv fn turb_draw_shader(batches: [TurbBatch], realtime: f32, fr: ViewFrustum, liquid: LiquidShader) needs { Gl } {
+/// R15/R15b shader liquid pass, two sub-passes over the visible batches:
+///  0) opaque liquids (`liquid_alpha_solid`: slime 0.85, lava 0.95) — drawn
+///     with the world's normal state (no blend, depth writes on);
+///  1) translucent liquids (water 0.70, teleport 0.60) — GL_BLEND with
+///     SRC_ALPHA/ONE_MINUS_SRC_ALPHA and depth writes OFF (depth test still
+///     on) so floors/pillars under the surface show through and liquid layers
+///     blend over each other.
+/// Per batch: `liquid_params(b.liquid)` fills the uniforms w1 (amp,freq,speed),
+/// w2 (amp2,freq2,speed2), tint, glow, look (alpha,emissive,spec), scroll;
+/// time and campos (camera world origin, for the view vector) once per pass.
+/// The 8-float VBO layout is pos at byte 0, uv at 12, colour at 20 (all
+/// white). State restoration at the end: depth mask back on, blend off,
+/// client arrays off, GL_ARRAY_BUFFER 0, glUseProgram(0) — the passes after
+/// the world (entities, fx, weapons, HUD) see the pre-R15 state.
+priv fn turb_draw_shader(batches: [TurbBatch], realtime: f32, fr: ViewFrustum, liquid: LiquidShader, camera: Camera) needs { Gl } {
     let began = false
+    let blend_on = false
     let last_tex: u32 = 0
-    for bi in 0..batches.len() {
-        let b = batches[bi]
-        if b.fast_vbo == 0 || b.fast_verts == 0 {
-            continue
+    let pass: u64 = 0
+    while pass < 2 {
+        for bi in 0..batches.len() {
+            let b = batches[bi]
+            if b.fast_vbo == 0 || b.fast_verts == 0 {
+                continue
+            }
+            if !frustum_has_sphere(fr, b.bsph[0], b.bsph[1], b.bsph[2], b.bsph[3]) {
+                continue
+            }
+            let prm = liquid_params(b.liquid)
+            let solid = liquid_alpha_solid(prm)
+            let want_solid = pass == 0
+            if want_solid != solid {
+                continue
+            }
+            if !began {
+                Gl.use_program(liquid.program)
+                Gl.active_texture(WS_GL_TEXTURE0)
+                Gl.client_active_texture(WS_GL_TEXTURE0)
+                Gl.enable(WS_GL_TEXTURE_2D)
+                Gl.enable_client_state(WS_GL_VERTEX_ARRAY)
+                Gl.enable_client_state(WS_GL_TEXTURE_COORD_ARRAY)
+                Gl.enable_client_state(WS_GL_COLOR_ARRAY)
+                Gl.uniform_1i(liquid.u_tex, 0)
+                Gl.uniform_1f(liquid.u_time, realtime)
+                Gl.uniform_3f(liquid.u_campos, camera.x, camera.y, camera.z)
+                began = true
+            }
+            if pass == 1 && !blend_on {
+                Gl.enable(WS_GL_BLEND)
+                Gl.blend_func(WS_GL_SRC_ALPHA, WS_GL_ONE_MINUS_SRC_ALPHA)
+                Gl.depth_mask(0)
+                blend_on = true
+            }
+            if b.texture != last_tex {
+                Gl.bind_texture(WS_GL_TEXTURE_2D, b.texture)
+                last_tex = b.texture
+            }
+            Gl.uniform_3f(liquid.u_w1, prm.amp, prm.freq, prm.speed)
+            Gl.uniform_3f(liquid.u_w2, prm.amp2, prm.freq2, prm.speed2)
+            Gl.uniform_3f(liquid.u_tint, prm.tint[0], prm.tint[1], prm.tint[2])
+            Gl.uniform_3f(liquid.u_glow, prm.glow[0], prm.glow[1], prm.glow[2])
+            Gl.uniform_3f(liquid.u_look, prm.alpha, prm.emissive, prm.spec)
+            Gl.uniform_1f(liquid.u_scroll, prm.scroll)
+            Gl.bind_buffer(WS_GL_ARRAY_BUFFER, b.fast_vbo)
+            Gl.vertex_pointer_off(3, WS_GL_FLOAT, VERTEX_STRIDE, 0)
+            Gl.tex_coord_pointer_off(2, WS_GL_FLOAT, VERTEX_STRIDE, 12)
+            Gl.color_pointer_off(3, WS_GL_FLOAT, VERTEX_STRIDE, 20)
+            Gl.draw_arrays(WS_GL_TRIANGLES, 0, b.fast_verts.to_i32())
         }
-        if !frustum_has_sphere(fr, b.bsph[0], b.bsph[1], b.bsph[2], b.bsph[3]) {
-            continue
-        }
-        if !began {
-            Gl.use_program(liquid.program)
-            Gl.active_texture(WS_GL_TEXTURE0)
-            Gl.client_active_texture(WS_GL_TEXTURE0)
-            Gl.enable(WS_GL_TEXTURE_2D)
-            Gl.enable_client_state(WS_GL_VERTEX_ARRAY)
-            Gl.enable_client_state(WS_GL_TEXTURE_COORD_ARRAY)
-            Gl.enable_client_state(WS_GL_COLOR_ARRAY)
-            Gl.uniform_1i(liquid.u_tex, 0)
-            Gl.uniform_1f(liquid.u_time, realtime)
-            began = true
-        }
-        if b.texture != last_tex {
-            Gl.bind_texture(WS_GL_TEXTURE_2D, b.texture)
-            last_tex = b.texture
-        }
-        let prm = liquid_params(b.liquid)
-        Gl.uniform_1f(liquid.u_amp, prm.amp)
-        Gl.uniform_1f(liquid.u_freq, prm.freq)
-        Gl.uniform_1f(liquid.u_speed, prm.speed)
-        Gl.bind_buffer(WS_GL_ARRAY_BUFFER, b.fast_vbo)
-        Gl.vertex_pointer_off(3, WS_GL_FLOAT, VERTEX_STRIDE, 0)
-        Gl.tex_coord_pointer_off(2, WS_GL_FLOAT, VERTEX_STRIDE, 12)
-        Gl.color_pointer_off(3, WS_GL_FLOAT, VERTEX_STRIDE, 20)
-        Gl.draw_arrays(WS_GL_TRIANGLES, 0, b.fast_verts.to_i32())
+        pass += 1
+    }
+    if blend_on {
+        Gl.depth_mask(1)
+        Gl.disable(WS_GL_BLEND)
     }
     if began {
         Gl.disable_client_state(WS_GL_COLOR_ARRAY)
@@ -917,6 +949,12 @@ pub fn turb_vert_count(batches: [TurbBatch]) -> u64 {
     n
 }
 
+/// Debug: centroid of one turb batch's fallback mesh (same point as the
+/// shader mesh; used to aim free-fly screenshots at each liquid).
+pub fn turb_batch_centroid(b: TurbBatch) -> (f32, f32, f32) {
+    flat_centroid(b.verts.view_of(), 5)
+}
+
 pub fn turb_centroid(batches: Vec<TurbBatch>) -> Option<(f32, f32, f32)> {
     let .Some(b) = batches.get_view(0) else {
         return .None
@@ -1037,7 +1075,7 @@ pub fn draw_world_scene(mut scene: Scene, camera: Camera, aspect: f32, realtime:
     draw_sky(scene.sky_solid, scene.sky_alpha, scene.sky.view_of(), camera, realtime)
     let t_w2 = std.perf.now_ns()
     tm.sky += t_w2 - t_w1
-    draw_turb(mut scene.turb, realtime, fr, liquid)
+    draw_turb(mut scene.turb, realtime, fr, liquid, camera)
     tm.turb += std.perf.now_ns() - t_w2
 }
 

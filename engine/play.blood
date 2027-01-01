@@ -1585,6 +1585,10 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
         .Some(c) => out.push_str("turb centroid: ${c.0} ${c.1} ${c.2}\n")
         .None => {}
     }
+    for ti in 0..scene.turb.len() {
+        let (bcx, bcy, bcz) = turb_batch_centroid(scene.turb[ti])
+        out.push_str("turb batch ${ti}: ${liquid_kind_text(scene.turb[ti].liquid)} fast_verts=${scene.turb[ti].fast_verts} centroid=${bcx} ${bcy} ${bcz}\n")
+    }
     out.push_str("lightmaps: faces=${wstats.lightmap_faces} atlases=${wstats.lightmap_atlases} texels=${wstats.lightmap_texels}\n")
     out.push_str("play: level=$level game_models=${game.srv.models.count()} game_models_version=${game.srv.models.version()} faulted=${faulted_text(game.srv.faulted)}\n")
     out.push_str("snapshot: entities=${snap.entities.len()} brush=$start_brush bsp=$start_bsp alias=$start_alias sprite=$start_sprite placeholder=$start_ph\n")
