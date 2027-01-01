@@ -128,6 +128,7 @@ typedef void (*bq_gl_use_program_fn)(bq_gl_uint);
 typedef bq_gl_int (*bq_gl_get_uniform_location_fn)(bq_gl_uint, const bq_gl_char *);
 typedef void (*bq_gl_uniform_1f_fn)(bq_gl_int, bq_gl_float);
 typedef void (*bq_gl_uniform_1i_fn)(bq_gl_int, bq_gl_int);
+typedef void (*bq_gl_uniform_3f_fn)(bq_gl_int, bq_gl_float, bq_gl_float, bq_gl_float);
 
 static bq_gl_create_shader_fn bq_p_glCreateShader = 0;
 static bq_gl_delete_shader_fn bq_p_glDeleteShader = 0;
@@ -145,6 +146,7 @@ static bq_gl_use_program_fn bq_p_glUseProgram = 0;
 static bq_gl_get_uniform_location_fn bq_p_glGetUniformLocation = 0;
 static bq_gl_uniform_1f_fn bq_p_glUniform1f = 0;
 static bq_gl_uniform_1i_fn bq_p_glUniform1i = 0;
+static bq_gl_uniform_3f_fn bq_p_glUniform3f = 0;
 
 bq_gl_uint glCreateShader(bq_gl_enum kind)
 {
@@ -269,6 +271,14 @@ void glUniform1i(bq_gl_int location, bq_gl_int v0)
         bq_p_glUniform1i = (bq_gl_uniform_1i_fn)SDL_GL_GetProcAddress("glUniform1i");
     if (bq_p_glUniform1i)
         bq_p_glUniform1i(location, v0);
+}
+
+void glUniform3f(bq_gl_int location, bq_gl_float v0, bq_gl_float v1, bq_gl_float v2)
+{
+    if (!bq_p_glUniform3f)
+        bq_p_glUniform3f = (bq_gl_uniform_3f_fn)SDL_GL_GetProcAddress("glUniform3f");
+    if (bq_p_glUniform3f)
+        bq_p_glUniform3f(location, v0, v1, v2);
 }
 
 #endif /* _WIN32 */
