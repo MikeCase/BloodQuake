@@ -2388,3 +2388,172 @@ Run `blood check` and `blood test` after edits (both auto-sync disk).
   - Console: `--console-cmd "ao off,aniso 4,crosshair off,shaderliquid maybe,aniso 16,help,ao"` -> `ao = off`, `aniso = 4x`, `crosshair = off`, usage lines for bad tokens, `ao` toggles back on, cfg keys updated; help lines 57/59 chars.
   - Gates: workspace `blood check` ok, `blood lint` 0 findings, `blood test --engine native` 267/267, `(cd engine && blood build)` ok, `gl_loader_win.c` untouched (aniso uses existing glTexParameterf/glGetFloatv/glGetString).
 - CAVEATS: AO live toggle covers world lightmaps (pickup BSP atlases have no AO, as before); aniso live re-apply covers world textures + alias skins + pickup model textures (sprites/sky/lightmap atlases/sky are untouched; without `GL_EXT_texture_filter_anisotropic` it is a no-op and the menu value still stores the preset); shader init failure on toggle reverts the setting to Off (menu shows Off, cfg saved Off — note the initial startup automatic fallback keeps the cfg value as loaded and logs fallback); smooth off still samples dlights/lightmaps normally and its interp counters count actual snapshot origin jumps; free-fly ignores the live toggles (no menu/console there) but honours cfg + CLI; menu hover on page entry selects whichever row the pointer rests on (X cursor at centre hovers the aniso row).
+
+## Scars (blood 0.0.30, R21: key-binding layer + Options -> Controls menu)
+
+- FILES: `engine/keybind.blood` new (pure except `load_bindings`/`save_settings_binds`):
+  `BIND_COUNT=17`, `ACTION_FORWARD`..`ACTION_WEAPON8` (0..16), `CTRL_ROW_RESET=17`/`CTRL_ROW_BACK=18`/
+  `CTRL_ROW_COUNT=19`, `KEY_NONE=0`, `KEY_MOUSE_BASE=600`, `KEY_MOUSE1..3=601..603`, `DEFAULT_KEYS`
+  `[u16; 17]` = `[27,23,5,8,226,45,601,44,54,31,32,33,34,35,36,37,38]`, `@derive(Copy) Bindings { keys:
+  [u16; 17] = DEFAULT_KEYS }` (34 bytes, Copy OK), `default_bindings`, `code_of_sc`/`sc_of_code`
+  (code = sc+1, 1..512), `code_of_mouse`/`mouse_of_code`/`is_mouse_code`, `action_for_code/sc/mouse`
+  (i64, -1 none), `bind_action(b, action, code) -> (Bindings, i64 swapped)` (code 0 = unbind, conflict
+  SWAPS the two actions' bindings, other action may become unbound), `unbind_action`, `key_token`,
+  `key_label`, `parse_key_token`, `scancode_reserved`, `code_bindable`, `parse_action_name`,
+  `action_name`, `action_label`, `bind_cfg_key`, `binding_label`, `bindings_cfg_text`,
+  `parse_bindings`, `bindings_line`, `load_bindings`, `save_settings_binds(s, b)` (writes
+  settings_text + bind lines), `CapAction { Ignore, Cancel, Unbind, Bind(u16) }`, `capture_key_event(sc,
+  repeat)`, `capture_mouse_event(btn)`, `scancode_char`; tests `keybind_tokens_roundtrip`,
+  `bindings_defaults_table`, `bindings_bind_swap_reset`, `bindings_cfg_roundtrip`,
+  `bindings_capture_events` (5 new -> 273 total).
+- CODE SCHEME / TOKENS: binding = u16: 0 unbound, 1..512 keyboard (code = SDL scancode + 1), 601..603
+  mouse. **Mouse naming is Left/Right/Middle**: SDL button 1 (left) = `KEY_MOUSE1` "Mouse1"/"Mouse 1";
+  SDL button 3 (right, XTest button 3) = `KEY_MOUSE2` "Mouse2"/"Mouse 2"; SDL button 2 (middle) =
+  `KEY_MOUSE3` "Mouse3"/"Mouse 3". `code_of_mouse(btn)` maps SDL btn -> code (1->601, 3->602, 2->603)
+  and `key_token`/`key_label` switch on the CODE, not `mouse_of_code` (doing otherwise printed
+  Mouse 3 for Mouse 2). Tokens: letters `A`..`Z`, digits `1`..`9`,`0`, `F1`..`F24`, arrows
+  `Up`/`Down`/`Left`/`Right`, `Space`, `LShift`/`RShift`/`LCtrl`/`RCtrl`/`LAlt`/`RAlt` (labels
+  `Shift`/`Ctrl`/`Alt`), `Tab`, `Enter`, `KPEnter`, `Esc`, `Backspace`, `Delete`, `Grave` (label
+  `` ` ``), `Minus`/`Equals`/`LBracket`/`RBracket`/`Backslash`/`Semicolon`/`Apostrophe`/`Comma`/
+  `Period`/`Slash` (labels `- = [ ] \ ; ' , . /`), `CapsLock`, `PrintScreen`, `ScrollLock`, `Pause`,
+  `Insert`/`Home`/`PageUp`/`End`/`PageDown`, `NumLock`, `KPDivide`/`KPMultiply`/`KPMinus`/`KPPlus`/
+  `KPEnter`/`KP1`..`KP9`/`KP0`/`KPPeriod`/`KPEquals`, `Mouse1..3`, `none`/`Unbound`; anything else ->
+  `Key <sc>` (label `Key <n>`, parses back via `key<n>`). `parse_key_token` lowercases and strips
+  spaces/underscores only (`-` is the Minus label; "Mouse 1" -> "mouse1", "Key 300" -> "key300", plus
+  aliases like `lmb`/`rmb`/`mmb`, `return`, `del`, `pgup`). Tests assert token AND label round-trip
+  for ~60 codes and mouse 1..3.
+- ACTIONS: names/labels `forward`/Forward, `back`/Back, `left`/Move Left, `right`/Move Right,
+  `run`/Run, `jump`/Jump, `fire`/Fire / Use, `automap`/Automap, `console`/Console, `weapon1..8`/
+  Weapon 1..8. `parse_action_name` strips space/_/-/` so `move_left`, `Fire / Use`, `fire/use`,
+  `use`, `fireuse`, `strafe left`, `w3`, `weapon 8` all parse. Defaults = the old hardcoded layout
+  (W/S/A/D, LShift, Space, Mouse 1, Tab, grave, digits 1..8).
+- RESERVED (fixed system keys, rejected by `bind` and ignored by capture): scancodes 41 Esc, 42
+  Backspace, 76 Delete, 60 F3, 62 F5, 66 F9, 68 F11, 69 F12, 70 PrintScreen (`scancode_reserved`).
+  F1/F2/F4/F6/F7/F8/F10 and arrows/Enter ARE bindable as gameplay actions — menus still use
+  arrows/Enter/click hardcoded. `bind` error lines: `bind: Esc is reserved (system key)`,
+  `bind: unknown action (try: bind)`, `usage: bind <action> <key>   (bind lists all)`,
+  `usage: unbind <action>`, `bind: unknown key '<tok>'`.
+- CFG: one line per action `bind_<action>=<token>` (`bind_forward=W`, `bind_fire=Mouse2`,
+  `bind_console=Grave`, `none` unbound), appended after the settings lines by `save_settings_binds`.
+  `settings_text`/`parse_settings` are UNCHANGED (existing exact-string tests hold); `parse_bindings`
+  scans the whole file for `bind_` keys (case-insensitive key). Tolerant: starts from defaults;
+  garbage value or reserved/non-bindable code -> that action's default; unknown action ignored;
+  duplicate lines last-wins; after parsing, duplicate keys across actions resolve lower-index keeps
+  the key, higher action gets its default if free else unbound (`bind_forward=S` + `bind_back=S`
+  -> forward=S, back=none). `load_bindings()` reads SETTINGS_PATH (defaults if missing). Startup log
+  adds `binds: <bindings_line> (defaults|bloodquake.cfg)` after `settings:`; every change logs
+  `binds: ... (saved=true)` plus `bind: forward = Up` / `bind: swapped automap = W`; exit adds
+  `binds end: ...`. `settings_changed(s, cfg, dirty, binds, out)` and `apply_vsync(..., binds, out)`
+  now take Bindings; `run_text`/`execute_command` take `mut binds: Bindings` (mutations by console
+  `bind`/`unbind`/`resetbinds`, autoexec, aliases, exec propagate in place). Exit uses
+  `save_settings_binds(to_save, binds)`.
+- PLAY INPUT (play.blood event loop): SCREEN_GAME keydown/keyup: `act = action_for_sc(binds, sc)`;
+  Esc fixed pause; `act == ACTION_CONSOLE` down/!repeat opens console (sets
+  `console_swallow_char = scancode_char(sc)`); `act == ACTION_AUTOMAP` toggles under
+  `settings.automap`; `-`/`=`/KP zoom stay hardcoded; held actions forward/back/left/right/run/jump/
+  fireuse set `keys.* = down`; weapons fire `pending_impulse` on down/!repeat; F5/F9 fixed
+  save/load. Mouse buttons 1..3 in SCREEN_GAME map via `action_for_mouse` (held or edge; mouse 1
+  default Fire/Use = `keys.attack`), while console is open a bound Console mouse button closes it.
+  Console keydown branch closes on `action_for_sc(binds, sc) == ACTION_CONSOLE` or Esc; the console
+  TEXTINPUT swallow is now `console_swallow_char` (grave swallows '`' or '~', letters/digits swallow
+  their own lowercase char, 0 = nothing). Free-fly keeps its hardcoded keys (no Controls page).
+  `--play-input` script phases untouched (they bypass bindings). `open_console_from_play` helper
+  centralises the open (start text input, banner, log `console: [open]`).
+- CONTROLS PAGE: `menu.blood` adds `MENU_CONTROLS=5` (**SCREEN_GAME moved 5 -> 6**),
+  `OPT_ROW_ENHANCED=5`/`OPT_ROW_CONTROLS=6`/`OPT_ROW_BACK=7`, Options is now 8 rows
+  (0 sens, 1 invert, 2 mode, 3 res, 4 vsync, 5 Enhanced, 6 Controls, 7 Back), `menu_count` options 8 /
+  controls 19. `OptionsView` gained `binds: Bindings` (default defaults) and `cap: i64 = -1` and LOST
+  `@derive(Copy)` (72 bytes > 64 `large_copy_struct` lint; params borrow so no fallout).
+  `menu_row_label(MENU_CONTROLS, i, ov)`: i < 17 -> `"<Action>: <binding_label>"` or
+  `"<Action>: Press a key..."` when `ov.cap == i`; 17 `Reset Defaults`; 18 `Back`. Layout
+  `CTRL_ITEM_SCALE=2.0`, `CTRL_ITEM_STEP=24.0`, `CTRL_ITEMS_Y0F=0.28` via `menu_row_scale/step/y0`
+  (hit-testing shares it; slot = top-8..top+16 tiles exactly): at 768 rows 215.04..663.04 with
+  title/subtitle ending 186.9 and hint at 688; at 1080 rows 302.4..750.4, hint 1000. `draw_menu`
+  hint switches to `"Press a key...   Esc cancel   Backspace/Delete unbind"` while `ov.cap >= 0`.
+  New play.blood actions `ACT_OPEN_CONTROLS=22`, `ACT_BIND_START=23`, `ACT_BIND_RESET=24`,
+  `ACT_CTRL_BACK=25`; `menu_enter`: Options 6 -> OPEN_CONTROLS, 7 -> OPT_BACK; Controls 0..16 ->
+  BIND_START, 17 -> BIND_RESET, 18 -> CTRL_BACK. Pending resolution: OPEN_CONTROLS sets screen
+  MENU_CONTROLS + menu_sel 0 + cap_row -1; BIND_START sets `cap_row = menu_sel` (AFTER the event
+  batch, so the click that opened capture can never bind itself); CTRL_BACK returns to Options with
+  `menu_sel = OPT_ROW_CONTROLS`; BIND_RESET restores defaults + saves. Esc in Controls -> CTRL_BACK.
+  `menu_open_text` gained `"controls"`.
+- CAPTURE (run_play event loop): `cap_row >= 0 && screen == MENU_CONTROLS && !console.open` branch
+  sits right after the F3 system-key check and BEFORE the console/SCREEN_GAME/menu branches, so
+  everything (keyups, mouse motion, clicks, wheel) is swallowed. KEYDOWN -> match
+  `capture_key_event(sc, repeat)`: Cancel (Esc) -> cap_row=-1 + `bind: capture cancelled`; Unbind
+  (Backspace/Delete) -> `bind_set_save(..., 0)`; Bind(code) -> `bind_set_save` (swap + save + logs);
+  Ignore (repeat, reserved, sc 0/>511) -> stay. MOUSEBUTTONDOWN -> `capture_mouse_event(btn)` binds
+  Mouse 1/2/3; other buttons ignored. MOUSEMOTION hover is additionally guarded by `cap_row < 0`
+  (so the highlight does not move under the prompt). F11/Alt+Enter, F12, F3 stay live during
+  capture (fixed system keys). `bind_set_save(b, action, code, settings, cfg, dirty, out)` is the
+  single path used by capture, console `bind`/`unbind` and `binds_reset_save` for resetbinds.
+  Console `bind` list is 3 actions per line (6 lines) so all 17 fit the console's 8 visible
+  scrollback rows; help adds two lines (`keys: bind (list), bind <action> <key>, unbind <action>` /
+  `      bindlist (same as bind), resetbinds`).
+- LAYOUT / HIT: row-centre clicks at 1024x768 and 1920x1080 hit their own rows (Controls rows
+  0..18 verified by XTest clicks: row 6 = Fire / Use opened capture, row 18 = Back returned to
+  Options, row 0/1 click-open + LMB bind). `menu_math` asserts 19 rows fit at both sizes,
+  title/subtitle bottom < row 0, each row centre hits itself, row 19 misses, far-left misses.
+- VERIFICATION (Xvfb :99 1920x1080 screen; scratch cwds `/tmp/opencode/r21-run*`; all glGetError 0):
+  - Deterministic default captures vs 42aea91 baseline worktree (`/tmp/opencode/bqkc-base`,
+    `--mute --fixed-dt 16.6667 --freeze-styles --screenshot-at 80 --frames 86`): e1m1 idle
+    `3bf25acb…`, e1m1 `--play-input "walk=60,jump=8,fire=20"` `580bd998…`, e1m2 idle `fad6b3ad…`,
+    e1m2 `--play-input walk=120` `c3064c41…`, e1m1 `strafe=40` `4cbc2870…` — ALL BYTE-IDENTICAL to
+    baseline (md5 equal); `--play-input "walk=120,jump=8,fire=20" --frames 400` frame-380 PNG
+    `dcb30dba…` identical and `play view end/play end/automap` summary lines identical.
+  - Interactive 1024x768: pause (mouse click) -> Options -> Controls screenshot
+    `r21_controls_1024.png`; Enter on Forward -> row `FORWARD: PRESS A KEY...` + hint
+    `PRESS A KEY... ESC CANCEL BACKSPACE/DELETE UNBIND` (`r21_capture.png`); Tab during capture ->
+    `bind: forward = Tab` + `bind: swapped automap = W` (`r21_after_swap.png`; no map toggle, menu
+    unchanged); Esc cancel on Jump -> cfg byte-identical (`r21_cfg1 == r21_cfg2`); Delete on Run ->
+    `bind: run = Unbound` (`r21_after_unbind.png`); right mouse button on Fire / Use ->
+    `bind: fire = Mouse 2` (`r21_after_mouse.png`); forward=I, automap=M, console=F1, weapon2=Q,
+    jump=J (`r21_custom.png`, `r21_custom.cfg`); Reset Defaults (`r21_reset.png`,
+    `r21_cfg_reset.cfg` = defaults); click on Forward row -> capture prompt with cfg unchanged
+    (`r21_click_open.png`, md5 == reset cfg); next LMB -> `bind: back = Mouse 1` + `bind: swapped
+    fire = S` (`r21_click_bind_mouse1.png`). cfg written immediately after each change.
+  - Restart with the custom cfg: startup `binds: forward=I ... (bloodquake.cfg)`; with
+    `--debug-overlay` POS screenshots: start 480.0 -352.0 110.0 -> hold W 0.7 s -> still 480.0
+    -352.0 110.0 SPD 0.0 (old key dead) -> hold I 0.7 s -> 480.0 -178.9 90.8 SPD 35.0 (moves) ->
+    hold Up 0.5 s -> unchanged 480.0 -173.4 89.4 (`r21_pos_{start,after_w,after_i,after_up}.png`).
+  - Live binds run: tap Q with weapon2=Q -> axe selected (`play end weapon=4096.0 ammo=0.0`,
+    `r21_w_axe.png` vs `r21_w_shotgun.png`); XTest button 3 (right) with fire=Mouse 2 -> ammo
+    25 -> 24, button 1 (left, unbound) -> no change; M opened the automap (`r21_live_automap_m.png`),
+    Tab while open did nothing (`r21_live_tab_nothing.png`, same map), M closed it; grave (unbound)
+    did nothing (`r21_live_grave_nothing.png`), F1 opened the console (`r21_live_console_f1.png`);
+    typed `bind` (6-line listing, `r21_live_console_bind.png`), `bind forward up`, `unbind jump`,
+    `resetbinds`, `bind forward esc` (reserved), `bind jump F11` (reserved), `bind bogus q`, `bind
+    forward` (usage) all logged; grave closed the console after reset; Tab toggled the map and W
+    walked after resetbinds (`play view end y=-207.26`, `automap toggles=4 open_frames=284`,
+    `console: commands=8`). `--console-cmd "bind,unbind jump,bind forward up,bind,resetbinds,..."`
+    scripted run matches.
+  - Garbage cfg: `bind_forward=garbage`->W, `bind_jump=F12` (reserved)->Space,
+    `bind_console=Backspace`->Grave, `bind_bogus=Q` ignored, `bind_back=Up`, `bind_run=none`,
+    `bind_fire=Mouse 2`, `bind_weapon1=Key 300` all kept; startup `binds:` line reflects it and
+    the cfg is rewritten canonically at exit.
+  - 1920x1080 interactive: Options 8 rows `r21_options8_1080.png`, Controls
+    `r21_controls_1080.png`, hover `r21_controls_1080_hover12.png`, capture
+    `r21_capture_1080.png`, click row 6 -> `bind: fire = Mouse 2` (`r21_rebind_1080.png`), Back row
+    18 -> Options (`r21_options_after_back_1080.png`), Enter on Controls -> row 0 capture -> I
+    (`r21_controls_1080_after_i.png`); 1024x768 Options 8 rows `r21_options8_sel6.png`,
+    `r21_options8_1024.png`; keyboard-only Options Down x6 Enter -> Controls, Esc -> Options
+    with Controls selected, Esc -> pause (`r21_controls_kb.png`, `r21_options_back_from_controls.png`,
+    `r21_pause_after_back.png`, `r21_resumed.png`).
+  - Gates: workspace `blood check` ok, `blood lint` 0 findings, `blood test --engine native`
+    273/273, `(cd engine && blood build)` ok; `gl_loader_win.c` untouched (no new GL entry points).
+- FRICTION / CAVEATS: (1) Mouse numbering: task wording "mouse buttons 1..3 (Left/Right/Middle)"
+  + "Fire/Use to Mouse 2 (fire via XTest button 3)" means Mouse 2 = SDL right button (SDL 3) and
+  Mouse 3 = middle (SDL 2) — `code_of_mouse` maps SDL btn 1->601, 3->602, 2->603; labels must switch
+  on the code. (2) `OptionsView` hit the 64-byte Copy lint once `Bindings` (34 B) was added -> drop
+  `@derive(Copy)` (affine local `ov.binds = binds` assignment still works). (3) `capture_event(is_mouse,
+  code, repeat)` tripped `bool_param_flag` -> split into `capture_key_event(sc, repeat)` +
+  `capture_mouse_event(btn)`. (4) Console `bind` listing 17 lines scrolled out of the 8 visible
+  scrollback rows -> list 3 per line (6 lines). (5) XTest/menu gotchas: SDL warps the pointer to the
+  window centre at creation, hovering a main-menu row and overwriting menu_sel; parking before launch
+  is undone, so park AFTER the loop runs and either navigate from clicks on row centres (root =
+  window abs origin + drawable coords) or reset selection with explicit key presses. Taps sent in the
+  first ~1 s all queue into the engine's first event poll and collapse (pending only keeps the last
+  action) -> wait ~2.4 s after the window appears before driving. (6) The automap hint (`TAB close`)
+  and the pause-menu hint line stay static default-key text after a rebind; a Console key that is
+  also a typing character (e.g. M) closes the console when typed there (the bound key is the
+  toggle); free-fly keeps its hardcoded keys; no CLI overrides for bindings.

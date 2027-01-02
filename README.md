@@ -41,7 +41,7 @@ and the QuakeC VM doesn't know anything about Quake.
 | `game/` (`bqgame`) | Server: entity spawn from BSP entities, `SV_ClientThink`/`SV_Physics`, touch/think/pusher/toss/step, entity AABB clipping + hitscan/damage, movers, save/load, changelevel parms, snapshot, console commands |
 | `engine/` (`bqengine`) | SDL2 + OpenGL binary: input, world/brush/alias/sprite/viewmodel renderer, per-pixel lightmaps + 64 lightstyles, dlights + occlusion + flashblend + entity-cast dlight shadows, anisotropic filtering, fixed-function GL + GLSL 1.20 liquid and per-pixel alias-lighting shaders (both with fixed-function fallback), HUD, Tab automap overlay, messages, menus, console, debug overlay, F12 screenshots, audio mixer |
 
-About 50k lines of Blood including tests, 268 tests, `blood check` and `blood lint` clean.
+About 50k lines of Blood including tests, 273 tests, `blood check` and `blood lint` clean.
 
 ## Build and run
 
@@ -60,24 +60,61 @@ It drops you at the main menu. New Game, pick a skill, e1m1. Window size, mode, 
 invert and VSync go in `bloodquake.cfg` or on the command line (`--fullscreen`, `--width`,
 `--height`, `--window-mode windowed|borderless|exclusive`, `--window-pos x,y` to pick a monitor,
 `--novsync` for one session). Options → Enhanced exposes every beyond-parity feature as a live,
-persisted toggle (see [Options → Enhanced](#options--enhanced)).
+persisted toggle (see [Options → Enhanced](#options--enhanced)). Options → Controls rebinds the 17
+gameplay actions (see [Options → Controls](#options--controls)).
 
 ### Controls
 
+Default bindings (every row except the fixed system keys is rebindable in Options → Controls):
+
 | Input | Action |
 |---|---|
-| WASD / mouse | Move / look |
+| W A S D / mouse | Forward, Back, Move Left, Move Right / look |
 | Shift | Run |
 | Space | Jump |
-| LMB | Fire / use |
-| 1–8 | Weapon impulse |
-| F5 / F9 | Quicksave / quickload (`quicksave.bqs`) |
-| F11 / Alt+Enter | Windowed ↔ borderless fullscreen |
-| F12 / PrintScreen | Save `screenshots/bloodquake_<ms>.png` |
-| Tab | Automap: top-down line map of the level, on by default (Enhanced → Automap). Wheel or `+`/`-` zoom (zoomed steps centre on the player); the game keeps running, keyboard movement works, mouse-look is ignored while it is open. Off: Tab does nothing and an open map closes |
-| F3 | Debug overlay: off → compact → full (FPS, frame-time split, position, counts, audio/FX, GL errors) |
-| `~` | Console: `help`, `map <name>`, `restart`, `quit`, `resolution 1280x720`, `windowmode exclusive`, `god`, `notarget`, `noclip`, `kill`, `give <item> [n]`, `impulse <n>`, `sensitivity`, `invertmouse`, `save`, `load`, `screenshot`, and the Enhanced toggles `shaderliquid`, `aliaslight`, `ao`, `dlightoccl`, `flashblend`, `aniso`, `smooth`, `crosshair`, `automap` (no argument toggles; `aniso <off|2|4|8>`) |
-| Esc | Pause menu: Resume, Save Game, Load Game, Restart Map, Options, Fullscreen, Main Menu, Quit |
+| LMB | Fire / Use |
+| Tab | Automap: top-down line map of the level, on by default (Enhanced → Automap). Wheel or `+`/`-` zoom (zoomed steps centre on the player); the game keeps running, keyboard movement works, mouse-look is ignored while it is open. Off: the Automap action does nothing and an open map closes |
+| `~` (grave) | Console: `help`, `map <name>`, `restart`, `quit`, `resolution 1280x720`, `windowmode exclusive`, `god`, `notarget`, `noclip`, `kill`, `give <item> [n]`, `impulse <n>`, `sensitivity`, `invertmouse`, `save`, `load`, `screenshot`, the Enhanced toggles `shaderliquid`, `aliaslight`, `ao`, `dlightoccl`, `flashblend`, `aniso`, `smooth`, `crosshair`, `automap` (no argument toggles; `aniso <off|2|4|8>`), and the key commands below |
+| 1–8 | Weapon 1..8 (impulse 1..8) |
+| F5 / F9 | Quicksave / quickload (`quicksave.bqs`) — fixed |
+| F11 / Alt+Enter | Windowed ↔ borderless fullscreen — fixed |
+| F12 / PrintScreen | Save `screenshots/bloodquake_<ms>.png` — fixed |
+| F3 | Debug overlay: off → compact → full (FPS, frame-time split, position, counts, audio/FX, GL errors) — fixed |
+| Esc | Pause / resume / cancel capture / close console — fixed |
+
+Key bindings (`Options → Controls`):
+
+| Action | Default | Action | Default |
+|---|---|---|---|
+| Forward | W | Automap | Tab |
+| Back | S | Console | grave (backtick) |
+| Move Left | A | Weapon 1..8 | 1..8 |
+| Move Right | D | Reset Defaults | restores the table |
+| Run | Shift | Back | returns to Options |
+| Jump | Space | | |
+| Fire / Use | Mouse 1 (left) | | |
+
+Actions are bound to SDL scancodes (layout-independent) or mouse buttons — Mouse 1 = left, Mouse 2 =
+right, Mouse 3 = middle. Enter/click a row (or `bind <action> <key>` in the console) to rebind it:
+the row shows `Press a key...` and the next key or mouse button becomes the binding; **Esc** cancels,
+**Backspace/Delete** unbinds the action (`Unbound`, the key does nothing). Binding a key that another
+action already owns **swaps** the two actions' bindings (logged), so duplicate bindings never exist.
+A click that opens capture never binds itself. The menu shows every action live (e.g. `Forward: W`,
+`Fire / Use: Mouse 1`, `Console: ` + grave/backtick, `Run: Unbound`); changes apply immediately and are written
+to `bloodquake.cfg` at once. Fixed, non-rebindable system keys: Esc, F3, F5, F9, F11 / Alt+Enter,
+F12 / PrintScreen, Backspace/Delete (capture controls); menu navigation (arrows, Enter, mouse clicks)
+and console typing stay hardcoded too, so binding an arrow/Enter to a gameplay action only affects
+gameplay. Free-fly (the world viewer) keeps its hardcoded keys and has no Controls page.
+
+Console commands: `bind` / `bindlist` (list, 3 per line), `bind <action> <key>` (set; action names
+like `forward`, `back`, `left`/`moveleft`, `right`, `run`, `jump`, `fire`/`use`/`fireuse`, `automap`,
+`console`, `weapon1`..`weapon8`; key tokens by name or display label, e.g. `Up`, `Space`, `Shift`,
+`Mouse 2`, `Grave` or the backtick itself, `F1`, `Key 300`; reserved system keys are rejected), `unbind <action>`,
+`resetbinds`. Swaps happen in the console too. cfg keys: one `bind_<action>=<token>` line per action
+(`bind_forward=W`, `bind_fire=Mouse2`, `bind_console=Grave`, `none` for unbound); missing, unknown or
+garbage lines fall back to that action's default, duplicates resolve deterministically (lower action
+keeps the key, the other gets its default or unbound), and old cfgs without bind lines get all
+defaults. There are no CLI flags for bindings.
 
 There are flags for scripted checks and debugging: `--play-input "walk=N,jump=N,fire=N,strafe=N"`,
 `--console-cmd "..."`, `--screenshot-at N`, `--fx-demo`, `--debug-dlight`, `--debug-flashes`,
@@ -161,6 +198,12 @@ The goal is to behave like id's GPL engine, not to reinvent it.
   mouse-look is ignored while it is open), temp-entity particles and beams, SDL audio mixer (spatial
   falloff/pan, 24 voices, ambient loops), pause/main/skill/options menus with keyboard + mouse,
   save/load, screenshots, debug overlay, resolution/window modes and a persisted VSync toggle.
+- Options → Controls: 17-action key-binding page (Forward, Back, Move Left, Move Right, Run, Jump,
+  Fire / Use, Automap, Console, Weapon 1..8 + Reset Defaults + Back) with a compact 19-row layout
+  (2× glyphs, 24 px pitch, works at 1024×768 and 1920×1080), live keyboard/mouse capture with Esc
+  cancel, Backspace/Delete unbind, conflict swapping, Reset Defaults, immediate `bloodquake.cfg`
+  persistence (`bind_<action>=<token>`), console `bind`/`bindlist`/`unbind`/`resetbinds`, and a
+  startup `binds:` log line. Defaults match the old hardcoded layout exactly.
 - Options → Enhanced (every non-parity feature as a live, persisted toggle — applies immediately,
   no restart):
   - **Shader Liquids** — GLSL fragment-shader liquids vs the fixed-function vertex-warp path.
@@ -214,6 +257,7 @@ The goal is to behave like id's GPL engine, not to reinvent it.
 | Model shadows | Dlight shadows are per-face lightmap masks driven by entity AABBs (a box-shaped shadow, 16-unit lightmap texels, 12% soft remnant) — no per-triangle silhouette shadows or shadow maps. Screen-space AO and post effects aren't implemented; ambient occlusion is baked into world lightmaps only (world hull occluders, not doors/brush entities). |
 | Interpolation limits | Origins and angles interpolate for alias, sprite, pickup and brush entities (snaps above 128 units / 90°). Brush doors trail their collision position by about 0.1 s while moving. The viewmodel follows the camera every frame. |
 | Enhanced toggle limits | Ambient Occlusion covers world lightmaps only (pickup BSP atlases get none); anisotropic filtering only touches mipmapped textures (world, alias skins, pickups), never HUD/menus/sky/lightmap atlases; toggling Shader Liquids or Per-Pixel Models on when GLSL is unavailable reverts the setting to Off instead of claiming On; free-fly has no menu/console so it takes the cfg values for the session. |
+| Key-binding limits | System keys stay fixed (Esc, F3, F5, F9, F11 / Alt+Enter, F12 / PrintScreen) and are rejected by capture/`bind`; Backspace/Delete are capture controls and not bindable. Menu navigation (arrows, Enter, clicks) and console typing are not rebindable — binding arrows/Enter to a gameplay action only affects gameplay. Free-fly has no Controls page and keeps its hardcoded keys. The automap hint (`TAB close`) and the pause-menu hint line are static text and still name the default keys after a rebind. A Console key that is also a typing character (e.g. `M`) will also close the console when typed there. There are no CLI overrides for bindings. |
 | Save format | `quicksave.bqs` is my own compact VM/server dump, not WinQuake `.sav`, and it's same-map only. |
 | PNG size | Screenshots are uncompressed PNGs (2.3 MB at 1024×768). |
 | Blood language caveats | Blood is 0.x pre-alpha (built and tested on 0.0.23 and 0.0.30): no `let mut`, one shared namespace per package, strict `needs`/`fails` ordering. Plenty of WinQuake quirks had to be kept on purpose: sky/turb mapping, lightstyle math, `anorm_dots`, `SetChangeParms`, and so on. |

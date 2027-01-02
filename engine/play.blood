@@ -29,10 +29,6 @@ priv const PLAY_SIDE_SPEED: f32 = 350.0
 priv const PLAY_UP_SPEED: f32 = 200.0
 /// Maximum mouse-look pitch in Quake degrees (base deg/px lives in settings.blood).
 priv const PLAY_MAX_PITCH: f32 = 89.0
-// SDL scancodes 30..37 are the digit keys 1..8 (impulse 1..8).
-priv const PLAY_DIGIT_1: u32 = 30
-priv const PLAY_DIGIT_8: u32 = 37
-
 // Deferred menu actions (resolved after the SDL event loop).
 priv const ACT_NONE: u8 = 0
 priv const ACT_RESUME: u8 = 1
@@ -57,20 +53,25 @@ priv const ACT_ENH_TOGGLE: u8 = 18
 priv const ACT_ENH_DEC: u8 = 19
 priv const ACT_ENH_INC: u8 = 20
 priv const ACT_ENH_BACK: u8 = 21
+// R21 Controls page actions.
+priv const ACT_OPEN_CONTROLS: u8 = 22
+priv const ACT_BIND_START: u8 = 23
+priv const ACT_BIND_RESET: u8 = 24
+priv const ACT_CTRL_BACK: u8 = 25
 
-// SDL scancodes (SDL_scancode.h): Backspace 42, Grave 53, F5 62, F9 66,
+// SDL scancodes (SDL_scancode.h): Backspace 42, F3 60, F5 62, F9 66,
 // Right 79, Left 80 (Up 81 / Down 82 / Return 40 / Escape 41 / KP_Enter 88 are
-// in window.blood).
+// in window.blood). Gameplay keys (WASD/Space/Shift/Tab/grave/digits/mouse)
+// come from the R21 bindings (keybind.blood), not from hardcoded scancodes.
 priv const PLAY_BACKSPACE: u32 = 42
-priv const PLAY_GRAVE: u32 = 53
 priv const PLAY_F3: u32 = 60
 priv const PLAY_F5: u32 = 62
 priv const PLAY_F9: u32 = 66
 priv const PLAY_LEFT: u32 = 80
 priv const PLAY_RIGHT: u32 = 79
-// R19 automap: Tab (scancode 43) toggles the map overlay in play; the zoom
-// keys are - / = and keypad - / +. SDL_MOUSEWHEEL type id (SDL_events.h).
-priv const PLAY_TAB: u32 = 43
+// R19 automap zoom keys stay hardcoded: - / = and keypad - / + (the map
+// toggle itself is the bound Automap action, Tab by default).
+// SDL_MOUSEWHEEL type id (SDL_events.h).
 priv const PLAY_MINUS: u32 = 45
 priv const PLAY_EQUALS: u32 = 46
 priv const PLAY_KP_MINUS: u32 = 86
@@ -80,9 +81,9 @@ priv const PLAY_MOUSEWHEEL: u32 = 0x403
 pub const SAVE_PATH: str = "quicksave.bqs"
 
 // Screen ids: MENU_PAUSE / MENU_MAIN / MENU_SKILL (0..2, doubles as the
-// draw_menu kind), MENU_OPTIONS = 3, MENU_ENHANCED = 4, and SCREEN_GAME = 5
-// for active play.
-priv const SCREEN_GAME: u8 = 5
+// draw_menu kind), MENU_OPTIONS = 3, MENU_ENHANCED = 4, MENU_CONTROLS = 5, and
+// SCREEN_GAME = 6 for active play.
+priv const SCREEN_GAME: u8 = 6
 
 /// Enter action for menu `kind` item `sel`.
 /// Pause: 0 Resume, 1 Save Game, 2 Load Game, 3 Restart Map, 4 Options,
@@ -91,8 +92,10 @@ priv const SCREEN_GAME: u8 = 5
 /// Options: 0 Mouse Sensitivity (no-op on Enter; Left/Right adjust),
 /// 1 Invert Mouse Y (toggle), 2 Display Mode (Enter/Right cycles forward),
 /// 3 Resolution (Enter/Right cycles presets), 4 VSync (toggle), 5 Enhanced
-/// (opens the Enhanced page), 6 Back.
+/// (opens the Enhanced page), 6 Controls (opens the Controls page), 7 Back.
 /// Enhanced: rows 0..8 toggle/cycle their setting, 9 Back returns to Options.
+/// Controls: rows 0..16 start key capture for that action, 17 Reset Defaults,
+/// 18 Back returns to Options.
 /// Skill: the selected skill starts a new game.
 pub fn menu_enter(kind: u8, sel: u64) -> u8 {
     if kind == MENU_PAUSE {
@@ -133,6 +136,8 @@ pub fn menu_enter(kind: u8, sel: u64) -> u8 {
         } else if sel == 5 {
             ACT_OPEN_ENHANCED
         } else if sel == 6 {
+            ACT_OPEN_CONTROLS
+        } else if sel == 7 {
             ACT_OPT_BACK
         } else {
             ACT_NONE
@@ -142,6 +147,16 @@ pub fn menu_enter(kind: u8, sel: u64) -> u8 {
             ACT_ENH_BACK
         } else if sel <= ENH_ROW_AUTOMAP {
             ACT_ENH_TOGGLE
+        } else {
+            ACT_NONE
+        }
+    } else if kind == MENU_CONTROLS {
+        if sel < BIND_COUNT {
+            ACT_BIND_START
+        } else if sel == CTRL_ROW_RESET {
+            ACT_BIND_RESET
+        } else if sel == CTRL_ROW_BACK {
+            ACT_CTRL_BACK
         } else {
             ACT_NONE
         }
@@ -1075,6 +1090,8 @@ priv fn menu_open_text(screen: u8) -> str {
         "options"
     } else if screen == MENU_ENHANCED {
         "enhanced"
+    } else if screen == MENU_CONTROLS {
+        "controls"
     } else {
         "skill"
     }
@@ -1109,12 +1126,12 @@ priv fn console_out(mut c: Console, mut out: std.bytes.Bytes, text: str) {
     out.push_byte('\n')
 }
 
-/// Persist settings after a change (see settings.blood `persist_settings`: a
-/// dirty bit per user-changed key, CLI overrides for untouched keys never
-/// written back) and log `settings: <line> (saved=ok|fail)` with the
-/// live/effective values.
-priv fn settings_changed(s: Settings, cfg: Settings, dirty: u32, mut out: std.bytes.Bytes) needs { std.sys.Fs } {
-    let ok = save_settings(persist_settings(s, cfg, dirty))
+/// Persist settings + bindings after a change (see settings.blood
+/// `persist_settings`: a dirty bit per user-changed key, CLI overrides for
+/// untouched keys never written back; bindings are always written as-is) and
+/// log `settings: <line> (saved=ok|fail)` with the live/effective values.
+priv fn settings_changed(s: Settings, cfg: Settings, dirty: u32, b: Bindings, mut out: std.bytes.Bytes) needs { std.sys.Fs } {
+    let ok = save_settings_binds(persist_settings(s, cfg, dirty), b)
     out.push_str("settings: ")
     out.push_str(settings_line(s))
     out.push_str(" (saved=")
@@ -1122,16 +1139,90 @@ priv fn settings_changed(s: Settings, cfg: Settings, dirty: u32, mut out: std.by
     out.push_str(")\n")
 }
 
+/// Persist settings + bindings after a key-binding change and log
+/// `binds: <bindings_line> (saved=ok|fail)`.
+priv fn binds_saved(b: Bindings, s: Settings, cfg: Settings, dirty: u32, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+    let ok = save_settings_binds(persist_settings(s, cfg, dirty), b)
+    out.push_str("binds: ")
+    out.push_str(bindings_line(b))
+    out.push_str(" (saved=")
+    out.push_str(bool_text(ok))
+    out.push_str(")\n")
+    ok
+}
+
+/// Set `action` to binding code `code` (0 = unbind) on `b`, swapping with the
+/// action that already holds the key, then persist immediately and log
+/// `bind: <action> = <label>` (+ `bind: swapped <other> = <label>` when a swap
+/// happened). Returns the new bindings.
+priv fn bind_set_save(b: Bindings, action: u64, code: u16, s: Settings, cfg: Settings, dirty: u32, mut out: std.bytes.Bytes) -> Bindings needs { std.sys.Fs } {
+    let res = bind_action(b, action, code)
+    let nb = res.0
+    let swapped = res.1
+    out.push_str("bind: ")
+    out.push_str(action_name(action))
+    out.push_str(" = ")
+    out.push_str(key_label(code))
+    out.push_byte('\n')
+    if swapped >= 0 {
+        let sw = swapped.to_u64()
+        out.push_str("bind: swapped ")
+        out.push_str(action_name(sw))
+        out.push_str(" = ")
+        out.push_str(key_label(nb.keys[sw]))
+        out.push_byte('\n')
+    }
+    binds_saved(nb, s, cfg, dirty, mut out)
+    nb
+}
+
+/// Reset every binding to its default, persist and log the reset.
+priv fn binds_reset_save(b: Bindings, s: Settings, cfg: Settings, dirty: u32, mut out: std.bytes.Bytes) -> Bindings needs { std.sys.Fs } {
+    let nb = default_bindings()
+    let changed = bundle_differs(b, nb)
+    if changed {
+        out.push_str("binds: reset to defaults\n")
+    } else {
+        out.push_str("binds: reset to defaults (unchanged)\n")
+    }
+    binds_saved(nb, s, cfg, dirty, mut out)
+    nb
+}
+
+priv fn bundle_differs(a: Bindings, b: Bindings) -> bool {
+    let d = false
+    for i in 0..BIND_COUNT {
+        if a.keys[i] != b.keys[i] {
+            d = true
+        }
+    }
+    d
+}
+
+/// Open the console from gameplay (bound console key or mouse button): clear
+/// input, start SDL text input, drop gameplay keys (caller clears them), close
+/// the automap / release the mouse (caller), log `console: [open]` + banner.
+priv fn open_console_from_play(mut console: Console, mut out: std.bytes.Bytes) needs { Sdl } {
+    console.open = true
+    console.input = ""
+    console.hist_pos = console.history.len()
+    Sdl.start_text_input()
+    out.push_str("console: [open]\n")
+    if console.lines.len() == 0 {
+        console_out(mut console, mut out, "BloodQuake console - type 'help' for commands")
+    }
+}
+
 /// Apply `settings.vsync` to the GL swap interval right away
 /// (SDL_GL_SetSwapInterval 1 = on / 0 = off), persist the settings and log the
 /// `settings:` line (+ a `vsync: swap interval N (rc=..)` line). Used by the
 /// Options VSync row (Enter / Left / Right / click) and the console `vsync`
 /// command; the value is user-chosen so it IS written to bloodquake.cfg.
-priv fn apply_vsync(s: Settings, cfg: Settings, dirty: u32, mut out: std.bytes.Bytes) needs { Sdl, std.sys.Fs } {
+priv fn apply_vsync(s: Settings, cfg: Settings, dirty: u32, b: Bindings, mut out: std.bytes.Bytes) needs { Sdl, std.sys.Fs } {
     let iv: i32 = if s.vsync { 1 } else { 0 }
     let rc = Sdl.gl_set_swap_interval(iv)
     out.push_str("vsync: swap interval ${iv} (rc=$rc)\n")
-    settings_changed(s, cfg, dirty, mut out)
+    settings_changed(s, cfg, dirty, b, mut out)
 }
 
 /// Read `quicksave.bqs` and rebuild the game with `bqgame.load_game_saved`.
@@ -1251,7 +1342,7 @@ pub fn parms_summary(p: [f32; 16]) -> str {
 /// first, then `game.console_command(stmt)` as the fallback. R14: this is the
 /// single command path shared by typed console input, --console-cmd, exec
 /// files, autoexec.cfg, alias expansion and `wait` (run_text runs statements).
-priv fn execute_command(mut console: Console, mut cf: CmdFlags, mut settings: Settings, cfg: Settings, mut game: bqgame.Game, window: SdlWindow, level: str, mut out: std.bytes.Bytes, mut script: ScriptState, stmt: str) needs { Sdl, std.sys.Fs } {
+priv fn execute_command(mut console: Console, mut cf: CmdFlags, mut settings: Settings, cfg: Settings, mut binds: Bindings, mut game: bqgame.Game, window: SdlWindow, level: str, mut out: std.bytes.Bytes, mut script: ScriptState, stmt: str) needs { Sdl, std.sys.Fs } {
     let (head, rest) = split_command(stmt)
     console.commands += 1
     out.push_str("console: > $stmt\n")
@@ -1292,7 +1383,7 @@ priv fn execute_command(mut console: Console, mut cf: CmdFlags, mut settings: Se
                     apply_window_mode(window, settings, mut out)
                     cf.disp_report_in = 12
                     cf.first_frame = true
-                    settings_changed(settings, cfg, cf.dirty, mut out)
+                    settings_changed(settings, cfg, cf.dirty, binds, mut out)
                     console_out(mut console, mut out, "resolution = ${resolution_text(settings.width, settings.height)}")
                 }
                 .None => {
@@ -1311,7 +1402,7 @@ priv fn execute_command(mut console: Console, mut cf: CmdFlags, mut settings: Se
                     apply_window_mode(window, settings, mut out)
                     cf.disp_report_in = 12
                     cf.first_frame = true
-                    settings_changed(settings, cfg, cf.dirty, mut out)
+                    settings_changed(settings, cfg, cf.dirty, binds, mut out)
                     console_out(mut console, mut out, "windowmode = ${window_mode_text(settings.window_mode)}")
                 }
                 .None => {
@@ -1331,7 +1422,7 @@ priv fn execute_command(mut console: Console, mut cf: CmdFlags, mut settings: Se
             match v_opt {
                 .Some(v) => {
                     settings.sens = clamp_sens(v)
-                    settings_changed(settings, cfg, cf.dirty, mut out)
+                    settings_changed(settings, cfg, cf.dirty, binds, mut out)
                     console_out(mut console, mut out, "sensitivity = ${fmt_sens(settings.sens)}")
                 }
                 .None => {
@@ -1341,21 +1432,21 @@ priv fn execute_command(mut console: Console, mut cf: CmdFlags, mut settings: Se
         }
     } else if head == "invertmouse" || head == "invert" {
         settings.invert = !settings.invert
-        settings_changed(settings, cfg, cf.dirty, mut out)
+        settings_changed(settings, cfg, cf.dirty, binds, mut out)
         console_out(mut console, mut out, "invertmouse = ${invert_label(settings.invert)}")
     } else if head == "vsync" {
         // vsync [on|off|0|1|true|false]; no argument = toggle.
         if rest.len() == 0 {
             settings.vsync = !settings.vsync
             cf.dirty |= DIRTY_VSYNC
-            apply_vsync(settings, cfg, cf.dirty, mut out)
+            apply_vsync(settings, cfg, cf.dirty, binds, mut out)
             console_out(mut console, mut out, "vsync = ${on_off_text(settings.vsync)}")
         } else {
             match parse_bool_token(rest) {
                 .Some(v) => {
                     settings.vsync = v
                     cf.dirty |= DIRTY_VSYNC
-                    apply_vsync(settings, cfg, cf.dirty, mut out)
+                    apply_vsync(settings, cfg, cf.dirty, binds, mut out)
                     console_out(mut console, mut out, "vsync = ${on_off_text(settings.vsync)}")
                 }
                 .None => {
@@ -1378,7 +1469,7 @@ priv fn execute_command(mut console: Console, mut cf: CmdFlags, mut settings: Se
             .Some(v) => {
                 settings = set_bool_setting(settings, head, v)
                 cf.dirty |= bool_setting_dirty(head)
-                settings_changed(settings, cfg, cf.dirty, mut out)
+                settings_changed(settings, cfg, cf.dirty, binds, mut out)
                 console_out(mut console, mut out, "${head} = ${on_off_text(v)}")
             }
             .None => {
@@ -1394,7 +1485,7 @@ priv fn execute_command(mut console: Console, mut cf: CmdFlags, mut settings: Se
                 .Some(v) => {
                     settings.aniso = v
                     cf.dirty |= DIRTY_ANISO
-                    settings_changed(settings, cfg, cf.dirty, mut out)
+                    settings_changed(settings, cfg, cf.dirty, binds, mut out)
                     console_out(mut console, mut out, "aniso = ${aniso_label(settings.aniso)}")
                 }
                 .None => {
@@ -1402,6 +1493,84 @@ priv fn execute_command(mut console: Console, mut cf: CmdFlags, mut settings: Se
                 }
             }
         }
+    } else if head == "bind" || head == "bindlist" {
+        // bind                  -> list every action's binding
+        // bindlist              -> same as bind
+        // bind <action> <key>   -> bind (swapping with the action that holds the
+        //                          key); reserved system keys are rejected.
+        // Applied live and persisted immediately.
+        let toks = tokenize_args(rest)
+        if head == "bindlist" || toks.len() == 0 {
+            // Three actions per line (6 lines for 17 actions) so the whole list
+            // stays inside the console's 8 visible scrollback rows; every line
+            // is well under 63 chars.
+            let start: u64 = 0
+            while start < BIND_COUNT {
+                let line = ""
+                let k = start
+                while k < BIND_COUNT && k < start + 3 {
+                    if k > start {
+                        line.push("  ")
+                    }
+                    line.push(action_name(k))
+                    line.push("=")
+                    line.push(binding_label(binds, k))
+                    k += 1
+                }
+                console_out(mut console, mut out, line)
+                start += 3
+            }
+        } else if toks.len() != 2 {
+            console_out(mut console, mut out, "usage: bind <action> <key>   (bind lists all)")
+        } else {
+            match parse_action_name(toks[0]) {
+                .None => {
+                    console_out(mut console, mut out, "bind: unknown action (try: bind)")
+                }
+                .Some(a) => {
+                    match parse_key_token(toks[1]) {
+                        .None => {
+                            console_out(mut console, mut out, "bind: unknown key '${toks[1]}'")
+                        }
+                        .Some(code) => {
+                            if code != 0 && !code_bindable(code) {
+                                let kl = key_label(code)
+                                console_out(mut console, mut out, "bind: $kl is reserved (system key)")
+                            } else {
+                                let before = action_for_code(binds, code)
+                                binds = bind_set_save(binds, a, code, settings, cfg, cf.dirty, mut out)
+                                if code == 0 {
+                                    console_out(mut console, mut out, "bind ${action_name(a)} = Unbound")
+                                } else if before >= 0 && before != a.to_i64() {
+                                    let other = action_name(before.to_u64())
+                                    console_out(mut console, mut out, "bind ${action_name(a)} = ${key_label(code)} (swapped ${other})")
+                                } else {
+                                    console_out(mut console, mut out, "bind ${action_name(a)} = ${key_label(code)}")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if head == "unbind" {
+        let toks = tokenize_args(rest)
+        if toks.len() == 0 {
+            console_out(mut console, mut out, "usage: unbind <action>")
+        } else {
+            match parse_action_name(toks[0]) {
+                .Some(a) => {
+                    binds = bind_set_save(binds, a, 0, settings, cfg, cf.dirty, mut out)
+                    console_out(mut console, mut out, "unbind ${action_name(a)} (Unbound)")
+                }
+                .None => {
+                    console_out(mut console, mut out, "unbind: unknown action (try: bind)")
+                }
+            }
+        }
+    } else if head == "resetbinds" {
+        binds = binds_reset_save(binds, settings, cfg, cf.dirty, mut out)
+        console_out(mut console, mut out, "resetbinds: 17 actions restored to defaults")
     } else if head == "exec" {
         // exec <file>: run a script through this same dispatcher (nested exec
         // allowed up to EXEC_MAX_DEPTH); missing/unreadable file = error line.
@@ -1423,7 +1592,7 @@ priv fn execute_command(mut console: Console, mut cf: CmdFlags, mut settings: Se
                     .Some(txt) => {
                         console_out(mut console, mut out, "execing $fname")
                         script.exec_depth += 1
-                        run_text(mut console, mut cf, mut settings, cfg, mut game, window, level, mut out, mut script, txt)
+                        run_text(mut console, mut cf, mut settings, cfg, mut binds, mut game, window, level, mut out, mut script, txt)
                         script.exec_depth -= 1
                     }
                     .None => {
@@ -1518,6 +1687,8 @@ priv fn execute_command(mut console: Console, mut cf: CmdFlags, mut settings: Se
         console_out(mut console, mut out, "script: exec <file>, echo <text>, wait")
         console_out(mut console, mut out, "        alias [name] [value], unalias <name>")
         console_out(mut console, mut out, "        (autoexec.cfg runs at startup; ; splits, // comment)")
+        console_out(mut console, mut out, "keys: bind (list), bind <action> <key>, unbind <action>")
+        console_out(mut console, mut out, "      bindlist (same as bind), resetbinds")
         console_out(mut console, mut out, "game: god, notarget, noclip, kill, give <item>, impulse <n>")
     } else if head.len() > 0 {
         let msg = game.console_command(stmt)
@@ -1538,7 +1709,7 @@ priv fn execute_command(mut console: Console, mut cf: CmdFlags, mut settings: Se
 ///     `$1..$9` / `$*` substituted in place of the statement (the value may
 ///     contain `;`; nested expansion up to ALIAS_MAX_DEPTH);
 ///   - otherwise `execute_command`.
-priv fn run_text(mut console: Console, mut cf: CmdFlags, mut settings: Settings, cfg: Settings, mut game: bqgame.Game, window: SdlWindow, level: str, mut out: std.bytes.Bytes, mut script: ScriptState, text: str) needs { Sdl, std.sys.Fs } {
+priv fn run_text(mut console: Console, mut cf: CmdFlags, mut settings: Settings, cfg: Settings, mut binds: Bindings, mut game: bqgame.Game, window: SdlWindow, level: str, mut out: std.bytes.Bytes, mut script: ScriptState, text: str) needs { Sdl, std.sys.Fs } {
     let stmts = split_script(text)
     let i: u64 = 0
     while i < stmts.len() {
@@ -1557,11 +1728,11 @@ priv fn run_text(mut console: Console, mut cf: CmdFlags, mut settings: Settings,
         }
         match alias_step(script.aliases, script.alias_depth, stmt) {
             .NotAlias => {
-                execute_command(mut console, mut cf, mut settings, cfg, mut game, window, level, mut out, mut script, stmt)
+                execute_command(mut console, mut cf, mut settings, cfg, mut binds, mut game, window, level, mut out, mut script, stmt)
             }
             .Expanded { text: ex } => {
                 script.alias_depth += 1
-                run_text(mut console, mut cf, mut settings, cfg, mut game, window, level, mut out, mut script, ex)
+                run_text(mut console, mut cf, mut settings, cfg, mut binds, mut game, window, level, mut out, mut script, ex)
                 script.alias_depth -= 1
             }
             .TooDeep => {
@@ -1584,6 +1755,9 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
     let had_cfg = std.sys.Fs.exists(SETTINGS_PATH) ?? false
     let cfg_settings = load_settings()
     let settings = effective_settings(opts, cfg_settings)
+    // R21: bindings come from the same bloodquake.cfg (`bind_<action>=<token>`);
+    // old cfgs / missing file -> the default WASD layout.
+    let binds = load_bindings()
     // R13 load-time split: engine geometry (BSP + world build + lightmap
     // atlas + textures + VBOs) vs game boot (QuakeC loadgame).
     let t_load0 = std.perf.now_ns()
@@ -1803,6 +1977,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
     let disp_report_in: u64 = 12
     let cfg_src = if had_cfg { "bloodquake.cfg" } else { "defaults" }
     out.push_str("settings: ${settings_line(settings)} ($cfg_src)\n")
+    out.push_str("binds: ${bindings_line(binds)} ($cfg_src)\n")
     let console = Console.new()
     let console_exec: str = ""
     let console_queue: Vec<str> = []
@@ -1819,7 +1994,10 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
     let messages = MessageState.new()
     let say_test_done = false
     let console_pos: u64 = 0
-    let console_swallow_text = false
+    // First-TEXTINPUT swallow char for the key that just opened the console
+    // (0 = swallow nothing): the opening keydown's own TEXTINPUT would
+    // otherwise type into the fresh console input.
+    let console_swallow_char: u8 = 0
     let options_back: u8 = MENU_MAIN
     // Boot-time screen messages (worldspawn/load prints) exist until the
     // first Game.step; consume them once here.
@@ -1838,6 +2016,11 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
     let start_in_menu = opts.main_menu || (opts.frames == 0 && opts.play_input.len() == 0 && opts.menu_at == 0 && opts.automap_at == 0 && opts.console_cmd.len() == 0)
     let screen: u8 = if start_in_menu { MENU_MAIN } else { SCREEN_GAME }
     let menu_sel: u64 = 0
+    // R21 Controls page capture: action row currently waiting for a key press
+    // ("Press a key..."), -1 when idle. Set only when a Controls row is
+    // activated (Enter/click; resolved after the event loop so the click that
+    // opens capture can never bind itself) and cleared on bind/cancel/unbind.
+    let cap_row: i64 = -1
     let menu_mesh = Vec.with_capacity(4096)
     if start_in_menu {
         out.push_str("menu: starting at main menu (Enter New Game, Up/Down, Esc)\n")
@@ -1935,7 +2118,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
                 cf.disp_report_in = disp_report_in
                 cf.console_want_close = false
                 cf.shot_pending = false
-                run_text(mut console, mut cf, mut settings, cfg_settings, mut game, window, level, mut out, mut cscript, t)
+                run_text(mut console, mut cf, mut settings, cfg_settings, mut binds, mut game, window, level, mut out, mut cscript, t)
                 if cf.pending == ACT_QUIT {
                     running = false
                 }
@@ -2055,9 +2238,13 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
                 if console.open {
                     let b0 = event.bytes[12]
                     let b1 = event.bytes[13]
-                    let open_grave = console_swallow_text && (b0 == 96 || b0 == 126) && b1 == 0
-                    console_swallow_text = false
-                    if !open_grave {
+                    // Swallow the first TEXTINPUT when it is the key that just
+                    // opened the console (grave/`~`, or the bound console key's
+                    // own character, e.g. "m" for a Console bound to M).
+                    let sw = console_swallow_char
+                    console_swallow_char = 0
+                    let swallowed = sw != 0 && b1 == 0 && (b0 == sw || (sw == 96 && b0 == 126))
+                    if !swallowed {
                         let ti: u64 = 12
                         while ti < 44 {
                             let b = event.bytes[ti]
@@ -2085,10 +2272,38 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
                     // F3 cycles the debug overlay in every screen (play, pause,
                     // options, console); it is never a gameplay key.
                     overlay_page = overlay_cycle(overlay_page)
+                } else if cap_row >= 0 && screen == MENU_CONTROLS && !console.open {
+                    // R21 Controls page capture ("Press a key..."): Esc cancels
+                    // without change, Backspace/Delete unbind the action, any
+                    // other keydown binds it (swap on conflict). Auto-repeat and
+                    // reserved system keys (F3/F5/F9/F11/F12/PrintScreen, all
+                    // handled above or ignored by capture_event) do nothing and
+                    // leave the capture open; keyups are swallowed here too so
+                    // nothing leaks into menus or gameplay while capturing.
+                    if down {
+                        match capture_key_event(sc, repeat) {
+                            .Cancel => {
+                                cap_row = -1
+                                out.push_str("bind: capture cancelled\n")
+                            }
+                            .Unbind => {
+                                let ctrl_act = cap_row.to_u64()
+                                cap_row = -1
+                                binds = bind_set_save(binds, ctrl_act, 0, settings, cfg_settings, dirty, mut out)
+                            }
+                            .Bind(keyc) => {
+                                let ctrl_act = cap_row.to_u64()
+                                cap_row = -1
+                                binds = bind_set_save(binds, ctrl_act, keyc, settings, cfg_settings, dirty, mut out)
+                            }
+                            .Ignore => {}
+                        }
+                    }
                 } else if console.open {
-                    // Console input: grave/Esc close, Enter runs, Backspace edits,
-                    // Up/Down recall history; characters arrive via SDL_TEXTINPUT.
-                    if down && !repeat && (sc == PLAY_GRAVE || sc == SDL_SCANCODE_ESCAPE) {
+                    // Console input: the bound Console key or Esc closes, Enter
+                    // runs, Backspace edits, Up/Down recall history; characters
+                    // arrive via SDL_TEXTINPUT.
+                    if down && !repeat && (action_for_sc(binds, sc) == ACTION_CONSOLE.to_i64() || sc == SDL_SCANCODE_ESCAPE) {
                         console_want_close = true
                     } else if down && sc == PLAY_BACKSPACE {
                         console.backspace()
@@ -2103,32 +2318,29 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
                         console.history_next()
                     }
                 } else if screen == SCREEN_GAME {
-                    // Playing: ` / ~ opens the console; Esc pauses.
-                    if down && !repeat && sc == PLAY_GRAVE {
-                        console.open = true
-                        console.input = ""
-                        console.hist_pos = console.history.len()
-                        console_swallow_text = true
-                        Sdl.start_text_input()
-                        keys = PlayKeys {}
-                        pending_impulse = 0
-                        automap_open = false
-                        Sdl.set_relative_mouse_mode(0)
-                        out.push_str("console: [open]\n")
-                        if console.lines.len() == 0 {
-                            console_out(mut console, mut out, "BloodQuake console - type 'help' for commands")
-                        }
-                    } else if down && !repeat && sc == SDL_SCANCODE_ESCAPE {
+                    // Playing: Esc pauses (fixed); every other key goes through
+                    // the R21 bindings (W/S/A/D, Shift, Space, Mouse 1, Tab,
+                    // grave, digits 1..8 by default). System keys F5/F9 stay
+                    // fixed; the automap zoom keys -/=/KP-/KP+ stay hardcoded.
+                    let act: i64 = action_for_sc(binds, sc)
+                    if down && !repeat && sc == SDL_SCANCODE_ESCAPE {
                         screen = MENU_PAUSE
                         menu_sel = 0
                         keys = PlayKeys {}
                         pending_impulse = 0
                         automap_open = false
                         Sdl.set_relative_mouse_mode(0)
-                    } else if down && !repeat && sc == PLAY_TAB {
-                        // R19/R20 automap toggle (play only). Off (setting or
-                        // --no-automap) makes Tab a no-op; a later lane adds a
-                        // rebindable action on top of this.
+                    } else if down && !repeat && act == ACTION_CONSOLE.to_i64() {
+                        console_swallow_char = scancode_char(sc)
+                        open_console_from_play(mut console, mut out)
+                        keys = PlayKeys {}
+                        pending_impulse = 0
+                        automap_open = false
+                        Sdl.set_relative_mouse_mode(0)
+                    } else if down && !repeat && act == ACTION_AUTOMAP.to_i64() {
+                        // R19/R20 automap toggle, now on the bound Automap
+                        // action (Tab default). Off (setting or --no-automap)
+                        // makes it a no-op.
                         if settings.automap {
                             automap_open = !automap_open
                             automap_toggles += 1
@@ -2143,28 +2355,37 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
                         if automap_open {
                             automap_zoom_idx = zoom_step(automap_zoom_idx, 1)
                         }
-                    } else if sc == SDL_SCANCODE_W {
-                        keys.forward = down
-                    } else if sc == SDL_SCANCODE_S {
-                        keys.back = down
-                    } else if sc == SDL_SCANCODE_A {
-                        keys.left = down
-                    } else if sc == SDL_SCANCODE_D {
-                        keys.right = down
-                    } else if sc == SDL_SCANCODE_SPACE {
-                        keys.jump = down
-                    } else if sc == SDL_SCANCODE_LSHIFT {
-                        keys.fast = down
+                    } else if act >= 0 {
+                        // Held actions follow keydown/keyup; edge actions
+                        // (weapons) fire on the press edge only.
+                        if act == ACTION_FORWARD.to_i64() {
+                            keys.forward = down
+                        } else if act == ACTION_BACK.to_i64() {
+                            keys.back = down
+                        } else if act == ACTION_LEFT.to_i64() {
+                            keys.left = down
+                        } else if act == ACTION_RIGHT.to_i64() {
+                            keys.right = down
+                        } else if act == ACTION_RUN.to_i64() {
+                            keys.fast = down
+                        } else if act == ACTION_JUMP.to_i64() {
+                            keys.jump = down
+                        } else if act == ACTION_FIREUSE.to_i64() {
+                            keys.attack = down
+                        } else if act >= ACTION_WEAPON1.to_i64() && act <= ACTION_WEAPON8.to_i64() {
+                            if down && !repeat {
+                                pending_impulse = (act - ACTION_WEAPON1.to_i64() + 1).to_u8()
+                            }
+                        }
                     } else if down && !repeat && sc == PLAY_F5 {
                         pending = ACT_SAVE
                     } else if down && !repeat && sc == PLAY_F9 {
                         pending = ACT_LOAD
-                    } else if down && !repeat && sc >= PLAY_DIGIT_1 && sc <= PLAY_DIGIT_8 {
-                        pending_impulse = (sc - (PLAY_DIGIT_1 - 1)).to_u8()
                     }
                 } else {
-                    // Menu screen (pause / main / skill / options): Up/Down,
-                    // Enter, Esc; Options also Left/Right adjust values.
+                    // Menu screen (pause / main / skill / options / enhanced /
+                    // controls): Up/Down, Enter, Esc; Options also Left/Right
+                    // adjust values.
                     let count = menu_count(screen)
                     if down && !repeat && sc == SDL_SCANCODE_UP {
                         menu_sel = menu_move(menu_sel, -1, count)
@@ -2179,6 +2400,8 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
                             pending = ACT_OPT_BACK
                         } else if screen == MENU_ENHANCED {
                             pending = ACT_ENH_BACK
+                        } else if screen == MENU_CONTROLS {
+                            pending = ACT_CTRL_BACK
                         }
                     } else if down && !repeat && screen == MENU_OPTIONS && sc == PLAY_LEFT {
                         pending = ACT_OPT_DEC
@@ -2196,45 +2419,101 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
                 // SDL_MouseButtonEvent: button byte 16 (left = 1), state byte 17
                 // (1 = pressed), x/y Sint32 at bytes 20/24 (window pixels).
                 let btn = event.bytes[16]
+                let mdown = kind == SDL_MOUSEBUTTONDOWN
                 let wmx = event_u32(event, 20).to_i32().to_f32()
                 let wmy = event_u32(event, 24).to_i32().to_f32()
-                if btn == 1 {
-                    if screen == SCREEN_GAME {
-                        if !console.open {
-                            keys.attack = kind == SDL_MOUSEBUTTONDOWN
-                        }
-                    } else if !console.open && kind == SDL_MOUSEBUTTONDOWN {
-                        // Menus: LMB clicks the row under the absolute pointer
-                        // (window -> drawable pixels). Options row 0 picks the
-                        // left/right half (+-0.05), row 1 toggles invert; other
-                        // rows run the normal Enter action for that item.
-                        mouse_wx = wmx
-                        mouse_wy = wmy
-                        let (dww, dhh) = window_drawable_size(window)
-                        let (www, whh) = window_size(window)
-                        let scx = if www > 0 { dww.to_f32() / www.to_f32() } else { 1.0 }
-                        let scy = if whh > 0 { dhh.to_f32() / whh.to_f32() } else { 1.0 }
-                        let dmx = wmx * scx
-                        let dmy = wmy * scy
-                        match menu_hit_item(screen, dww.to_f32(), dhh.to_f32(), dmx, dmy) {
-                            .Some(item) => {
-                                menu_sel = item
-                                if screen == MENU_OPTIONS && (item == 0 || item == 2 || item == 3) {
-                                    // Left half = previous value, right half = next.
-                                    if menu_click_left(dmx, dww.to_f32()) {
-                                        pending = ACT_OPT_DEC
-                                    } else {
-                                        pending = ACT_OPT_INC
-                                    }
-                                } else if screen == MENU_OPTIONS && (item == 1 || item == 4) {
-                                    // Invert (1) and VSync (4) toggle on click/Enter.
-                                    pending = menu_enter(screen, item)
-                                } else {
-                                    pending = menu_enter(screen, item)
-                                }
+                if cap_row >= 0 && screen == MENU_CONTROLS && !console.open {
+                    // R21 capture: mouse button 1..3 binds Mouse 1/2/3 (the click
+                    // that opened the capture was resolved after its own event
+                    // batch, so it can never bind itself); everything else is
+                    // swallowed while the prompt is up.
+                    if mdown {
+                        match capture_mouse_event(btn) {
+                            .Bind(mc) => {
+                                let ctrl_act = cap_row.to_u64()
+                                cap_row = -1
+                                binds = bind_set_save(binds, ctrl_act, mc, settings, cfg_settings, dirty, mut out)
                             }
-                            .None => {}
+                            .Cancel => {}
+                            .Unbind => {}
+                            .Ignore => {}
                         }
+                    }
+                } else if screen == SCREEN_GAME {
+                    // Playing: bound mouse actions 1..3 (default Mouse 1 = Fire /
+                    // Use). Held actions follow down/up; edge actions (automap,
+                    // console, weapons) fire on the press edge.
+                    let mact: i64 = action_for_mouse(binds, btn)
+                    if !console.open {
+                        if mact == ACTION_FIREUSE.to_i64() {
+                            keys.attack = mdown
+                        } else if mact == ACTION_FORWARD.to_i64() {
+                            keys.forward = mdown
+                        } else if mact == ACTION_BACK.to_i64() {
+                            keys.back = mdown
+                        } else if mact == ACTION_LEFT.to_i64() {
+                            keys.left = mdown
+                        } else if mact == ACTION_RIGHT.to_i64() {
+                            keys.right = mdown
+                        } else if mact == ACTION_RUN.to_i64() {
+                            keys.fast = mdown
+                        } else if mact == ACTION_JUMP.to_i64() {
+                            keys.jump = mdown
+                        } else if mact == ACTION_AUTOMAP.to_i64() {
+                            if mdown && settings.automap {
+                                automap_open = !automap_open
+                                automap_toggles += 1
+                            }
+                        } else if mact == ACTION_CONSOLE.to_i64() {
+                            if mdown {
+                                console_swallow_char = 0
+                                open_console_from_play(mut console, mut out)
+                                keys = PlayKeys {}
+                                pending_impulse = 0
+                                automap_open = false
+                                Sdl.set_relative_mouse_mode(0)
+                            }
+                        } else if mact >= ACTION_WEAPON1.to_i64() && mact <= ACTION_WEAPON8.to_i64() {
+                            if mdown {
+                                pending_impulse = (mact - ACTION_WEAPON1.to_i64() + 1).to_u8()
+                            }
+                        }
+                    } else if mdown && mact == ACTION_CONSOLE.to_i64() {
+                        // Bound Console mouse button closes the console too.
+                        console_want_close = true
+                    }
+                } else if !console.open && btn == 1 && mdown {
+                    // Menus: LMB clicks the row under the absolute pointer
+                    // (window -> drawable pixels). Options row 0 picks the
+                    // left/right half (+-0.05), row 1/4 toggle; other rows run
+                    // the normal Enter action for that item (Controls rows start
+                    // capture / reset / back through menu_enter).
+                    mouse_wx = wmx
+                    mouse_wy = wmy
+                    let (dww, dhh) = window_drawable_size(window)
+                    let (www, whh) = window_size(window)
+                    let scx = if www > 0 { dww.to_f32() / www.to_f32() } else { 1.0 }
+                    let scy = if whh > 0 { dhh.to_f32() / whh.to_f32() } else { 1.0 }
+                    let dmx = wmx * scx
+                    let dmy = wmy * scy
+                    match menu_hit_item(screen, dww.to_f32(), dhh.to_f32(), dmx, dmy) {
+                        .Some(item) => {
+                            menu_sel = item
+                            if screen == MENU_OPTIONS && (item == 0 || item == 2 || item == 3) {
+                                // Left half = previous value, right half = next.
+                                if menu_click_left(dmx, dww.to_f32()) {
+                                    pending = ACT_OPT_DEC
+                                } else {
+                                    pending = ACT_OPT_INC
+                                }
+                            } else if screen == MENU_OPTIONS && (item == 1 || item == 4) {
+                                // Invert (1) and VSync (4) toggle on click/Enter.
+                                pending = menu_enter(screen, item)
+                            } else {
+                                pending = menu_enter(screen, item)
+                            }
+                        }
+                        .None => {}
                     }
                 }
             } else if kind == PLAY_MOUSEWHEEL {
@@ -2260,7 +2539,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
                         mouse_dx += event_u32(event, 28).to_i32().to_f32()
                         mouse_dy += event_u32(event, 32).to_i32().to_f32()
                     }
-                } else if screen != SCREEN_GAME && !console.open {
+                } else if screen != SCREEN_GAME && !console.open && cap_row < 0 {
                     let (dww, dhh) = window_drawable_size(window)
                     let (www, whh) = window_size(window)
                     let scx = if www > 0 { dww.to_f32() / www.to_f32() } else { 1.0 }
@@ -2320,7 +2599,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
             cf.disp_report_in = disp_report_in
             cf.console_want_close = console_want_close
             cf.shot_pending = shot_pending
-            run_text(mut console, mut cf, mut settings, cfg_settings, mut game, window, level, mut out, mut cscript, cline)
+            run_text(mut console, mut cf, mut settings, cfg_settings, mut binds, mut game, window, level, mut out, mut cscript, cline)
             pending = cf.pending
             dirty = cf.dirty
             first_frame = cf.first_frame
@@ -2448,9 +2727,11 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
             options_back = screen
             screen = MENU_OPTIONS
             menu_sel = 0
+            cap_row = -1
         } else if pending == ACT_OPT_BACK {
             screen = options_back
             menu_sel = 0
+            cap_row = -1
         } else if pending == ACT_OPT_DEC || pending == ACT_OPT_INC {
             // Left/Right (or click halves) on Options rows: 0 sensitivity
             // +-0.05, 1 invert, 2 display mode cycle, 3 resolution preset cycle.
@@ -2458,17 +2739,17 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
             let opt_dir: i64 = if pending == ACT_OPT_INC { 1 } else { -1 }
             if menu_sel == 0 {
                 settings.sens = clamp_sens(settings.sens + sens_delta)
-                settings_changed(settings, cfg_settings, dirty, mut out)
+                settings_changed(settings, cfg_settings, dirty, binds, mut out)
             } else if menu_sel == 1 {
                 settings.invert = !settings.invert
-                settings_changed(settings, cfg_settings, dirty, mut out)
+                settings_changed(settings, cfg_settings, dirty, binds, mut out)
             } else if menu_sel == 2 {
                 settings.window_mode = cycle_window_mode(settings.window_mode, opt_dir)
                 dirty |= DIRTY_DISPLAY
                 apply_window_mode(window, settings, mut out)
                 disp_report_in = 12
                 first_frame = true
-                settings_changed(settings, cfg_settings, dirty, mut out)
+                settings_changed(settings, cfg_settings, dirty, binds, mut out)
             } else if menu_sel == 3 {
                 let (nw, nh) = cycle_resolution(settings.width, settings.height, opt_dir)
                 settings.width = nw
@@ -2477,28 +2758,49 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
                 apply_window_mode(window, settings, mut out)
                 disp_report_in = 12
                 first_frame = true
-                settings_changed(settings, cfg_settings, dirty, mut out)
+                settings_changed(settings, cfg_settings, dirty, binds, mut out)
             } else if menu_sel == 4 {
                 // VSync row: Left/Right toggle it like Enter/click.
                 settings.vsync = !settings.vsync
                 dirty |= DIRTY_VSYNC
-                apply_vsync(settings, cfg_settings, dirty, mut out)
+                apply_vsync(settings, cfg_settings, dirty, binds, mut out)
             }
         } else if pending == ACT_OPT_INVERT {
             settings.invert = !settings.invert
-            settings_changed(settings, cfg_settings, dirty, mut out)
+            settings_changed(settings, cfg_settings, dirty, binds, mut out)
         } else if pending == ACT_OPT_VSYNC {
             settings.vsync = !settings.vsync
             dirty |= DIRTY_VSYNC
-            apply_vsync(settings, cfg_settings, dirty, mut out)
+            apply_vsync(settings, cfg_settings, dirty, binds, mut out)
         } else if pending == ACT_OPEN_ENHANCED {
             // Options row 5 -> the Enhanced page (Esc / Back returns to Options
             // with the Enhanced row selected).
             screen = MENU_ENHANCED
             menu_sel = 0
+            cap_row = -1
         } else if pending == ACT_ENH_BACK {
             screen = MENU_OPTIONS
             menu_sel = OPT_ROW_ENHANCED
+        } else if pending == ACT_OPEN_CONTROLS {
+            // Options row 6 -> the Controls page (Esc / Back returns to Options
+            // with the Controls row selected).
+            screen = MENU_CONTROLS
+            menu_sel = 0
+            cap_row = -1
+        } else if pending == ACT_CTRL_BACK {
+            screen = MENU_OPTIONS
+            menu_sel = OPT_ROW_CONTROLS
+            cap_row = -1
+        } else if pending == ACT_BIND_START {
+            // Enter / click on a Controls action row: wait for the next key or
+            // mouse button press (resolved here, after the event batch, so the
+            // click that opened the capture can never bind itself).
+            if menu_sel < BIND_COUNT {
+                cap_row = menu_sel.to_i64()
+            }
+        } else if pending == ACT_BIND_RESET {
+            cap_row = -1
+            binds = binds_reset_save(binds, settings, cfg_settings, dirty, mut out)
         } else if pending == ACT_ENH_TOGGLE || pending == ACT_ENH_DEC || pending == ACT_ENH_INC {
             // Enhanced page row action: Enter/click toggle booleans and cycle
             // aniso forward; Left/Right toggle booleans / cycle aniso +-1.
@@ -2508,7 +2810,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
             settings = adj.0
             if adj.1 != 0 {
                 dirty |= adj.1
-                settings_changed(settings, cfg_settings, dirty, mut out)
+                settings_changed(settings, cfg_settings, dirty, binds, mut out)
             }
         } else if pending == ACT_RESTART {
             automap_open = false
@@ -2553,7 +2855,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
             apply_window_mode(window, settings, mut out)
             disp_report_in = 12
             first_frame = true
-            settings_changed(settings, cfg_settings, dirty, mut out)
+            settings_changed(settings, cfg_settings, dirty, binds, mut out)
         } else if pending == ACT_QUIT {
             running = false
         }
@@ -2578,7 +2880,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
                 app_shader_liquid = false
                 settings.shader_liquid = false
                 dirty |= DIRTY_SHADERLIQUID
-                settings_changed(settings, cfg_settings, dirty, mut out)
+                settings_changed(settings, cfg_settings, dirty, binds, mut out)
             }
         }
         // Per-Pixel Models: alias lighting shader vs legacy fixed-function
@@ -2604,7 +2906,7 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
                 app_alias_light = false
                 settings.alias_light = false
                 dirty |= DIRTY_ALIASLIGHT
-                settings_changed(settings, cfg_settings, dirty, mut out)
+                settings_changed(settings, cfg_settings, dirty, binds, mut out)
             }
         }
         // Dlight Shadows: world/brush occlusion + entity box shadows. Turning
@@ -3136,7 +3438,10 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
         tm.hud += std.perf.now_ns() - t_hud0
         let t_m0 = std.perf.now_ns()
         if screen != SCREEN_GAME {
-            draw_menu(hud.font_tex, screen, menu_sel, screen_w, screen_h, options_view(settings), mut menu_mesh)
+            let ov = options_view(settings)
+            ov.binds = binds
+            ov.cap = cap_row
+            draw_menu(hud.font_tex, screen, menu_sel, screen_w, screen_h, ov, mut menu_mesh)
         }
         if console.open {
             draw_console(hud.font_tex, console, screen_w, screen_h, mut menu_mesh)
@@ -3375,8 +3680,9 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
     // Persist: runtime settings, except that CLI display overrides are not
     // written to bloodquake.cfg unless the user changed a display setting.
     let to_save = persist_settings(settings, cfg_settings, dirty)
-    let final_saved = save_settings(to_save)
+    let final_saved = save_settings_binds(to_save, binds)
     out.push_str("settings end: ${settings_line(settings)} (saved=${bool_text(final_saved)})\n")
+    out.push_str("binds end: ${bindings_line(binds)}\n")
 
     liquid_shader_free(liquid)
     alias_shader_free(alias_sh)
@@ -3543,22 +3849,32 @@ test "debug_powerups_override" {
 }
 
 test "options_menu_enter" {
-    // Options rows (7): 0 sensitivity (no-op on Enter), 1 invert, 2 display
-    // mode cycle, 3 resolution cycle, 4 vsync, 5 Enhanced page, 6 Back.
+    // Options rows (8): 0 sensitivity (no-op on Enter), 1 invert, 2 display
+    // mode cycle, 3 resolution cycle, 4 vsync, 5 Enhanced page, 6 Controls
+    // page, 7 Back.
     assert menu_enter(MENU_OPTIONS, 0) == ACT_NONE
     assert menu_enter(MENU_OPTIONS, 1) == ACT_OPT_INVERT
     assert menu_enter(MENU_OPTIONS, 2) == ACT_OPT_INC
     assert menu_enter(MENU_OPTIONS, 3) == ACT_OPT_INC
     assert menu_enter(MENU_OPTIONS, 4) == ACT_OPT_VSYNC
     assert menu_enter(MENU_OPTIONS, 5) == ACT_OPEN_ENHANCED
-    assert menu_enter(MENU_OPTIONS, 6) == ACT_OPT_BACK
-    assert menu_enter(MENU_OPTIONS, 7) == ACT_NONE
+    assert menu_enter(MENU_OPTIONS, 6) == ACT_OPEN_CONTROLS
+    assert menu_enter(MENU_OPTIONS, 7) == ACT_OPT_BACK
+    assert menu_enter(MENU_OPTIONS, 8) == ACT_NONE
     // Enhanced page rows (10): 0..8 toggle/cycle, 9 Back returns to Options.
     for i in 0..9u64 {
         assert menu_enter(MENU_ENHANCED, i) == ACT_ENH_TOGGLE
     }
     assert menu_enter(MENU_ENHANCED, 9) == ACT_ENH_BACK
     assert menu_enter(MENU_ENHANCED, 10) == ACT_NONE
+    // Controls page rows (19): 0..16 start capture for that action, 17 resets
+    // defaults, 18 Back returns to Options; out of range is a no-op.
+    for i in 0..17u64 {
+        assert menu_enter(MENU_CONTROLS, i) == ACT_BIND_START
+    }
+    assert menu_enter(MENU_CONTROLS, 17) == ACT_BIND_RESET
+    assert menu_enter(MENU_CONTROLS, 18) == ACT_CTRL_BACK
+    assert menu_enter(MENU_CONTROLS, 19) == ACT_NONE
     // Main menu: 1 Options, 2 Fullscreen (borderless toggle), 3 Quit.
     assert menu_enter(MENU_MAIN, 1) == ACT_OPEN_OPTIONS
     assert menu_enter(MENU_MAIN, 2) == ACT_FULLSCREEN

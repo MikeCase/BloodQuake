@@ -28,26 +28,34 @@ pub const MENU_SKILL: u8 = 2
 pub const MENU_OPTIONS: u8 = 3
 /// R20 Enhanced options page (opened from Options row 5).
 pub const MENU_ENHANCED: u8 = 4
-/// Options page row indices (returning from Enhanced selects the Enhanced row).
+/// R21 key-binding Controls page (opened from Options row 6): 17 action rows
+/// + Reset Defaults + Back.
+pub const MENU_CONTROLS: u8 = 5
+/// Options page row indices (returning from Enhanced / Controls selects that
+/// row).
 pub const OPT_ROW_ENHANCED: u64 = 5
-pub const OPT_ROW_BACK: u64 = 6
+pub const OPT_ROW_CONTROLS: u64 = 6
+pub const OPT_ROW_BACK: u64 = 7
 /// Number of skill entries (0 Easy, 1 Medium, 2 Hard, 3 Nightmare).
 pub const SKILL_COUNT: u64 = 4
 
 /// Number of items in menu `kind`: pause 8 (Resume, Save Game, Load Game,
 /// Restart Map, Options, Fullscreen, Main Menu, Quit), main 4 (New Game,
-/// Options, Fullscreen, Quit), options 7 (Mouse Sensitivity, Invert Mouse Y,
-/// Display Mode, Resolution, VSync, Enhanced, Back), enhanced 10 (the nine
-/// R20 toggles + Back), skill 4.
+/// Options, Fullscreen, Quit), options 8 (Mouse Sensitivity, Invert Mouse Y,
+/// Display Mode, Resolution, VSync, Enhanced, Controls, Back), enhanced 10
+/// (the nine R20 toggles + Back), controls 19 (17 actions, Reset Defaults,
+/// Back), skill 4.
 pub fn menu_count(kind: u8) -> u64 {
     if kind == MENU_PAUSE {
         8
     } else if kind == MENU_MAIN {
         4
     } else if kind == MENU_OPTIONS {
-        7
+        8
     } else if kind == MENU_ENHANCED {
         10
+    } else if kind == MENU_CONTROLS {
+        CTRL_ROW_COUNT
     } else {
         SKILL_COUNT
     }
@@ -101,6 +109,8 @@ pub fn menu_label(kind: u8, i: u64) -> str {
         } else if i == 5 {
             "Enhanced"
         } else if i == 6 {
+            "Controls"
+        } else if i == 7 {
             "Back"
         } else {
             ""
@@ -125,6 +135,16 @@ pub fn menu_label(kind: u8, i: u64) -> str {
         } else if i == 8 {
             "Automap"
         } else if i == 9 {
+            "Back"
+        } else {
+            ""
+        }
+    } else if kind == MENU_CONTROLS {
+        if i < BIND_COUNT {
+            action_label(i)
+        } else if i == CTRL_ROW_RESET {
+            "Reset Defaults"
+        } else if i == CTRL_ROW_BACK {
             "Back"
         } else {
             ""
@@ -174,8 +194,9 @@ pub fn enhanced_view(s: Settings) -> EnhancedView {
 }
 
 /// Options-menu state shown by `options_value` / `menu_row_label` /
-/// `draw_menu` (one Copy struct instead of loose scalars and two bool flags).
-@derive(Copy) pub struct OptionsView {
+/// `draw_menu` (one struct instead of loose scalars and two bool flags; not
+/// Copy since R21 added the 17 bindings + capture row: 72 bytes).
+pub struct OptionsView {
     pub sens: f32 = 1.0
     pub invert: bool = false
     pub mode: WindowMode = .Windowed
@@ -183,6 +204,11 @@ pub fn enhanced_view(s: Settings) -> EnhancedView {
     pub height: u32 = 768
     pub vsync: bool = true
     pub enh: EnhancedView = EnhancedView {}
+    /// R21 Controls page: the live bindings shown after each action label.
+    pub binds: Bindings = Bindings {}
+    /// Controls page capture state: row index of the action waiting for a
+    /// key press, or -1 when no capture is active.
+    pub cap: i64 = -1
 }
 
 /// OptionsView for a Settings value.
@@ -238,8 +264,10 @@ pub fn enhanced_value(i: u64, e: EnhancedView) -> str {
 }
 
 /// Label of menu `kind` item `i`, with the live value appended for Options
-/// rows ("Mouse Sensitivity: 1.00", ..., "VSync: On") and Enhanced rows
-/// ("Shader Liquids: On", "Anisotropic Filtering: 8x", "Back").
+/// rows ("Mouse Sensitivity: 1.00", ..., "VSync: On"), Enhanced rows
+/// ("Shader Liquids: On", "Anisotropic Filtering: 8x", "Back") and Controls
+/// action rows ("Forward: W", "Fire / Use: Mouse 1", "Console: `",
+/// "Back: Unbound", or "Forward: Press a key..." while that row is capturing).
 pub fn menu_row_label(kind: u8, i: u64, v: OptionsView) -> str {
     let l = menu_label(kind, i)
     if kind == MENU_OPTIONS {
@@ -253,6 +281,13 @@ pub fn menu_row_label(kind: u8, i: u64, v: OptionsView) -> str {
         if ev.len() > 0 {
             l.push(": ")
             l.push(ev)
+        }
+    } else if kind == MENU_CONTROLS && i < BIND_COUNT {
+        l.push(": ")
+        if v.cap == i.to_i64() {
+            l.push("Press a key...")
+        } else {
+            l.push(binding_label(v.binds, i))
         }
     }
     l
@@ -268,6 +303,8 @@ pub fn menu_subtitle(kind: u8) -> str {
         "Options"
     } else if kind == MENU_ENHANCED {
         "Enhanced"
+    } else if kind == MENU_CONTROLS {
+        "Controls"
     } else {
         "Select Skill"
     }
@@ -348,6 +385,16 @@ pub const ENH_ITEM_SCALE: f32 = 2.5
 pub const ENH_ITEM_STEP: f32 = 30.0
 pub const ENH_ITEMS_Y0F: f32 = 0.30
 
+/// Controls page layout: 19 rows (17 actions + Reset Defaults + Back) at scale
+/// 2.0 (16 px glyphs) with a 24 px pitch starting at 28% of the drawable
+/// height, below the title (sh*0.16 .. sh*0.16+64). At 768 px: title/subtitle
+/// end 186.9, rows 215.0..663.0, hint 688; at 1080 px: title/subtitle end
+/// 236.8, rows 302.4..750.4, hint 1000 — no overlap. The hit slots tile
+/// exactly (slot = row top - 8 .. row top + 16 = pitch).
+pub const CTRL_ITEM_SCALE: f32 = 2.0
+pub const CTRL_ITEM_STEP: f32 = 24.0
+pub const CTRL_ITEMS_Y0F: f32 = 0.28
+
 /// Top pixel of menu row 0 (generic layout).
 pub fn menu_items_y0(sh: f32) -> f32 {
     sh * MENU_ITEMS_Y0F
@@ -357,6 +404,8 @@ pub fn menu_items_y0(sh: f32) -> f32 {
 pub fn menu_row_scale(kind: u8) -> f32 {
     if kind == MENU_ENHANCED {
         ENH_ITEM_SCALE
+    } else if kind == MENU_CONTROLS {
+        CTRL_ITEM_SCALE
     } else {
         MENU_ITEM_SCALE
     }
@@ -366,6 +415,8 @@ pub fn menu_row_scale(kind: u8) -> f32 {
 pub fn menu_row_step(kind: u8) -> f32 {
     if kind == MENU_ENHANCED {
         ENH_ITEM_STEP
+    } else if kind == MENU_CONTROLS {
+        CTRL_ITEM_STEP
     } else {
         MENU_ITEM_STEP
     }
@@ -375,6 +426,8 @@ pub fn menu_row_step(kind: u8) -> f32 {
 pub fn menu_row_y0(kind: u8, sh: f32) -> f32 {
     if kind == MENU_ENHANCED {
         sh * ENH_ITEMS_Y0F
+    } else if kind == MENU_CONTROLS {
+        sh * CTRL_ITEMS_Y0F
     } else {
         menu_items_y0(sh)
     }
@@ -494,6 +547,12 @@ pub fn draw_menu(font_tex: u32, kind: u8, selected: u64, screen_w: i32, screen_h
             append_text_centered(mut mesh, "Up/Down select   Left/Right adjust   Esc back", cx, sh - 80.0, hint_scale, sw, sh)
         } else if kind == MENU_ENHANCED {
             append_text_centered(mut mesh, "Up/Down select   Left/Right/Enter/click toggle   Esc back", cx, sh - 80.0, hint_scale, sw, sh)
+        } else if kind == MENU_CONTROLS {
+            if ov.cap >= 0 {
+                append_text_centered(mut mesh, "Press a key...   Esc cancel   Backspace/Delete unbind", cx, sh - 80.0, hint_scale, sw, sh)
+            } else {
+                append_text_centered(mut mesh, "Up/Down select   Enter/click rebind   Esc back", cx, sh - 80.0, hint_scale, sw, sh)
+            }
         } else {
             append_text_centered(mut mesh, "Esc back   Up/Down select   Enter start", cx, sh - 80.0, hint_scale, sw, sh)
         }
@@ -503,7 +562,7 @@ pub fn draw_menu(font_tex: u32, kind: u8, selected: u64, screen_w: i32, screen_h
 }
 
 test "menu_math" {
-    assert menu_count(MENU_PAUSE) == 8 && menu_count(MENU_MAIN) == 4 && menu_count(MENU_OPTIONS) == 7 && menu_count(MENU_ENHANCED) == 10 && menu_count(MENU_SKILL) == 4
+    assert menu_count(MENU_PAUSE) == 8 && menu_count(MENU_MAIN) == 4 && menu_count(MENU_OPTIONS) == 8 && menu_count(MENU_ENHANCED) == 10 && menu_count(MENU_CONTROLS) == 19 && menu_count(MENU_SKILL) == 4
     assert menu_label(MENU_PAUSE, 0).eq("Resume") && menu_label(MENU_PAUSE, 1).eq("Save Game") && menu_label(MENU_PAUSE, 2).eq("Load Game")
     assert menu_label(MENU_PAUSE, 3).eq("Restart Map") && menu_label(MENU_PAUSE, 4).eq("Options") && menu_label(MENU_PAUSE, 5).eq("Fullscreen")
     assert menu_label(MENU_PAUSE, 6).eq("Main Menu") && menu_label(MENU_PAUSE, 7).eq("Quit")
@@ -511,8 +570,16 @@ test "menu_math" {
     assert menu_label(MENU_MAIN, 3).eq("Quit")
     assert menu_label(MENU_OPTIONS, 0).eq("Mouse Sensitivity") && menu_label(MENU_OPTIONS, 1).eq("Invert Mouse Y")
     assert menu_label(MENU_OPTIONS, 2).eq("Display Mode") && menu_label(MENU_OPTIONS, 3).eq("Resolution")
-    assert menu_label(MENU_OPTIONS, 4).eq("VSync") && menu_label(MENU_OPTIONS, 5).eq("Enhanced") && menu_label(MENU_OPTIONS, 6).eq("Back")
-    assert menu_label(MENU_OPTIONS, 7).eq("")
+    assert menu_label(MENU_OPTIONS, 4).eq("VSync") && menu_label(MENU_OPTIONS, 5).eq("Enhanced") && menu_label(MENU_OPTIONS, 6).eq("Controls")
+    assert menu_label(MENU_OPTIONS, 7).eq("Back") && menu_label(MENU_OPTIONS, 8).eq("")
+    // Controls page labels, in order (17 actions + Reset Defaults + Back).
+    assert menu_label(MENU_CONTROLS, 0).eq("Forward") && menu_label(MENU_CONTROLS, 1).eq("Back")
+    assert menu_label(MENU_CONTROLS, 2).eq("Move Left") && menu_label(MENU_CONTROLS, 3).eq("Move Right")
+    assert menu_label(MENU_CONTROLS, 4).eq("Run") && menu_label(MENU_CONTROLS, 5).eq("Jump")
+    assert menu_label(MENU_CONTROLS, 6).eq("Fire / Use") && menu_label(MENU_CONTROLS, 7).eq("Automap")
+    assert menu_label(MENU_CONTROLS, 8).eq("Console") && menu_label(MENU_CONTROLS, 9).eq("Weapon 1")
+    assert menu_label(MENU_CONTROLS, 16).eq("Weapon 8") && menu_label(MENU_CONTROLS, 17).eq("Reset Defaults")
+    assert menu_label(MENU_CONTROLS, 18).eq("Back") && menu_label(MENU_CONTROLS, 19).eq("")
     // Enhanced page labels, in order (0..8 toggles + Back).
     assert menu_label(MENU_ENHANCED, 0).eq("Shader Liquids") && menu_label(MENU_ENHANCED, 1).eq("Per-Pixel Models")
     assert menu_label(MENU_ENHANCED, 2).eq("Ambient Occlusion") && menu_label(MENU_ENHANCED, 3).eq("Dlight Shadows")
@@ -521,7 +588,7 @@ test "menu_math" {
     assert menu_label(MENU_ENHANCED, 8).eq("Automap") && menu_label(MENU_ENHANCED, 9).eq("Back")
     assert menu_label(MENU_ENHANCED, 10).eq("")
     assert menu_label(MENU_SKILL, 0).eq("Easy") && menu_label(MENU_SKILL, 3).eq("Nightmare")
-    assert menu_subtitle(MENU_SKILL).eq("Select Skill") && menu_subtitle(MENU_OPTIONS).eq("Options") && menu_subtitle(MENU_ENHANCED).eq("Enhanced")
+    assert menu_subtitle(MENU_SKILL).eq("Select Skill") && menu_subtitle(MENU_OPTIONS).eq("Options") && menu_subtitle(MENU_ENHANCED).eq("Enhanced") && menu_subtitle(MENU_CONTROLS).eq("Controls")
     assert options_value(0, OptionsView { sens: 1.0, invert: false, mode: .Windowed, width: 1024, height: 768, vsync: true }).eq("1.00")
     assert options_value(1, OptionsView { sens: 1.0, invert: true, mode: .Windowed, width: 1024, height: 768, vsync: true }).eq("On") && options_value(1, OptionsView { sens: 1.0, invert: false, mode: .Windowed, width: 1024, height: 768, vsync: true }).eq("Off")
     assert options_value(2, OptionsView { sens: 1.0, invert: true, mode: .Borderless, width: 1024, height: 768, vsync: true }).eq("Borderless")
@@ -530,6 +597,7 @@ test "menu_math" {
     assert options_value(4, OptionsView { sens: 1.0, invert: true, mode: .Windowed, width: 1024, height: 768, vsync: true }).eq("On") && options_value(4, OptionsView { sens: 1.0, invert: true, mode: .Windowed, width: 1024, height: 768, vsync: false }).eq("Off")
     assert options_value(5, OptionsView { sens: 1.0, invert: true, mode: .Windowed, width: 1024, height: 768, vsync: true }).eq("")
     assert options_value(6, OptionsView { sens: 1.0, invert: true, mode: .Windowed, width: 1024, height: 768, vsync: true }).eq("")
+    assert options_value(7, OptionsView { sens: 1.0, invert: true, mode: .Windowed, width: 1024, height: 768, vsync: true }).eq("")
     // Enhanced values: On/Off booleans, aniso label, Back empty.
     let e0 = EnhancedView {}
     assert enhanced_value(0, e0).eq("On") && enhanced_value(1, e0).eq("On") && enhanced_value(2, e0).eq("On")
@@ -547,7 +615,32 @@ test "menu_math" {
     assert menu_row_label(MENU_OPTIONS, 4, OptionsView { sens: 0.5, invert: true, mode: .Windowed, width: 1024, height: 768, vsync: true }).eq("VSync: On")
     assert menu_row_label(MENU_OPTIONS, 4, OptionsView { sens: 0.5, invert: true, mode: .Windowed, width: 1024, height: 768, vsync: false }).eq("VSync: Off")
     assert menu_row_label(MENU_OPTIONS, 5, OptionsView { sens: 0.5, invert: true, mode: .Windowed, width: 1024, height: 768, vsync: true }).eq("Enhanced")
-    assert menu_row_label(MENU_OPTIONS, 6, OptionsView { sens: 0.5, invert: true, mode: .Windowed, width: 1024, height: 768, vsync: true }).eq("Back")
+    assert menu_row_label(MENU_OPTIONS, 6, OptionsView { sens: 0.5, invert: true, mode: .Windowed, width: 1024, height: 768, vsync: true }).eq("Controls")
+    assert menu_row_label(MENU_OPTIONS, 7, OptionsView { sens: 0.5, invert: true, mode: .Windowed, width: 1024, height: 768, vsync: true }).eq("Back")
+    // Controls row labels: action + live binding ("Unbound" when unbound; the
+    // capturing row shows "Press a key..."); Reset Defaults / Back plain.
+    let cov = OptionsView {}
+    assert menu_row_label(MENU_CONTROLS, 0, cov).eq("Forward: W")
+    assert menu_row_label(MENU_CONTROLS, 1, cov).eq("Back: S")
+    assert menu_row_label(MENU_CONTROLS, 2, cov).eq("Move Left: A")
+    assert menu_row_label(MENU_CONTROLS, 3, cov).eq("Move Right: D")
+    assert menu_row_label(MENU_CONTROLS, 4, cov).eq("Run: Shift")
+    assert menu_row_label(MENU_CONTROLS, 5, cov).eq("Jump: Space")
+    assert menu_row_label(MENU_CONTROLS, 6, cov).eq("Fire / Use: Mouse 1")
+    assert menu_row_label(MENU_CONTROLS, 7, cov).eq("Automap: Tab")
+    assert menu_row_label(MENU_CONTROLS, 8, cov).eq("Console: `")
+    assert menu_row_label(MENU_CONTROLS, 9, cov).eq("Weapon 1: 1")
+    assert menu_row_label(MENU_CONTROLS, 16, cov).eq("Weapon 8: 8")
+    assert menu_row_label(MENU_CONTROLS, 17, cov).eq("Reset Defaults")
+    assert menu_row_label(MENU_CONTROLS, 18, cov).eq("Back")
+    assert menu_row_label(MENU_CONTROLS, 19, cov).eq("")
+    let cb = OptionsView { binds: bind_action(default_bindings(), ACTION_FORWARD, code_of_sc(82)).0 }
+    assert menu_row_label(MENU_CONTROLS, 0, cb).eq("Forward: Up")
+    let cb2 = OptionsView { binds: unbind_action(default_bindings(), ACTION_BACK) }
+    assert menu_row_label(MENU_CONTROLS, 1, cb2).eq("Back: Unbound")
+    let cb3 = OptionsView { binds: bind_action(default_bindings(), ACTION_FIREUSE, KEY_MOUSE2).0, cap: 6 }
+    assert menu_row_label(MENU_CONTROLS, 6, cb3).eq("Fire / Use: Press a key...")
+    assert menu_row_label(MENU_CONTROLS, 7, cb3).eq("Automap: Tab")
     // Enhanced row labels with live values.
     let eov = OptionsView { enh: EnhancedView { ao: false, aniso: 2 } }
     assert menu_row_label(MENU_ENHANCED, 0, eov).eq("Shader Liquids: On")
@@ -584,9 +677,10 @@ test "menu_math" {
     assert menu_hit_item(MENU_OPTIONS, sw, sh, 512.0, y0 + 4.0 * 42.0 + 10.0) is .Some(4)
     assert menu_hit_item(MENU_OPTIONS, sw, sh, 512.0, y0 + 5.0 * 42.0 + 10.0) is .Some(5)
     assert menu_hit_item(MENU_OPTIONS, sw, sh, 512.0, y0 + 6.0 * 42.0 + 10.0) is .Some(6)
-    assert menu_hit_item(MENU_OPTIONS, sw, sh, 512.0, y0 + 7.0 * 42.0 + 10.0).is_none()
-    // 7 options rows at 42 px fit above the hint line (sh - 80).
-    let last_bottom = y0 + 6.0 * 42.0 + 24.0
+    assert menu_hit_item(MENU_OPTIONS, sw, sh, 512.0, y0 + 7.0 * 42.0 + 10.0) is .Some(7)
+    assert menu_hit_item(MENU_OPTIONS, sw, sh, 512.0, y0 + 8.0 * 42.0 + 10.0).is_none()
+    // 8 options rows at 42 px fit above the hint line (sh - 80).
+    let last_bottom = y0 + 7.0 * 42.0 + 24.0
     assert last_bottom < sh - 80.0
     // Enhanced page layout at 1024x768 and 1920x1080: 10 rows stay above the
     // hint line (sh - 80) and hit-testing uses the same page-specific y0/step.
@@ -607,9 +701,29 @@ test "menu_math" {
         assert menu_hit_item(MENU_ENHANCED, esw, esh, esw * 0.5, ey0 + 10.0 * estep + 10.0).is_none()
         // Hit band uses the same width rule; far left misses.
         assert menu_hit_item(MENU_ENHANCED, esw, esh, 20.0, ey0 + 10.0).is_none()
-        // Options (7 rows) still fit above the hint line at both sizes.
-        let ob = menu_row_y0(MENU_OPTIONS, esh) + 6.0 * menu_row_step(MENU_OPTIONS) + menu_row_scale(MENU_OPTIONS) * 8.0
+        // Options (8 rows) still fit above the hint line at both sizes.
+        let ob = menu_row_y0(MENU_OPTIONS, esh) + 7.0 * menu_row_step(MENU_OPTIONS) + menu_row_scale(MENU_OPTIONS) * 8.0
         assert ob < esh - 80.0
+        // Controls page (19 rows) has its own compact layout at both sizes:
+        // title + subtitle above row 0, all rows above the hint line, and the
+        // same y0/pitch/scale drives the hit-testing.
+        let cy0 = menu_row_y0(MENU_CONTROLS, esh)
+        let cstep = menu_row_step(MENU_CONTROLS)
+        let cscale = menu_row_scale(MENU_CONTROLS)
+        assert cy0 == esh * CTRL_ITEMS_Y0F && cstep == 24.0 && cscale == 2.0
+        let sub_bottom = esh * 0.16 + 4.0 * 8.0 + 16.0 + 2.0 * 8.0
+        assert sub_bottom < cy0
+        let clast = cy0 + 18.0 * cstep + cscale * 8.0
+        assert clast < esh - 80.0
+        // No row overlap: each row's glyph box ends before the next row starts.
+        assert cscale * 8.0 < cstep
+        for i in 0..19u64 {
+            let hit = menu_hit_item(MENU_CONTROLS, esw, esh, esw * 0.5, cy0 + i.to_f32() * cstep + 8.0)
+            assert hit is .Some(v) && v == i
+        }
+        assert menu_hit_item(MENU_CONTROLS, esw, esh, esw * 0.5, cy0 + 19.0 * cstep + 8.0).is_none()
+        assert menu_hit_item(MENU_CONTROLS, esw, esh, esw * 0.5, cy0 - 20.0).is_none()
+        assert menu_hit_item(MENU_CONTROLS, esw, esh, 20.0, cy0 + 8.0).is_none()
     }
     // Left/right half for the sensitivity/display-mode/resolution rows.
     assert menu_click_left(200.0, sw) && !menu_click_left(800.0, sw) && !menu_click_left(512.0, sw)

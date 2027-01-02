@@ -1,0 +1,1382 @@
+// Copyright (C) 1996-1997 Id Software, Inc.
+//
+// This program is free software; you can redistribute it and/or
+// modify it under the terms of the GNU General Public License
+// as published by the Free Software Foundation; either version 2
+// of the License, or (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+//
+// See the GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program; if not, write to the Free Software
+// Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
+//
+// R21 key bindings: 17 action-based bindings replacing the hardcoded play
+// input layout. Keys are SDL scancodes (layout-independent, as before); mouse
+// buttons 1..3 (Left/Right/Middle) can also be bound. A binding is a u16 code:
+//   0                 -> unbound (action does nothing)
+//   1..=512           -> keyboard scancode sc = code - 1
+//   601..=603         -> mouse button 1..3
+// The canonical token table round-trips through bloodquake.cfg
+// (`bind_<action>=<token>`, one line per action).
+//
+// System keys stay FIXED and are never rebindable (capture ignores them, the
+// console `bind` command rejects them): Esc (pause/resume/cancel), F3 (debug
+// overlay), F5 (save), F9 (load), F11 / Alt+Enter (fullscreen), F12 /
+// PrintScreen (screenshot), Backspace/Delete (unbind in capture). Menu
+// navigation (arrows, Enter, mouse clicks) and console typing stay hardcoded
+// too; binding an arrow/Enter to a gameplay action only affects gameplay.
+
+namespace bqengine
+
+/// Number of rebindable actions (Controls page rows 0..16).
+pub const BIND_COUNT: u64 = 17
+pub const ACTION_FORWARD: u64 = 0
+pub const ACTION_BACK: u64 = 1
+pub const ACTION_LEFT: u64 = 2
+pub const ACTION_RIGHT: u64 = 3
+pub const ACTION_RUN: u64 = 4
+pub const ACTION_JUMP: u64 = 5
+/// Fire / Use (attack button; Mouse 1 by default).
+pub const ACTION_FIREUSE: u64 = 6
+pub const ACTION_AUTOMAP: u64 = 7
+pub const ACTION_CONSOLE: u64 = 8
+pub const ACTION_WEAPON1: u64 = 9
+pub const ACTION_WEAPON8: u64 = 16
+
+/// Controls page trailing rows (after the 17 actions).
+pub const CTRL_ROW_RESET: u64 = 17
+pub const CTRL_ROW_BACK: u64 = 18
+pub const CTRL_ROW_COUNT: u64 = 19
+
+/// Binding code encoding (u16).
+pub const KEY_NONE: u16 = 0
+pub const KEY_MOUSE_BASE: u16 = 600
+pub const KEY_MOUSE1: u16 = 601
+pub const KEY_MOUSE2: u16 = 602
+pub const KEY_MOUSE3: u16 = 603
+/// Largest keyboard code (SDL scancode 511 = code 512).
+pub const KEY_SC_MAX: u16 = 512
+
+/// Default bindings, identical to the pre-R21 hardcoded layout: W/S/A/D, LShift
+/// run, Space jump, Mouse 1 fire/use, Tab automap, grave console, digits 1..8
+/// weapons. Encoded with the code scheme above.
+pub const DEFAULT_KEYS: [u16; 17] = [
+    27, 23, 5, 8, 226, 45, 601, 44, 54, 31, 32, 33, 34, 35, 36, 37, 38,
+]
+
+/// One binding per action (index = ACTION_*). 17 x u16 = 34 bytes -> Copy.
+@derive(Copy) pub struct Bindings {
+    pub keys: [u16; 17] = DEFAULT_KEYS
+}
+
+/// Fresh bindings with every action at its default key.
+pub fn default_bindings() -> Bindings {
+    Bindings {}
+}
+
+/// Encode an SDL scancode as a binding code (0 for scancode 0 / > 511).
+pub fn code_of_sc(sc: u32) -> u16 {
+    if sc == 0 || sc > 511 {
+        0
+    } else {
+        (sc + 1).to_u16()
+    }
+}
+
+/// Decode a keyboard binding code back to its SDL scancode (0 for none/mouse).
+pub fn sc_of_code(code: u16) -> u32 {
+    if code >= 1 && code <= KEY_SC_MAX {
+        (code - 1).to_u32()
+    } else {
+        0
+    }
+}
+
+/// Binding code of an SDL mouse button number (`btn`: 1 = left, 2 = middle,
+/// 3 = right; 0 for anything else). Mouse 1 = left, Mouse 2 = right,
+/// Mouse 3 = middle — the Left/Right/Middle naming, so SDL button 3 (right,
+/// XTest button 3) is "Mouse 2".
+pub fn code_of_mouse(btn: u8) -> u16 {
+    if btn == 1 {
+        KEY_MOUSE1
+    } else if btn == 3 {
+        KEY_MOUSE2
+    } else if btn == 2 {
+        KEY_MOUSE3
+    } else {
+        0
+    }
+}
+
+/// SDL mouse button number of a mouse binding code (1 left, 3 right, 2
+/// middle), 0 for keyboard/unbound.
+pub fn mouse_of_code(code: u16) -> u8 {
+    if code == KEY_MOUSE1 {
+        1
+    } else if code == KEY_MOUSE2 {
+        3
+    } else if code == KEY_MOUSE3 {
+        2
+    } else {
+        0
+    }
+}
+
+pub fn is_mouse_code(code: u16) -> bool {
+    code >= KEY_MOUSE1 && code <= KEY_MOUSE3
+}
+
+/// Action index currently bound to `code`, or -1 (unbound code / no match).
+pub fn action_for_code(b: Bindings, code: u16) -> i64 {
+    if code == 0 {
+        return -1
+    }
+    let found: i64 = -1
+    for a in 0..BIND_COUNT {
+        if b.keys[a] == code {
+            found = a.to_i64()
+        }
+    }
+    found
+}
+
+/// Action index bound to SDL scancode `sc`, or -1.
+pub fn action_for_sc(b: Bindings, sc: u32) -> i64 {
+    action_for_code(b, code_of_sc(sc))
+}
+
+/// Action index bound to mouse button `btn`, or -1.
+pub fn action_for_mouse(b: Bindings, btn: u8) -> i64 {
+    action_for_code(b, code_of_mouse(btn))
+}
+
+/// Bind `code` to `action` (code 0 = unbind). If another action already holds
+/// `code`, the two actions SWAP bindings (the other action receives `action`'s
+/// old binding, which may be unbound), so no two actions ever share a key.
+/// Returns (new bindings, swapped action index or -1).
+pub fn bind_action(b: Bindings, action: u64, code: u16) -> (Bindings, i64) {
+    if action >= BIND_COUNT {
+        return (b, -1)
+    }
+    let other: i64 = action_for_code(b, code)
+    let k = b.keys
+    if code == 0 {
+        k[action] = 0
+        return (Bindings { keys: k }, -1)
+    }
+    if other == action.to_i64() {
+        return (b, -1)
+    }
+    let old = k[action]
+    k[action] = code
+    if other >= 0 {
+        k[other.to_u64()] = old
+    }
+    (Bindings { keys: k }, other)
+}
+
+/// Unbind `action` (its key does nothing); out-of-range actions unchanged.
+pub fn unbind_action(b: Bindings, action: u64) -> Bindings {
+    let k = b.keys
+    if action < BIND_COUNT {
+        k[action] = 0
+    }
+    Bindings { keys: k }
+}
+
+/// Canonical cfg/console token of a binding code: "none" when unbound, "W",
+/// "1", "F1", "Up", "Space", "LShift", "Mouse1", ..., "Key 300" for any other
+/// scancode. Round-trips through `parse_key_token`.
+pub fn key_token(code: u16) -> str {
+    if code == 0 {
+        return "none"
+    }
+    if is_mouse_code(code) {
+        if code == KEY_MOUSE1 {
+            return "Mouse1"
+        } else if code == KEY_MOUSE2 {
+            return "Mouse2"
+        } else {
+            return "Mouse3"
+        }
+    }
+    let sc = sc_of_code(code)
+    if sc == 0 {
+        return "none"
+    }
+    if sc >= 4 && sc <= 29 {
+        let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        let i = (sc - 4).to_u64()
+        return letters[i..i + 1].clone()
+    }
+    if sc >= 30 && sc <= 39 {
+        let digits = "1234567890"
+        let i = (sc - 30).to_u64()
+        return digits[i..i + 1].clone()
+    }
+    if sc >= 58 && sc <= 69 {
+        let t = "F"
+        t.push(std.text.show((sc - 57).to_u64()))
+        return t
+    }
+    if sc >= 104 && sc <= 115 {
+        let t = "F"
+        t.push(std.text.show((sc - 104 + 13).to_u64()))
+        return t
+    }
+    if sc == 40 {
+        "Enter"
+    } else if sc == 41 {
+        "Esc"
+    } else if sc == 42 {
+        "Backspace"
+    } else if sc == 43 {
+        "Tab"
+    } else if sc == 44 {
+        "Space"
+    } else if sc == 45 {
+        "Minus"
+    } else if sc == 46 {
+        "Equals"
+    } else if sc == 47 {
+        "LBracket"
+    } else if sc == 48 {
+        "RBracket"
+    } else if sc == 49 {
+        "Backslash"
+    } else if sc == 51 {
+        "Semicolon"
+    } else if sc == 52 {
+        "Apostrophe"
+    } else if sc == 53 {
+        "Grave"
+    } else if sc == 54 {
+        "Comma"
+    } else if sc == 55 {
+        "Period"
+    } else if sc == 56 {
+        "Slash"
+    } else if sc == 57 {
+        "CapsLock"
+    } else if sc == 70 {
+        "PrintScreen"
+    } else if sc == 71 {
+        "ScrollLock"
+    } else if sc == 72 {
+        "Pause"
+    } else if sc == 73 {
+        "Insert"
+    } else if sc == 74 {
+        "Home"
+    } else if sc == 75 {
+        "PageUp"
+    } else if sc == 76 {
+        "Delete"
+    } else if sc == 77 {
+        "End"
+    } else if sc == 78 {
+        "PageDown"
+    } else if sc == 79 {
+        "Right"
+    } else if sc == 80 {
+        "Left"
+    } else if sc == 81 {
+        "Down"
+    } else if sc == 82 {
+        "Up"
+    } else if sc == 83 {
+        "NumLock"
+    } else if sc == 84 {
+        "KPDivide"
+    } else if sc == 85 {
+        "KPMultiply"
+    } else if sc == 86 {
+        "KPMinus"
+    } else if sc == 87 {
+        "KPPlus"
+    } else if sc == 88 {
+        "KPEnter"
+    } else if sc >= 89 && sc <= 97 {
+        let t = "KP"
+        t.push(std.text.show((sc - 89 + 1).to_u64()))
+        t
+    } else if sc == 98 {
+        "KP0"
+    } else if sc == 99 {
+        "KPPeriod"
+    } else if sc == 103 {
+        "KPEquals"
+    } else if sc == 224 {
+        "LCtrl"
+    } else if sc == 225 {
+        "LShift"
+    } else if sc == 226 {
+        "LAlt"
+    } else if sc == 228 {
+        "RCtrl"
+    } else if sc == 229 {
+        "RShift"
+    } else if sc == 230 {
+        "RAlt"
+    } else {
+        let t = "Key "
+        t.push(std.text.show(sc.to_u64()))
+        t
+    }
+}
+
+/// Display label of a binding code for the Controls page, logs and console:
+/// "Unbound", "W", "Fire"-style keys show as the key itself ("`" for grave,
+/// "-", "=", ...), "Mouse 1"/"Mouse 2"/"Mouse 3", "Shift"/"Ctrl"/"Alt",
+/// "KP Enter", and "Key <n>" for an unnamed scancode.
+pub fn key_label(code: u16) -> str {
+    if code == 0 {
+        return "Unbound"
+    }
+    if is_mouse_code(code) {
+        if code == KEY_MOUSE1 {
+            return "Mouse 1"
+        } else if code == KEY_MOUSE2 {
+            return "Mouse 2"
+        } else {
+            return "Mouse 3"
+        }
+    }
+    let sc = sc_of_code(code)
+    if (sc >= 4 && sc <= 29) || (sc >= 30 && sc <= 39) || (sc >= 58 && sc <= 69) || (sc >= 104 && sc <= 115) || (sc >= 89 && sc <= 98) || sc == 98 {
+        return key_token(code)
+    }
+    if sc == 45 {
+        "-"
+    } else if sc == 46 {
+        "="
+    } else if sc == 47 {
+        "["
+    } else if sc == 48 {
+        "]"
+    } else if sc == 49 {
+        "\\"
+    } else if sc == 51 {
+        ";"
+    } else if sc == 52 {
+        "'"
+    } else if sc == 53 {
+        "`"
+    } else if sc == 54 {
+        ","
+    } else if sc == 55 {
+        "."
+    } else if sc == 56 {
+        "/"
+    } else if sc == 57 {
+        "Caps Lock"
+    } else if sc == 84 {
+        "KP /"
+    } else if sc == 85 {
+        "KP *"
+    } else if sc == 86 {
+        "KP -"
+    } else if sc == 87 {
+        "KP +"
+    } else if sc == 88 {
+        "KP Enter"
+    } else if sc == 99 {
+        "KP ."
+    } else if sc == 103 {
+        "KP ="
+    } else if sc == 225 {
+        "Shift"
+    } else if sc == 229 {
+        "RShift"
+    } else if sc == 224 {
+        "Ctrl"
+    } else if sc == 228 {
+        "RCtrl"
+    } else if sc == 226 {
+        "Alt"
+    } else if sc == 230 {
+        "RAlt"
+    } else if sc == 70 {
+        "PrintScreen"
+    } else if sc == 71 {
+        "Scroll Lock"
+    } else if sc == 83 {
+        "NumLock"
+    } else {
+        key_token(code)
+    }
+}
+
+/// Lowercase a token and drop spaces/underscores (so "Mouse 1" -> "mouse1",
+/// "Caps Lock" -> "capslock", "Key 300" -> "key300"). '-' is kept: it is the
+/// Minus key's display label.
+priv fn norm_key_token(s: str) -> str {
+    let t = lower_ascii(s.trim())
+    let out: Vec<u8> = Vec.with_capacity(t.len())
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b != 32 && b != 95 {
+            out.push(b)
+        }
+    }
+    let r: Option<str> = try {
+        .Some(std.text.from_utf8(out)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    match r {
+        .Some(x) => x
+        .None => ""
+    }
+}
+
+/// Parse a key token by canonical name or display label: "W", "space",
+/// "Shift", "LShift", "Ctrl", "Alt", "Tab", "Enter", "KP Enter", "Esc",
+/// "Grave", "`", "Mouse 1", "mouse2", "m3", "lmb", "F1".."F24", "Key 300",
+/// "none"/"unbound". Case- and space-insensitive. Returns the binding code
+/// (.Some(0) for none) or .None for garbage.
+pub fn parse_key_token(s: str) -> Option<u16> {
+    let t = norm_key_token(s)
+    let n = t.len()
+    if n == 0 {
+        return .None
+    }
+    if t == "none" || t == "unbound" {
+        return .Some(0)
+    }
+    if n == 1 {
+        let b = t.byte(0)
+        if b >= 97 && b <= 122 {
+            return .Some(code_of_sc((b - 97 + 4).to_u32()))
+        }
+        if b >= 49 && b <= 57 {
+            return .Some(code_of_sc((b - 49 + 30).to_u32()))
+        }
+        if b == 48 {
+            return .Some(code_of_sc(39))
+        }
+    }
+    if t == "`" || t == "backtick" {
+        return .Some(code_of_sc(53))
+    }
+    if t == "-" {
+        return .Some(code_of_sc(45))
+    }
+    if t == "=" {
+        return .Some(code_of_sc(46))
+    }
+    if t == "[" {
+        return .Some(code_of_sc(47))
+    }
+    if t == "]" {
+        return .Some(code_of_sc(48))
+    }
+    if t == "\\" {
+        return .Some(code_of_sc(49))
+    }
+    if t == ";" {
+        return .Some(code_of_sc(51))
+    }
+    if t == "'" {
+        return .Some(code_of_sc(52))
+    }
+    if t == "," {
+        return .Some(code_of_sc(54))
+    }
+    if t == "." {
+        return .Some(code_of_sc(55))
+    }
+    if t == "/" {
+        return .Some(code_of_sc(56))
+    }
+    if t == "mouse1" || t == "m1" || t == "lmb" || t == "mouseleft" {
+        return .Some(KEY_MOUSE1)
+    }
+    if t == "mouse2" || t == "m2" || t == "mmb" || t == "mousemiddle" {
+        return .Some(KEY_MOUSE2)
+    }
+    if t == "mouse3" || t == "m3" || t == "rmb" || t == "mouseright" {
+        return .Some(KEY_MOUSE3)
+    }
+    if t == "enter" || t == "return" {
+        return .Some(code_of_sc(40))
+    }
+    if t == "esc" || t == "escape" {
+        return .Some(code_of_sc(41))
+    }
+    if t == "backspace" {
+        return .Some(code_of_sc(42))
+    }
+    if t == "tab" {
+        return .Some(code_of_sc(43))
+    }
+    if t == "space" || t == "spacebar" {
+        return .Some(code_of_sc(44))
+    }
+    if t == "minus" {
+        return .Some(code_of_sc(45))
+    }
+    if t == "equals" || t == "equal" {
+        return .Some(code_of_sc(46))
+    }
+    if t == "lbracket" || t == "leftbracket" {
+        return .Some(code_of_sc(47))
+    }
+    if t == "rbracket" || t == "rightbracket" {
+        return .Some(code_of_sc(48))
+    }
+    if t == "backslash" {
+        return .Some(code_of_sc(49))
+    }
+    if t == "semicolon" {
+        return .Some(code_of_sc(51))
+    }
+    if t == "apostrophe" || t == "quote" {
+        return .Some(code_of_sc(52))
+    }
+    if t == "grave" {
+        return .Some(code_of_sc(53))
+    }
+    if t == "comma" {
+        return .Some(code_of_sc(54))
+    }
+    if t == "period" || t == "dot" {
+        return .Some(code_of_sc(55))
+    }
+    if t == "slash" {
+        return .Some(code_of_sc(56))
+    }
+    if t == "capslock" || t == "caps" {
+        return .Some(code_of_sc(57))
+    }
+    if t == "printscreen" || t == "prtsc" {
+        return .Some(code_of_sc(70))
+    }
+    if t == "scrolllock" {
+        return .Some(code_of_sc(71))
+    }
+    if t == "pause" {
+        return .Some(code_of_sc(72))
+    }
+    if t == "insert" || t == "ins" {
+        return .Some(code_of_sc(73))
+    }
+    if t == "home" {
+        return .Some(code_of_sc(74))
+    }
+    if t == "pageup" || t == "pgup" {
+        return .Some(code_of_sc(75))
+    }
+    if t == "delete" || t == "del" {
+        return .Some(code_of_sc(76))
+    }
+    if t == "end" {
+        return .Some(code_of_sc(77))
+    }
+    if t == "pagedown" || t == "pgdn" {
+        return .Some(code_of_sc(78))
+    }
+    if t == "right" || t == "rightarrow" {
+        return .Some(code_of_sc(79))
+    }
+    if t == "left" || t == "leftarrow" {
+        return .Some(code_of_sc(80))
+    }
+    if t == "down" || t == "downarrow" {
+        return .Some(code_of_sc(81))
+    }
+    if t == "up" || t == "uparrow" {
+        return .Some(code_of_sc(82))
+    }
+    if t == "numlock" || t == "numlockclear" {
+        return .Some(code_of_sc(83))
+    }
+    if t == "kpdivide" || t == "kp/" {
+        return .Some(code_of_sc(84))
+    }
+    if t == "kpmultiply" || t == "kp*" {
+        return .Some(code_of_sc(85))
+    }
+    if t == "kpminus" || t == "kp-" {
+        return .Some(code_of_sc(86))
+    }
+    if t == "kpplus" || t == "kp+" {
+        return .Some(code_of_sc(87))
+    }
+    if t == "kpenter" {
+        return .Some(code_of_sc(88))
+    }
+    if t == "kpperiod" || t == "kp." {
+        return .Some(code_of_sc(99))
+    }
+    if t == "kpequals" || t == "kp=" {
+        return .Some(code_of_sc(103))
+    }
+    if t == "lctrl" || t == "ctrl" || t == "control" {
+        return .Some(code_of_sc(224))
+    }
+    if t == "lshift" || t == "shift" {
+        return .Some(code_of_sc(225))
+    }
+    if t == "lalt" || t == "alt" {
+        return .Some(code_of_sc(226))
+    }
+    if t == "rctrl" {
+        return .Some(code_of_sc(228))
+    }
+    if t == "rshift" {
+        return .Some(code_of_sc(229))
+    }
+    if t == "ralt" {
+        return .Some(code_of_sc(230))
+    }
+    if n >= 2 && t[0..1] == "f" {
+        let num = parse_token_u64(t[1..n])
+        if num >= 1 && num <= 12 {
+            return .Some(code_of_sc((57 + num).to_u32()))
+        }
+        if num >= 13 && num <= 24 {
+            return .Some(code_of_sc((104 + num - 13).to_u32()))
+        }
+        return .None
+    }
+    if n == 3 && t[0..2] == "kp" {
+        let b = t.byte(2)
+        if b >= 49 && b <= 57 {
+            return .Some(code_of_sc((b - 49 + 89).to_u32()))
+        }
+        if b == 48 {
+            return .Some(code_of_sc(98))
+        }
+        return .None
+    }
+    if n >= 4 && t[0..3] == "key" {
+        let num = parse_token_u64(t[3..n])
+        if num >= 1 && num <= 511 {
+            return .Some(code_of_sc(num.to_u32()))
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn parse_token_u64(s: str) -> u64 {
+    std.num.parse_u64(s) ?? 0
+}
+
+/// True for scancodes that are NEVER bindable from the Controls page or
+/// `bind`: Esc (pause/cancel), Backspace/Delete (unbind in capture), F3 debug
+/// overlay, F5 save, F9 load, F11 fullscreen, F12 / PrintScreen screenshot.
+pub fn scancode_reserved(sc: u32) -> bool {
+    sc == 41 || sc == 42 || sc == 76 || sc == 60 || sc == 62 || sc == 66 || sc == 68 || sc == 69 || sc == 70
+}
+
+/// True when a binding code can be assigned to an action (non-zero keyboard
+/// scancode that is not reserved, or mouse 1..3).
+pub fn code_bindable(code: u16) -> bool {
+    if code == 0 {
+        return false
+    }
+    if is_mouse_code(code) {
+        return true
+    }
+    let sc = sc_of_code(code)
+    sc != 0 && !scancode_reserved(sc)
+}
+
+/// Lowercase an action name and drop spaces/underscores/hyphens/slashes
+/// ("Move Left" -> "moveleft", "fire/use" -> "fireuse").
+priv fn norm_action(s: str) -> str {
+    let t = lower_ascii(s.trim())
+    let out: Vec<u8> = Vec.with_capacity(t.len())
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b != 32 && b != 95 && b != 45 && b != 47 {
+            out.push(b)
+        }
+    }
+    let r: Option<str> = try {
+        .Some(std.text.from_utf8(out)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    match r {
+        .Some(x) => x
+        .None => ""
+    }
+}
+
+/// Parse an action name (case-insensitive, tolerant): forward, back, left,
+/// right, run, jump, fire/use/fireuse, automap, console, weapon1..weapon8.
+pub fn parse_action_name(s: str) -> Option<u64> {
+    let t = norm_action(s)
+    if t == "forward" || t == "fwd" {
+        .Some(ACTION_FORWARD)
+    } else if t == "back" || t == "backward" || t == "backwards" {
+        .Some(ACTION_BACK)
+    } else if t == "left" || t == "moveleft" || t == "strafeleft" {
+        .Some(ACTION_LEFT)
+    } else if t == "right" || t == "moveright" || t == "straferight" {
+        .Some(ACTION_RIGHT)
+    } else if t == "run" || t == "sprint" {
+        .Some(ACTION_RUN)
+    } else if t == "jump" {
+        .Some(ACTION_JUMP)
+    } else if t == "fire" || t == "use" || t == "fireuse" || t == "attack" {
+        .Some(ACTION_FIREUSE)
+    } else if t == "automap" || t == "map" {
+        .Some(ACTION_AUTOMAP)
+    } else if t == "console" {
+        .Some(ACTION_CONSOLE)
+    } else {
+        let n = t.len()
+        if n >= 7 && t[0..6] == "weapon" {
+            match weapon_index(t[6..n]) {
+                .Some(w) => .Some(ACTION_WEAPON1 + w),
+                .None => .None,
+            }
+        } else if n == 2 && t[0..1] == "w" {
+            match weapon_index(t[1..2]) {
+                .Some(w) => .Some(ACTION_WEAPON1 + w),
+                .None => .None,
+            }
+        } else {
+            .None
+        }
+    }
+}
+
+/// "1".."8" -> 0..7 (weapon slot offset); anything else -> .None.
+priv fn weapon_index(s: str) -> Option<u64> {
+    if s.len() != 1 {
+        return .None
+    }
+    let b = s.byte(0)
+    if b >= 49 && b <= 56 {
+        .Some((b - 49).to_u64())
+    } else {
+        .None
+    }
+}
+
+/// Lowercase cfg/console name of an action: "forward", ..., "fire", "console",
+/// "weapon1".."weapon8".
+pub fn action_name(a: u64) -> str {
+    if a == ACTION_FORWARD {
+        "forward"
+    } else if a == ACTION_BACK {
+        "back"
+    } else if a == ACTION_LEFT {
+        "left"
+    } else if a == ACTION_RIGHT {
+        "right"
+    } else if a == ACTION_RUN {
+        "run"
+    } else if a == ACTION_JUMP {
+        "jump"
+    } else if a == ACTION_FIREUSE {
+        "fire"
+    } else if a == ACTION_AUTOMAP {
+        "automap"
+    } else if a == ACTION_CONSOLE {
+        "console"
+    } else if a >= ACTION_WEAPON1 && a <= ACTION_WEAPON8 {
+        let t = "weapon"
+        t.push(std.text.show(a - ACTION_WEAPON1 + 1))
+        t
+    } else {
+        ""
+    }
+}
+
+/// Controls menu label of an action: "Forward", "Back", "Move Left",
+/// "Move Right", "Run", "Jump", "Fire / Use", "Automap", "Console",
+/// "Weapon 1".."Weapon 8".
+pub fn action_label(a: u64) -> str {
+    if a == ACTION_FORWARD {
+        "Forward"
+    } else if a == ACTION_BACK {
+        "Back"
+    } else if a == ACTION_LEFT {
+        "Move Left"
+    } else if a == ACTION_RIGHT {
+        "Move Right"
+    } else if a == ACTION_RUN {
+        "Run"
+    } else if a == ACTION_JUMP {
+        "Jump"
+    } else if a == ACTION_FIREUSE {
+        "Fire / Use"
+    } else if a == ACTION_AUTOMAP {
+        "Automap"
+    } else if a == ACTION_CONSOLE {
+        "Console"
+    } else if a >= ACTION_WEAPON1 && a <= ACTION_WEAPON8 {
+        let t = "Weapon "
+        t.push(std.text.show(a - ACTION_WEAPON1 + 1))
+        t
+    } else {
+        ""
+    }
+}
+
+/// cfg key of an action: "bind_forward", ..., "bind_weapon8".
+pub fn bind_cfg_key(a: u64) -> str {
+    let t = "bind_"
+    t.push(action_name(a))
+    t
+}
+
+/// Display label of the key currently bound to `action` ("W", "Mouse 1",
+/// "Unbound", ...).
+pub fn binding_label(b: Bindings, action: u64) -> str {
+    if action < BIND_COUNT {
+        key_label(b.keys[action])
+    } else {
+        ""
+    }
+}
+
+/// `bloodquake.cfg` bind lines: `bind_<action>=<token>` one per action, in
+/// action order.
+pub fn bindings_cfg_text(b: Bindings) -> str {
+    let t = ""
+    for a in 0..BIND_COUNT {
+        t.push("bind_")
+        t.push(action_name(a))
+        t.push("=")
+        t.push(key_token(b.keys[a]))
+        t.push("\n")
+    }
+    t
+}
+
+/// Parse the `bind_<action>=<token>` lines out of bloodquake.cfg text. Every
+/// action starts at its default. Tolerant: unknown actions/keys are ignored,
+/// a garbage (or reserved) token resets that action to its default, a later
+/// duplicate line wins, and if two actions end up on the same key the
+/// lower-index action keeps it and the higher-index one falls back to its
+/// default (or unbound when that default is also taken). Old cfgs without
+/// bind lines give all defaults.
+pub fn parse_bindings(text: str) -> Bindings {
+    let d = default_bindings()
+    let k = d.keys
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let line = lines[i].trim()
+        if line.len() > 0 && line.byte(0) != 35u8 {
+            let eq = line.find("=") ?? line.len()
+            if eq < line.len() {
+                let key = line[0..eq].trim()
+                let val = line[eq + 1..].trim()
+                let lk = lower_ascii(key)
+                if lk.len() >= 6 && lk[0..5] == "bind_" {
+                    match parse_action_name(lk[5..lk.len()]) {
+                        .Some(a) => {
+                            match parse_key_token(val) {
+                                .Some(0) => {
+                                    k[a] = 0
+                                }
+                                .Some(code) => {
+                                    if code_bindable(code) {
+                                        k[a] = code
+                                    } else {
+                                        k[a] = DEFAULT_KEYS[a]
+                                    }
+                                }
+                                .None => {
+                                    k[a] = DEFAULT_KEYS[a]
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+        }
+    }
+    // No duplicate bindings survive the parse: lower action index keeps the
+    // key, a later action falls back to its default (if free) else unbound.
+    for a in 0..BIND_COUNT {
+        if k[a] != 0 {
+            let dup = for j in 0..a {
+                if k[j] == k[a] {
+                    break true
+                }
+            } else {
+                false
+            }
+            if dup {
+                let def = DEFAULT_KEYS[a]
+                let def_used = for j in 0..BIND_COUNT {
+                    if j != a && def != 0 && k[j] == def {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if def != 0 && !def_used {
+                    k[a] = def
+                } else {
+                    k[a] = 0
+                }
+            }
+        }
+    }
+    Bindings { keys: k }
+}
+
+/// One-line bindings summary for logs: "forward=W back=S left=A right=D
+/// run=LShift jump=Space fire=Mouse1 automap=Tab console=Grave weapon1=1 ...
+/// weapon8=8" (canonical tokens; "none" for unbound).
+pub fn bindings_line(b: Bindings) -> str {
+    let t = ""
+    for a in 0..BIND_COUNT {
+        if a > 0 {
+            t.push(" ")
+        }
+        t.push(action_name(a))
+        t.push("=")
+        t.push(key_token(b.keys[a]))
+    }
+    t
+}
+
+/// Load bindings from `bloodquake.cfg` (cwd); missing/unreadable file gives
+/// all defaults.
+pub fn load_bindings() -> Bindings needs { std.sys.Fs } {
+    let d = default_bindings()
+    if !(std.sys.Fs.exists(SETTINGS_PATH) ?? false) {
+        return d
+    }
+    let txt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(SETTINGS_PATH)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    match txt {
+        .Some(t) => parse_bindings(t)
+        .None => d
+    }
+}
+
+/// Write `bloodquake.cfg` = settings lines + bind lines (see `settings_text`
+/// and `bindings_cfg_text`). Returns false on a write error (never fails the
+/// caller).
+pub fn save_settings_binds(s: Settings, b: Bindings) -> bool needs { std.sys.Fs } {
+    let t = settings_text(s)
+    t.push(bindings_cfg_text(b))
+    let ok = try {
+        std.sys.write_text(SETTINGS_PATH, t)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    ok
+}
+
+/// Result of feeding one input event to the Controls rebind capture.
+@derive(Copy, Eq) pub enum CapAction { Ignore, Cancel, Unbind, Bind(u16) }
+
+/// Pure capture decision for one keydown while "Press a key..." is showing for
+/// an action row:
+///   - Esc keydown -> Cancel (no change)
+///   - Backspace / Delete keydown -> Unbind (action becomes Unbound)
+///   - any other keydown (non-repeat) -> Bind(scancode code)
+///   - key auto-repeat, reserved system keys (F3/F5/F9/F11/F12/PrintScreen),
+///     scancode 0/unknown -> Ignore (capture stays open, nothing changes).
+pub fn capture_key_event(sc: u32, repeat: bool) -> CapAction {
+    if repeat {
+        return .Ignore
+    }
+    if sc == 41 {
+        return .Cancel
+    }
+    if sc == 42 || sc == 76 {
+        return .Unbind
+    }
+    if sc == 0 || sc > 511 {
+        return .Ignore
+    }
+    if scancode_reserved(sc) {
+        return .Ignore
+    }
+    .Bind(code_of_sc(sc))
+}
+
+/// Pure capture decision for one mouse button press while "Press a key..." is
+/// showing: buttons 1..3 (Left/Middle/Right) bind Mouse 1/2/3; anything else
+/// (wheel buttons 4+, 0) is ignored and the capture stays open.
+pub fn capture_mouse_event(btn: u8) -> CapAction {
+    if btn >= 1 && btn <= 3 {
+        .Bind(code_of_mouse(btn))
+    } else {
+        .Ignore
+    }
+}
+
+/// ASCII character produced by a keydown for the console's first-TEXTINPUT
+/// swallow: 'a'..'z' for letters, '0'..'9' for digits, '`' for grave, 0 for
+/// anything else.
+pub fn scancode_char(sc: u32) -> u8 {
+    if sc == 53 {
+        96
+    } else if sc >= 4 && sc <= 29 {
+        (97 + (sc - 4)).to_u8()
+    } else if sc >= 30 && sc <= 38 {
+        (49 + (sc - 30)).to_u8()
+    } else if sc == 39 {
+        48
+    } else {
+        0
+    }
+}
+
+test "keybind_tokens_roundtrip" {
+    // Canonical token + display label spot checks.
+    assert key_token(0) == "none" && key_label(0) == "Unbound"
+    assert key_token(code_of_sc(26)) == "W" && key_label(code_of_sc(26)) == "W"
+    assert key_token(code_of_sc(4)) == "A" && key_token(code_of_sc(29)) == "Z"
+    assert key_token(code_of_sc(30)) == "1" && key_token(code_of_sc(39)) == "0"
+    assert key_token(code_of_sc(58)) == "F1" && key_token(code_of_sc(69)) == "F12"
+    assert key_token(code_of_sc(79)) == "Right" && key_token(code_of_sc(80)) == "Left"
+    assert key_token(code_of_sc(81)) == "Down" && key_token(code_of_sc(82)) == "Up"
+    assert key_token(code_of_sc(43)) == "Tab" && key_token(code_of_sc(44)) == "Space"
+    assert key_token(code_of_sc(40)) == "Enter" && key_token(code_of_sc(88)) == "KPEnter"
+    assert key_token(code_of_sc(41)) == "Esc" && key_token(code_of_sc(42)) == "Backspace"
+    assert key_token(code_of_sc(53)) == "Grave" && key_label(code_of_sc(53)) == "`"
+    assert key_token(code_of_sc(225)) == "LShift" && key_label(code_of_sc(225)) == "Shift"
+    assert key_token(code_of_sc(224)) == "LCtrl" && key_label(code_of_sc(224)) == "Ctrl"
+    assert key_token(code_of_sc(226)) == "LAlt" && key_label(code_of_sc(226)) == "Alt"
+    assert key_token(code_of_sc(76)) == "Delete" && key_token(code_of_sc(57)) == "CapsLock"
+    assert key_token(KEY_MOUSE1) == "Mouse1" && key_label(KEY_MOUSE1) == "Mouse 1"
+    assert key_token(KEY_MOUSE2) == "Mouse2" && key_label(KEY_MOUSE2) == "Mouse 2"
+    assert key_token(KEY_MOUSE3) == "Mouse3" && key_label(KEY_MOUSE3) == "Mouse 3"
+    assert key_token(code_of_sc(300)) == "Key 300" && key_label(code_of_sc(300)) == "Key 300"
+    assert key_token(code_of_sc(511)) == "Key 511"
+    // Every listed codec: token and label both parse back to the same code.
+    let scs: Vec<u32> = [
+        4, 5, 26, 29, 30, 35, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 51, 52, 53, 54, 55, 56,
+        57, 58, 60, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88,
+        89, 93, 97, 98, 99, 103, 104, 115, 224, 225, 226, 228, 229, 230, 257, 300, 511,
+    ]
+    for i in 0..scs.len() {
+        let c = code_of_sc(scs[i])
+        let tk = key_token(c)
+        let lb = key_label(c)
+        let p1 = parse_key_token(tk)
+        let p2 = parse_key_token(lb)
+        assert p1 is .Some(v) && v == c
+        assert p2 is .Some(v2) && v2 == c
+        assert sc_of_code(c) == scs[i]
+    }
+    for btn in 1..3u8 {
+        let c = code_of_mouse(btn)
+        assert mouse_of_code(c) == btn && is_mouse_code(c)
+        let p1 = parse_key_token(key_token(c))
+        let p2 = parse_key_token(key_label(c))
+        assert p1 is .Some(v) && v == c
+        assert p2 is .Some(v2) && v2 == c
+    }
+    assert parse_key_token("none") is .Some(v) && v == 0
+    assert parse_key_token("unbound") is .Some(v0) && v0 == 0
+    // Tolerant spelling: case, spaces, underscores, aliases.
+    assert parse_key_token(" w ") is .Some(v) && v == code_of_sc(26)
+    assert parse_key_token("SHIFT") is .Some(v) && v == code_of_sc(225)
+    assert parse_key_token("lshift") is .Some(v) && v == code_of_sc(225)
+    assert parse_key_token("mouse 1") is .Some(v) && v == KEY_MOUSE1
+    assert parse_key_token("M2") is .Some(v) && v == KEY_MOUSE2
+    assert parse_key_token("lmb") is .Some(v) && v == KEY_MOUSE1
+    assert parse_key_token("rmb") is .Some(v) && v == KEY_MOUSE3
+    assert parse_key_token("kp enter") is .Some(v) && v == code_of_sc(88)
+    assert parse_key_token("Key 300") is .Some(v) && v == code_of_sc(300)
+    assert parse_key_token("F13") is .Some(v) && v == code_of_sc(104)
+    assert parse_key_token("F24") is .Some(v) && v == code_of_sc(115)
+    assert parse_key_token("KP 5") is .Some(v) && v == code_of_sc(93)
+    assert parse_key_token("kp0") is .Some(v) && v == code_of_sc(98)
+    assert parse_key_token("").is_none() && parse_key_token("nope").is_none()
+    assert parse_key_token("f0").is_none() && parse_key_token("f25").is_none()
+    assert parse_key_token("key 0").is_none() && parse_key_token("key 512").is_none()
+    assert parse_key_token("mouse4").is_none() && parse_key_token("kp99").is_none()
+    assert parse_key_token("key").is_none()
+    // Reserved system keys.
+    assert scancode_reserved(41) && scancode_reserved(60) && scancode_reserved(62)
+    assert scancode_reserved(66) && scancode_reserved(68) && scancode_reserved(69) && scancode_reserved(70)
+    assert scancode_reserved(42) && scancode_reserved(76)
+    assert !scancode_reserved(26) && !scancode_reserved(82) && !scancode_reserved(40)
+    assert !scancode_reserved(58) && !scancode_reserved(225) && !scancode_reserved(53)
+    assert !code_bindable(code_of_sc(41)) && !code_bindable(code_of_sc(69)) && !code_bindable(0)
+    assert code_bindable(code_of_sc(82)) && code_bindable(KEY_MOUSE2) && code_bindable(code_of_sc(53))
+    // Console first-TEXTINPUT swallow char.
+    assert scancode_char(53) == 96 && scancode_char(4) == 97 && scancode_char(29) == 122
+    assert scancode_char(30) == 49 && scancode_char(39) == 48 && scancode_char(58) == 0
+}
+
+test "bindings_defaults_table" {
+    let b = default_bindings()
+    // Defaults = the pre-R21 hardcoded layout.
+    assert binding_label(b, ACTION_FORWARD) == "W"
+    assert binding_label(b, ACTION_BACK) == "S"
+    assert binding_label(b, ACTION_LEFT) == "A"
+    assert binding_label(b, ACTION_RIGHT) == "D"
+    assert binding_label(b, ACTION_RUN) == "Shift"
+    assert binding_label(b, ACTION_JUMP) == "Space"
+    assert binding_label(b, ACTION_FIREUSE) == "Mouse 1"
+    assert binding_label(b, ACTION_AUTOMAP) == "Tab"
+    assert binding_label(b, ACTION_CONSOLE) == "`"
+    for w in 0..8u64 {
+        let a = ACTION_WEAPON1 + w
+        let lbl = binding_label(b, a)
+        let one = std.text.show(w + 1)
+        assert lbl == one
+    }
+    // Physical lookup: scancodes -> actions, everything else unbound.
+    assert action_for_sc(b, 26) == ACTION_FORWARD.to_i64()
+    assert action_for_sc(b, 22) == ACTION_BACK.to_i64()
+    assert action_for_sc(b, 4) == ACTION_LEFT.to_i64()
+    assert action_for_sc(b, 7) == ACTION_RIGHT.to_i64()
+    assert action_for_sc(b, 225) == ACTION_RUN.to_i64()
+    assert action_for_sc(b, 44) == ACTION_JUMP.to_i64()
+    assert action_for_sc(b, 43) == ACTION_AUTOMAP.to_i64()
+    assert action_for_sc(b, 53) == ACTION_CONSOLE.to_i64()
+    for i in 30..37u64 {
+        assert action_for_sc(b, i.to_u32()) == (ACTION_WEAPON1 + i - 30).to_i64()
+    }
+    assert action_for_mouse(b, 1) == ACTION_FIREUSE.to_i64()
+    assert action_for_mouse(b, 2) == -1 && action_for_mouse(b, 3) == -1 && action_for_mouse(b, 0) == -1
+    assert action_for_sc(b, 0) == -1 && action_for_sc(b, 82) == -1 && action_for_sc(b, 41) == -1
+    assert action_for_sc(b, 500) == -1
+    // Every action has a distinct key; every key is bindable.
+    for a in 0..BIND_COUNT {
+        assert action_for_code(b, b.keys[a]) == a.to_i64()
+        assert code_bindable(b.keys[a])
+        assert b.keys[a] != 0
+    }
+    // Action names / labels.
+    let names: Vec<str> = ["forward", "back", "left", "right", "run", "jump", "fire", "automap", "console", "weapon1", "weapon2", "weapon3", "weapon4", "weapon5", "weapon6", "weapon7", "weapon8"]
+    let labels: Vec<str> = ["Forward", "Back", "Move Left", "Move Right", "Run", "Jump", "Fire / Use", "Automap", "Console", "Weapon 1", "Weapon 2", "Weapon 3", "Weapon 4", "Weapon 5", "Weapon 6", "Weapon 7", "Weapon 8"]
+    for a in 0..BIND_COUNT {
+        assert action_name(a) == names[a]
+        assert action_label(a) == labels[a]
+        assert parse_action_name(names[a]) is .Some(v) && v == a
+        assert parse_action_name(labels[a]) is .Some(v2) && v2 == a
+    }
+    assert action_name(17) == "" && action_label(17) == ""
+    assert parse_action_name(" FORWARD ") is .Some(v) && v == ACTION_FORWARD
+    assert parse_action_name("move_left") is .Some(v) && v == ACTION_LEFT
+    assert parse_action_name("Move Left") is .Some(v) && v == ACTION_LEFT
+    assert parse_action_name("fireuse") is .Some(v) && v == ACTION_FIREUSE
+    assert parse_action_name("fire/use") is .Some(v) && v == ACTION_FIREUSE
+    assert parse_action_name("USE") is .Some(v) && v == ACTION_FIREUSE
+    assert parse_action_name("w3") is .Some(v) && v == ACTION_WEAPON1 + 2
+    assert parse_action_name("weapon 8") is .Some(v) && v == ACTION_WEAPON8
+    assert parse_action_name("strafe left") is .Some(v) && v == ACTION_LEFT
+    assert parse_action_name("bogus").is_none() && parse_action_name("weapon9").is_none()
+    assert parse_action_name("weapon0").is_none() && parse_action_name("w0").is_none() && parse_action_name("").is_none()
+    assert bind_cfg_key(ACTION_FORWARD) == "bind_forward" && bind_cfg_key(ACTION_WEAPON8) == "bind_weapon8"
+    assert binding_label(b, 99) == ""
+}
+
+test "bindings_bind_swap_reset" {
+    let b = default_bindings()
+    // Plain rebind to a free key: no swap.
+    let r1 = bind_action(b, ACTION_FORWARD, code_of_sc(82))
+    let b1 = r1.0
+    assert r1.1 == -1
+    assert binding_label(b1, ACTION_FORWARD) == "Up"
+    assert binding_label(b1, ACTION_BACK) == "S"
+    assert b.keys[ACTION_FORWARD] == code_of_sc(26)
+    // Rebinding to the same key it already has: no change, no swap.
+    let r1b = bind_action(b1, ACTION_FORWARD, code_of_sc(82))
+    assert r1b.1 == -1 && binding_label(r1b.0, ACTION_FORWARD) == "Up"
+    // Conflict: Back takes W (held by Forward) -> Forward receives Back's old S.
+    let r2 = bind_action(b, ACTION_BACK, code_of_sc(26))
+    let b2 = r2.0
+    assert r2.1 == ACTION_FORWARD.to_i64()
+    assert binding_label(b2, ACTION_BACK) == "W"
+    assert binding_label(b2, ACTION_FORWARD) == "S"
+    assert action_for_sc(b2, 26) == ACTION_BACK.to_i64()
+    assert action_for_sc(b2, 22) == ACTION_FORWARD.to_i64()
+    // No duplicates after any swap.
+    let seen: Vec<u16> = []
+    for a in 0..BIND_COUNT {
+        for j in 0..seen.len() {
+            assert seen[j] != b2.keys[a]
+        }
+        seen.push(b2.keys[a])
+    }
+    // Swap across kinds: Jump takes Mouse 1 (Fire / Use) -> Fire / Use gets Space.
+    let r3 = bind_action(b, ACTION_JUMP, KEY_MOUSE1)
+    assert r3.1 == ACTION_FIREUSE.to_i64()
+    assert binding_label(r3.0, ACTION_JUMP) == "Mouse 1"
+    assert binding_label(r3.0, ACTION_FIREUSE) == "Space"
+    assert action_for_mouse(r3.0, 1) == ACTION_JUMP.to_i64()
+    // Weapon 3 takes Tab (Automap) -> Automap gets "3".
+    let r4 = bind_action(b, ACTION_WEAPON1 + 2, code_of_sc(43))
+    assert r4.1 == ACTION_AUTOMAP.to_i64()
+    assert action_for_sc(r4.0, 43) == (ACTION_WEAPON1 + 2).to_i64()
+    assert binding_label(r4.0, ACTION_AUTOMAP) == "3"
+    // Swap when the requesting action is unbound: the other action becomes
+    // unbound (gets the requesting action's old 0).
+    let b5 = unbind_action(b, ACTION_FORWARD)
+    assert binding_label(b5, ACTION_FORWARD) == "Unbound" && action_for_sc(b5, 26) == -1
+    assert b5.keys[ACTION_FORWARD] == 0
+    let r5 = bind_action(b5, ACTION_FORWARD, code_of_sc(22))
+    assert r5.1 == ACTION_BACK.to_i64()
+    assert binding_label(r5.0, ACTION_FORWARD) == "S"
+    assert binding_label(r5.0, ACTION_BACK) == "Unbound"
+    assert r5.0.keys[ACTION_BACK] == 0
+    // bind_action with 0 = unbind (no swap), out-of-range action ignored.
+    let r6 = bind_action(b, ACTION_RUN, 0)
+    assert r6.1 == -1 && binding_label(r6.0, ACTION_RUN) == "Unbound"
+    let r7 = bind_action(b, 42, code_of_sc(4))
+    assert r7.1 == -1 && r7.0.keys[ACTION_FORWARD] == b.keys[ACTION_FORWARD]
+    let ub = unbind_action(b, 99)
+    assert ub.keys[ACTION_RUN] == b.keys[ACTION_RUN]
+    // unbind_action on an unbound action stays unbound.
+    let b8 = unbind_action(b5, ACTION_FORWARD)
+    assert b8.keys[ACTION_FORWARD] == 0
+    // Defaults are untouched by any of the above (Copy semantics).
+    let d = default_bindings()
+    assert binding_label(d, ACTION_FORWARD) == "W" && binding_label(d, ACTION_BACK) == "S"
+}
+
+test "bindings_cfg_roundtrip" {
+    let d = default_bindings()
+    let txt = bindings_cfg_text(d)
+    assert txt == "bind_forward=W\nbind_back=S\nbind_left=A\nbind_right=D\nbind_run=LShift\nbind_jump=Space\nbind_fire=Mouse1\nbind_automap=Tab\nbind_console=Grave\nbind_weapon1=1\nbind_weapon2=2\nbind_weapon3=3\nbind_weapon4=4\nbind_weapon5=5\nbind_weapon6=6\nbind_weapon7=7\nbind_weapon8=8\n"
+    let p = parse_bindings(txt)
+    for a in 0..BIND_COUNT {
+        assert p.keys[a] == d.keys[a]
+    }
+    assert bindings_line(d) == "forward=W back=S left=A right=D run=LShift jump=Space fire=Mouse1 automap=Tab console=Grave weapon1=1 weapon2=2 weapon3=3 weapon4=4 weapon5=5 weapon6=6 weapon7=7 weapon8=8"
+    // Missing bind lines (old cfg) -> all defaults.
+    let old = "sensitivity=0.8\ninvertmouse=1\nwidth=1024\nheight=768\n"
+    let po = parse_bindings(old)
+    for a in 0..BIND_COUNT {
+        assert po.keys[a] == d.keys[a]
+    }
+    // The settings parser ignores bind_ lines; the bind parser ignores settings.
+    let both = old.clone()
+    both.push(txt)
+    let s = parse_settings(both)
+    assert s.sens == 0.8 && s.invert && s.width == 1024
+    let mixed = "vsync=0\nbind_forward=Up\n"
+    assert parse_bindings(mixed).keys[ACTION_JUMP] == d.keys[ACTION_JUMP]
+    assert parse_bindings(mixed).keys[ACTION_FORWARD] == code_of_sc(82)
+    assert parse_settings(mixed).vsync == false
+    // Round trip of custom bindings, including unbound (none), mouse, unknown
+    // scancode tokens and keypad/arrow tokens.
+    let c = default_bindings()
+    let c1 = bind_action(c, ACTION_FORWARD, code_of_sc(82)).0
+    let c2 = bind_action(c1, ACTION_BACK, 0).0
+    let c3 = bind_action(c2, ACTION_CONSOLE, code_of_sc(58)).0
+    let c4 = bind_action(c3, ACTION_FIREUSE, KEY_MOUSE2).0
+    let c5 = bind_action(c4, ACTION_AUTOMAP, code_of_sc(26)).0
+    let c6 = bind_action(c5, ACTION_JUMP, code_of_sc(300)).0
+    let c7 = bind_action(c6, ACTION_RUN, code_of_sc(224)).0
+    let c8 = bind_action(c7, ACTION_LEFT, code_of_sc(53)).0
+    let c9 = bind_action(c8, ACTION_RIGHT, code_of_sc(88)).0
+    let c10 = bind_action(c9, ACTION_WEAPON8, code_of_sc(98)).0
+    let ct = bindings_cfg_text(c10)
+    assert ct.contains("bind_forward=Up\n") && ct.contains("bind_back=none\n")
+    assert ct.contains("bind_console=F1\n") && ct.contains("bind_fire=Mouse2\n")
+    assert ct.contains("bind_automap=W\n") && ct.contains("bind_jump=Key 300\n")
+    assert ct.contains("bind_run=LCtrl\n") && ct.contains("bind_left=Grave\n")
+    assert ct.contains("bind_right=KPEnter\n") && ct.contains("bind_weapon8=KP0\n")
+    let cr = parse_bindings(ct)
+    for a in 0..BIND_COUNT {
+        assert cr.keys[a] == c10.keys[a]
+    }
+    // Tolerant parse: garbage value -> default for that action; unknown action
+    // ignored; reserved key rejected -> default.
+    let g = parse_bindings("bind_forward=bogus\nbind_back=Q\nbind_bogus=K\nbind_run=Esc\nbind_jump=F12\nbind_left=PrintScreen\nbind_right=\nbind_console=Backspace\n")
+    assert g.keys[ACTION_FORWARD] == d.keys[ACTION_FORWARD]
+    assert g.keys[ACTION_BACK] == code_of_sc(20)
+    assert g.keys[ACTION_RUN] == d.keys[ACTION_RUN]
+    assert g.keys[ACTION_JUMP] == d.keys[ACTION_JUMP]
+    assert g.keys[ACTION_LEFT] == d.keys[ACTION_LEFT]
+    assert g.keys[ACTION_RIGHT] == d.keys[ACTION_RIGHT]
+    assert g.keys[ACTION_CONSOLE] == d.keys[ACTION_CONSOLE]
+    // Duplicate lines: last wins; garbage after valid resets to default.
+    let dup = parse_bindings("bind_forward=Q\nbind_forward=Up\nbind_back=E\nbind_back=?\n")
+    assert dup.keys[ACTION_FORWARD] == code_of_sc(82)
+    assert dup.keys[ACTION_BACK] == d.keys[ACTION_BACK]
+    // Duplicate key across two actions: lower index keeps it, the higher one
+    // falls back to its default when free...
+    let dq = parse_bindings("bind_forward=Q\nbind_back=Q\n")
+    assert dq.keys[ACTION_FORWARD] == code_of_sc(20)
+    assert dq.keys[ACTION_BACK] == d.keys[ACTION_BACK]
+    // ...and to unbound when its default is the key the lower action took.
+    let dq2 = parse_bindings("bind_forward=S\nbind_back=S\n")
+    assert dq2.keys[ACTION_FORWARD] == code_of_sc(22)
+    assert dq2.keys[ACTION_BACK] == 0
+    assert action_for_sc(dq2, 22) == ACTION_FORWARD.to_i64()
+    // Lower-case/alias action keys and display-label tokens are accepted.
+    let al = parse_bindings("bind_FIRE=Mouse 2\nBIND_WEAPON1 = `\nbind_console=grave\nbind_automap = m\n")
+    assert al.keys[ACTION_FIREUSE] == KEY_MOUSE2
+    assert al.keys[ACTION_CONSOLE] == code_of_sc(53)
+    // A hand-edited cfg binding both Console and Weapon 1 to grave: the lower
+    // action index (Console) keeps grave, weapon1 falls back to its default "1".
+    assert al.keys[ACTION_WEAPON1] == code_of_sc(30)
+    assert action_for_sc(al, 53) == ACTION_CONSOLE.to_i64()
+    // Unbound survives the round trip.
+    let un = parse_bindings("bind_jump=none\n")
+    assert un.keys[ACTION_JUMP] == 0 && un.keys[ACTION_FORWARD] == d.keys[ACTION_FORWARD]
+}
+
+test "bindings_capture_events" {
+    // Keydown of an ordinary key binds its scancode code.
+    let a = capture_key_event(82, false)
+    assert a is .Bind(c) && c == code_of_sc(82)
+    let b = capture_key_event(26, false)
+    assert b is .Bind(c2) && c2 == code_of_sc(26)
+    // SDL button 1 = left = Mouse 1; SDL 2 = middle = Mouse 3; SDL 3 = right
+    // = Mouse 2 (the Left/Right/Middle naming).
+    let m = capture_mouse_event(1)
+    assert m is .Bind(c3) && c3 == KEY_MOUSE1
+    let m2 = capture_mouse_event(2)
+    assert m2 is .Bind(c4) && c4 == KEY_MOUSE3
+    let m3 = capture_mouse_event(3)
+    assert m3 is .Bind(c5) && c5 == KEY_MOUSE2
+    assert mouse_of_code(KEY_MOUSE1) == 1 && mouse_of_code(KEY_MOUSE2) == 3 && mouse_of_code(KEY_MOUSE3) == 2
+    assert code_of_mouse(1) == KEY_MOUSE1 && code_of_mouse(2) == KEY_MOUSE3 && code_of_mouse(3) == KEY_MOUSE2
+    // Esc cancels, Backspace and Delete unbind (never bind themselves).
+    assert capture_key_event(41, false) == .Cancel
+    assert capture_key_event(42, false) == .Unbind
+    assert capture_key_event(76, false) == .Unbind
+    // Auto-repeat is ignored (no binding applied while the key is held).
+    assert capture_key_event(82, true) == .Ignore
+    assert capture_key_event(41, true) == .Ignore
+    assert capture_key_event(42, true) == .Ignore
+    // Reserved system keys stay fixed: ignored, capture stays open.
+    let res: Vec<u32> = [60, 62, 66, 68, 69, 70]
+    for i in 0..res.len() {
+        assert capture_key_event(res[i], false) == .Ignore
+    }
+    // Unknown scancodes and non-1..3 mouse buttons are ignored.
+    assert capture_key_event(0, false) == .Ignore
+    assert capture_key_event(512, false) == .Ignore
+    assert capture_key_event(9999, false) == .Ignore
+    assert capture_mouse_event(0) == .Ignore
+    assert capture_mouse_event(4) == .Ignore
+    assert capture_mouse_event(5) == .Ignore
+    // The bound code maps straight onto the action (capture -> bind_action).
+    let b0 = default_bindings()
+    let r = bind_action(b0, ACTION_FORWARD, code_of_sc(82))
+    assert action_for_sc(r.0, 82) == ACTION_FORWARD.to_i64()
+    assert action_for_sc(r.0, 26) == -1
+    // A captured mouse button code routes to the mouse lookup.
+    assert action_for_mouse(r.0, 1) == ACTION_FIREUSE.to_i64()
+    // Capture + swap: bind a key already used by another action.
+    let r2 = bind_action(r.0, ACTION_BACK, code_of_sc(82))
+    assert r2.1 == ACTION_FORWARD.to_i64()
+    assert binding_label(r2.0, ACTION_BACK) == "Up"
+    assert binding_label(r2.0, ACTION_FORWARD) == "S"
+}
