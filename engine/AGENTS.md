@@ -2672,3 +2672,100 @@ Run `blood check` and `blood test` after edits (both auto-sync disk).
   that assumes every face has samples breaks (`ao_cache_decode`'s expected payload) — check
   face-count assumptions in tests and cache code. (5) e1m1/e1m2 `.ao` caches from older builds
   must be invalidated; AO_VERSION 2 does it, and the layout checksum change covers layout edits.
+## Scars (blood 0.0.30, R23: HUD sbar.c completion — icons, powerup faces, drop text labels)
+
+- FILES: `hud.blood` (all gfx.wad HUD pictures + pure selection helpers + tests), `play.blood`
+  (`HudState` built from the snapshot and passed to `draw_hud`; `hud:` load line now
+  `faces=15 armor=3 ammo=4 slot=10`; `count_nonzero3/4/15`; `--debug-powerups` comment only),
+  `tint.blood` (`status_label_names`/`status_label_rgb`/`draw_status_labels` now GOD-only,
+  test updated), `window.blood` (USAGE wording for `--debug-powerups`), `README.md` (front-end
+  HUD paragraph, tests count 276, refreshed `docs/screenshots/hud.png` + `tint-biosuit.jpg`).
+  `draw_hud` signature is now `draw_hud(hud: Hud, st: HudState, screen_w, screen_h, crosshair)`.
+  `Hud` gained `face_tex: [u32; 15]`, `armor_tex: [u32; 3]`, `ammo_tex: [u32; 4]`,
+  `slot_tex: [u32; 10]`; all are pushed by `hud_texture_ids` and freed at loop exit.
+- LOADED PICTURES (all QPIC via the existing `hud_upload_qpic`, missing lump -> texture 0):
+  faces (indices in `face_tex`): 0..4 `face1..5`, 5..9 `face_p1..5`, 10 `face_invis`,
+  11 `face_invul1`, 12 `face_invul2`, 13 `face_inv2`, 14 `face_quad`; `sb_armor1..3`;
+  `sb_shells`, `sb_nails`, `sb_rocket`, `sb_cells`; slot (`slot_tex`): 0 `sb_quad`,
+  1 `sb_invuln`, 2 `sb_suit`, 3 `sb_invis`, 4 `sb_key1` (silver, greyish lump), 5 `sb_key2`
+  (gold), 6..9 `sb_sigil1..4` (8x16, mission pack; present in id1 gfx.wad but never selected
+  because id1 progs never set the rogue IT_SIGIL bits). id1 load counts: sbar ok, nums 10,
+  anums 10, faces 15, armor 3, ammo 4, slot 10. `hud_qpic_dims(bytes)` is the pure header
+  validator (`hud_qpic_header` test: short/zero/no-payload -> None, valid -> Some(w,h)).
+- LAYOUT (native 320x24, scale = sw/320, bar_y = sh - 24*scale): armor icon (0,0) 24x24;
+  armor digits x=24; face x=112; health digits x=136 (red <= 25); 16x16 slot x=208, y=4
+  (8x16 sigils centred at x=212); ammo icon (224,0) 24x24; ammo digits x=248 (red <= 10).
+  Constants `HUD_*_X` in hud.blood. Crosshair, sbar background and digits unchanged from R5.
+- ITEM BITS (id1 `defs.qc`, QC float bitmask in `snapshot.items`; `solids` none):
+  weapons 1 shotgun, 2 super shotgun, 4 nailgun, 8 super nailgun, 16 grenade launcher,
+  32 rocket launcher, 64 lightning, 128 super lightning, 4096 axe. Armor class
+  8192/16384/32768 (IT_ARMOR1/2/3 = green/yellow/red). Keys 131072 (IT_KEY1 silver) /
+  262144 (IT_KEY2 gold). Powerups 524288 invis, 1048576 invuln, 2097152 suit, 4194304 quad.
+  Superhealth 65536; ammo-type bits 256/512/1024/2048 exist in progs but are not needed
+  (the ammo icon keys off the current weapon). Sigils (rogue) 8388608..67108864.
+  e1m1 boot items 4353 = axe|shells|shotgun confirms the layout.
+- SELECTION LOGIC (all pure, tested in `hud_icons` / `hud_faces`):
+  - armor: `hud_armor_icon(items, armor)` -> Some(0|1|2) only when armor > 0 AND the matching
+    IT_ARMOR* bit is set (highest class wins if several); armor digits still show for armor > 0
+    without a class bit (console `give armor` extension sets armorvalue only, so digits with
+    no icon is expected).
+  - ammo: `hud_ammo_icon(weapon)` -> 0 shells (1,2), 1 nails (4,8), 2 rockets (16,32),
+    3 cells (64,128); axe 4096 and unknown -> None (empty icon box, digits still drawn).
+  - face: `hud_face_kind(health, flags, damage_flash, time)` / `hud_face_index` /
+    `hud_face_pick`: health <= 0 -> `Dead` = `face_p5` (max pain face; gfx.wad has no
+    separate dead lump); else invis+invuln -> `face_inv2`; invis -> `face_invis`; quad ->
+    `face_quad`; invuln -> `face_invul1`/`face_invul2` alternating on `hud_invuln_blink(time)`
+    = `(int)(time*10) & 1` (10 Hz on snapshot time, deterministic); else pain ->
+    `face_p<health tier>` while `damage_flash > 0` (the cshift decays 150%/s so the pain face
+    lasts the hurt flash; `--debug-flashes "damage=0.6"` holds it on for screenshots), else
+    health tier `face1..5`. Powerups outrank pain. No idle look-around (WinQuake sbar.c has
+    none and gfx.wad has no look frames). Priority invis > quad > invuln is our documented
+    reconstruction (face_inv2 is the dedicated invis+invuln lump).
+  - slot (single 16x16 at 208,4): active powerup icons take the slot over keys; one active
+    holds it, several cycle at 2 Hz (`hud_slot_phase(time)` = `int(time*2)`) in
+    V_CalcPowerupCshift priority order quad -> suit -> invis -> invuln; else key (gold
+    IT_KEY2 beats silver IT_KEY1 when both held — only one 16px slot exists so both cannot
+    show at once), else sigils (same 2 Hz cycle). Picked by `hud_slot_index(flags, items, time)`.
+    All phases use snapshot time, so deterministic under `--fixed-dt` and frozen in menus/pause.
+- LABELS DROPPED: `status_label_names` returns only `GOD` (engine cheat addition, no original
+  icon). BIOSUIT/QUAD/INVULN/INVIS conchars text labels are gone; `draw_status_labels` is
+  still called with `snapshot_powerups(snap)` (now effectively a GOD-only check). Powerup
+  feedback: tint + sbar face/icon. `--debug-powerups "god,biosuit,quad,invuln,invis"` still
+  forces the snapshot flags and drives tint + faces + icons + GOD.
+- VERIFICATION (Xvfb :99, scratch cwds under `/tmp/opencode/bq_hud2_run`, all glGetError 0):
+  - default e1m1 spawn 1024x768 + 1920x1080: shells icon + 100/25, face1, no armor icon,
+    empty slot; hud load line ok.
+  - `--debug-powerups "god,biosuit,quad,invuln,invis"`: only GOD text above bar; face_inv2;
+    slot cycles quad (frame 60) -> suit (90) -> invis (120) -> invuln (150) with
+    `--fixed-dt 16.6667` (snapshot time 2.10/2.60/3.10/3.60; 2 Hz phase 4/5/6/7 mod 4).
+  - `--debug-flashes "damage=0.6"`: face_p1 at health 100; `give health 15` + damage ->
+    face_p5; health 15 alone -> face5.
+  - individual `--debug-powerups quad|invuln|invis|biosuit` show face_quad / face_invul1 vs
+    face_invul2 (frame 80 vs 86) / face_invis / suit icon (normal face).
+  - ammo icons via `--console-cmd`: `give 4,give nails 50,impulse 4` -> nails icon, 50;
+    `give 7,give rockets 10,impulse 7` -> rocket icon, red 10; `give 8,give cells 30,impulse 8`
+    -> cells icon, 30; `give 3,give shells 30,impulse 3` -> shells icon, 30; `impulse 1` ->
+    axe, no icon, red 0.
+  - armor class / keys / sigils were captured with a TEMPORARY `--debug-powerups` token
+    extension (armor1/2/3 set IT_ARMOR* + armor 50/75/100; key1/key2 set IT_KEY*; sigil1 set
+    IT_SIGIL1), removed before commit and verified by `hud_icons` tests instead:
+    armor1 green/50, armor2 yellow/75, armor3 red/100, key1 blue-silver key, key2 gold key,
+    both -> gold, sigil1 small rune centred in the slot, armor3+key1 together.
+  - features intact: `--no-crosshair` differs only at the centre (sbar strip byte-identical);
+    `--automap-at 30` still covers the HUD; `--say-test "HELLO HUD"` centerprint + sprint lines
+    draw above the sbar; `--menu-at 30` pause menu over dimmed HUD; console `god` -> GOD label
+    + god tint. Two identical `--fixed-dt 16.6667 --screenshot-at 80` runs byte-identical
+    (`95eae1fa…`). Screenshots: `/tmp/opencode/bq_hud2_*.png` (default_1024, default_1080,
+    powerups_all_*, damage, ammo_*, armor*, key1/key2/keys_both, sigil1, p_*, lowhealth,
+    painlow, nocross, automap, saytest, pausemenu, godlabel; composites `bq_hud2_compare.png`,
+    `bq_hud2_armor_states.png`, `bq_hud2_face_slot_states.png`, `bq_hud2_ammo.png`,
+    `bq_hud2_features.png`).
+  - gates: `blood check` ok, `blood lint` 0, `blood test --engine native` 276/276 (273 + 3 new
+    tests: `hud_icons`, `hud_faces`, `hud_qpic_header`), `(cd engine && blood build)` ok;
+    `gl_loader_win.c` untouched (no new GL entry points).
+- CAVEATS: dead face = face_p5 is our choice (no dead lump in gfx.wad); pain window is the
+  damage cshift lifetime rather than a separate timer; powerup face priority invis > quad >
+  invuln and the slot's 2 Hz powerup cycling / gold-key precedence are documented conventions
+  (WinQuake sbar.c source was not available to confirm the exact multi-item ordering).
+  `README.md` tests count line may conflict with the lighting lane's R22 count (275 there;
+  combined tree = 278).

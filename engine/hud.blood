@@ -15,9 +15,11 @@
 // along with this program; if not, write to the Free Software
 // Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 //
-// R5 HUD: gfx.wad pictures (conchars font, sbar 320x24, num_*/anum_* 24x24,
-// face1..5 24x24) loaded as palette-expanded RGBA textures, plus the 2D draw
-// for the crosshair and the bottom status bar (health / armor / ammo).
+// R22 HUD: gfx.wad pictures (conchars font, sbar 320x24, num_*/anum_* 24x24,
+// face1..5 / face_p1..5 24x24, powerup faces, sb_armor1..3, sb_shells/nails/
+// rocket/cells, sb_key1/2, sb_invis/invuln/suit/quad, sb_sigil1..4) loaded as
+// palette-expanded RGBA textures, plus the 2D draw for the crosshair and the
+// bottom status bar at WinQuake/GLQuake sbar.c parity.
 
 namespace bqengine
 
@@ -27,6 +29,67 @@ pub const HUD_TRANSPARENT_INDEX: u8 = 255
 pub const SBAR_W: f32 = 320.0
 pub const SBAR_H: f32 = 24.0
 
+/// Native sbar.c layout (320x24 units, scaled by sw / 320 at draw time).
+/// armor icon 0..24, armor digits 24..112 (3x24), face 112..136,
+/// health digits 136..208 (3x24), 16px key/powerup/sigil slot 208..224
+/// (y 4..20), ammo icon 224..248, ammo digits 248..320 (3x24).
+pub const HUD_ARMOR_ICON_X: f32 = 0.0
+pub const HUD_ARMOR_NUM_X: f32 = 24.0
+pub const HUD_FACE_X: f32 = 112.0
+pub const HUD_HEALTH_NUM_X: f32 = 136.0
+pub const HUD_SLOT_X: f32 = 208.0
+pub const HUD_SLOT_Y: f32 = 4.0
+pub const HUD_AMMO_ICON_X: f32 = 224.0
+pub const HUD_AMMO_NUM_X: f32 = 248.0
+
+/// QC defs.qc `IT_*` item bits (id1 values; snapshot.items is the QC float
+/// bitmask). Ammo-type bits 256/512/1024/2048, armor class 8192/16384/32768,
+/// keys 131072/262144, powerups 524288..4194304, superhealth 65536.
+pub const HUD_IT_SHOTGUN: i64 = 1
+pub const HUD_IT_SUPER_SHOTGUN: i64 = 2
+pub const HUD_IT_NAILGUN: i64 = 4
+pub const HUD_IT_SUPER_NAILGUN: i64 = 8
+pub const HUD_IT_GRENADE: i64 = 16
+pub const HUD_IT_ROCKET: i64 = 32
+pub const HUD_IT_LIGHTNING: i64 = 64
+pub const HUD_IT_SUPER_LIGHTNING: i64 = 128
+pub const HUD_IT_ARMOR1: i64 = 8192
+pub const HUD_IT_ARMOR2: i64 = 16384
+pub const HUD_IT_ARMOR3: i64 = 32768
+pub const HUD_IT_KEY1: i64 = 131072
+pub const HUD_IT_KEY2: i64 = 262144
+/// Mission-pack sigils (rogue/hipnotic IT_SIGIL1..4; unused by id1 data —
+/// harmless when absent: the loader tolerates missing lumps and the bits are
+/// never set by id1 progs).
+pub const HUD_IT_SIGIL1: i64 = 8388608
+pub const HUD_IT_SIGIL2: i64 = 16777216
+pub const HUD_IT_SIGIL3: i64 = 33554432
+pub const HUD_IT_SIGIL4: i64 = 67108864
+
+/// face_tex layout: face1..5, face_p1..5, face_invis, face_invul1,
+/// face_invul2, face_inv2, face_quad.
+pub const HUD_FACE_PAIN: u64 = 5
+pub const HUD_FACE_INVIS: u64 = 10
+pub const HUD_FACE_INVUL1: u64 = 11
+pub const HUD_FACE_INVUL2: u64 = 12
+pub const HUD_FACE_INV2: u64 = 13
+pub const HUD_FACE_QUAD: u64 = 14
+pub const HUD_FACE_COUNT: u64 = 15
+
+/// slot_tex layout (single 16x16 slot at native 208,4): the four powerup
+/// icons, then the two keys, then the four 8x16 sigils.
+pub const HUD_SLOT_QUAD: u64 = 0
+pub const HUD_SLOT_INVULN: u64 = 1
+pub const HUD_SLOT_SUIT: u64 = 2
+pub const HUD_SLOT_INVIS: u64 = 3
+pub const HUD_SLOT_KEY1: u64 = 4
+pub const HUD_SLOT_KEY2: u64 = 5
+pub const HUD_SLOT_SIGIL1: u64 = 6
+pub const HUD_SLOT_SIGIL2: u64 = 7
+pub const HUD_SLOT_SIGIL3: u64 = 8
+pub const HUD_SLOT_SIGIL4: u64 = 9
+pub const HUD_SLOT_COUNT: u64 = 10
+
 /// HUD + font textures from gfx.wad. `loaded` is false when gfx.wad was
 /// missing (all textures 0, HUD draws nothing).
 pub struct Hud {
@@ -34,12 +97,70 @@ pub struct Hud {
     pub sbar_tex: u32
     pub num_tex: [u32; 10]
     pub anum_tex: [u32; 10]
-    pub face_tex: [u32; 5]
+    /// 15 face pictures (see HUD_FACE_*).
+    pub face_tex: [u32; 15]
+    /// sb_armor1..3 (indices 0..2 = green/yellow/red class).
+    pub armor_tex: [u32; 3]
+    /// sb_shells, sb_nails, sb_rocket, sb_cells.
+    pub ammo_tex: [u32; 4]
+    /// 16px slot pictures (see HUD_SLOT_*).
+    pub slot_tex: [u32; 10]
     pub loaded: bool
+}
+
+/// Per-frame HUD inputs copied from the snapshot (small Copy struct so
+/// draw_hud takes one value; play.blood builds it from Snapshot fields).
+@derive(Copy) pub struct HudState {
+    pub health: f32 = 0.0
+    pub armor: f32 = 0.0
+    pub ammo: f32 = 0.0
+    /// QC IT_* weapon bit (1/2 shells, 4/8 nails, 16/32 rockets, 64/128
+    /// cells, 4096 axe).
+    pub weapon: f32 = 0.0
+    /// QC IT_* item bitmask (armor class + keys + sigils).
+    pub items: f32 = 0.0
+    /// Snapshot cshift damage percent / 255; > 0 means the player was just
+    /// hurt (pain face).
+    pub damage_flash: f32 = 0.0
+    /// Snapshot (server) time for deterministic blink/cycle phases.
+    pub time: f32 = 0.0
+    pub quad: bool = false
+    pub invuln: bool = false
+    pub invis: bool = false
+    pub biosuit: bool = false
+    pub godmode: bool = false
+}
+
+/// Face picture category selected by `hud_face_kind`.
+@derive(Copy, Eq)
+pub enum FaceKind {
+    Normal
+    Pain
+    Invis
+    Invul1
+    Invul2
+    InvisInvul
+    Quad
+    Dead
 }
 
 priv fn hud_u32(bytes: [u8], at: u64) -> u32 {
     bytes[at].to_u32() | (bytes[at + 1].to_u32() << 8) | (bytes[at + 2].to_u32() << 16) | (bytes[at + 3].to_u32() << 24)
+}
+
+/// QPIC header dimensions (u32 width @0, u32 height @4) or .None when the
+/// lump is too short, has a zero dimension, or lacks w*h pixel bytes.
+/// Shared by the loader so a missing/malformed lump just leaves texture 0.
+pub fn hud_qpic_dims(bytes: [u8]) -> Option<(u64, u64)> {
+    if bytes.len() < 8 {
+        return .None
+    }
+    let w = hud_u32(bytes, 0).to_u64()
+    let h = hud_u32(bytes, 4).to_u64()
+    if w == 0 || h == 0 || w * h > bytes.len() - 8 {
+        return .None
+    }
+    .Some((w, h))
 }
 
 /// Lump payload bytes by name (case-normalised via q1fs.cleanup_name), or
@@ -95,14 +216,11 @@ priv fn hud_upload_qpic(wad: q1fs.Wad, palette: q1fs.Palette, name: str) -> u32 
     let .Some(bytes) = hud_lump(wad, name) else {
         return 0
     }
-    if bytes.len() < 8 {
+    let .Some(dims) = hud_qpic_dims(bytes) else {
         return 0
     }
-    let w = hud_u32(bytes, 0).to_u64()
-    let h = hud_u32(bytes, 4).to_u64()
-    if w == 0 || h == 0 || w * h > bytes.len() - 8 {
-        return 0
-    }
+    let w = dims.0
+    let h = dims.1
     let count = w * h
     let rgba: Vec<u8> = Vec.with_capacity(count * 4)
     for i in 0..count {
@@ -124,16 +242,19 @@ priv fn hud_upload_qpic(wad: q1fs.Wad, palette: q1fs.Palette, name: str) -> u32 
 }
 
 /// Load gfx.wad from the loaded pak (`Fs.open_file`) and build every HUD and
-/// font texture: conchars, sbar, num_0..9, anum_0..9, face1..5. Missing
-/// gfx.wad yields an unloaded Hud (textures 0); missing individual lumps just
-/// leave their texture 0.
+/// font texture. Missing gfx.wad yields an unloaded Hud (textures 0); missing
+/// individual lumps just leave their texture 0 (so id1 without mission-pack
+/// sigils loads cleanly).
 pub fn load_hud(fs: q1fs.Fs, palette: q1fs.Palette) -> Hud needs { std.sys.Fs, Gl } fails { std.sys.IoError, q1fs.WadError } {
     let hud = Hud {
         font_tex: 0
         sbar_tex: 0
         num_tex: [0u32; 10]
         anum_tex: [0u32; 10]
-        face_tex: [0u32; 5]
+        face_tex: [0u32; 15]
+        armor_tex: [0u32; 3]
+        ammo_tex: [0u32; 4]
+        slot_tex: [0u32; 10]
         loaded: false
     }
     let opened = fs.open_file("gfx.wad")?
@@ -160,6 +281,32 @@ pub fn load_hud(fs: q1fs.Fs, palette: q1fs.Palette) -> Hud needs { std.sys.Fs, G
         let n = "face"
         n.push(std.text.show(f + 1))
         hud.face_tex[f] = hud_upload_qpic(wad, palette, n)
+        let p = "face_p"
+        p.push(std.text.show(f + 1))
+        hud.face_tex[HUD_FACE_PAIN + f] = hud_upload_qpic(wad, palette, p)
+    }
+    hud.face_tex[HUD_FACE_INVIS] = hud_upload_qpic(wad, palette, "face_invis")
+    hud.face_tex[HUD_FACE_INVUL1] = hud_upload_qpic(wad, palette, "face_invul1")
+    hud.face_tex[HUD_FACE_INVUL2] = hud_upload_qpic(wad, palette, "face_invul2")
+    hud.face_tex[HUD_FACE_INV2] = hud_upload_qpic(wad, palette, "face_inv2")
+    hud.face_tex[HUD_FACE_QUAD] = hud_upload_qpic(wad, palette, "face_quad")
+    hud.armor_tex[0] = hud_upload_qpic(wad, palette, "sb_armor1")
+    hud.armor_tex[1] = hud_upload_qpic(wad, palette, "sb_armor2")
+    hud.armor_tex[2] = hud_upload_qpic(wad, palette, "sb_armor3")
+    hud.ammo_tex[0] = hud_upload_qpic(wad, palette, "sb_shells")
+    hud.ammo_tex[1] = hud_upload_qpic(wad, palette, "sb_nails")
+    hud.ammo_tex[2] = hud_upload_qpic(wad, palette, "sb_rocket")
+    hud.ammo_tex[3] = hud_upload_qpic(wad, palette, "sb_cells")
+    hud.slot_tex[HUD_SLOT_QUAD] = hud_upload_qpic(wad, palette, "sb_quad")
+    hud.slot_tex[HUD_SLOT_INVULN] = hud_upload_qpic(wad, palette, "sb_invuln")
+    hud.slot_tex[HUD_SLOT_SUIT] = hud_upload_qpic(wad, palette, "sb_suit")
+    hud.slot_tex[HUD_SLOT_INVIS] = hud_upload_qpic(wad, palette, "sb_invis")
+    hud.slot_tex[HUD_SLOT_KEY1] = hud_upload_qpic(wad, palette, "sb_key1")
+    hud.slot_tex[HUD_SLOT_KEY2] = hud_upload_qpic(wad, palette, "sb_key2")
+    for s in 0..4u64 {
+        let n = "sb_sigil"
+        n.push(std.text.show(s + 1))
+        hud.slot_tex[HUD_SLOT_SIGIL1 + s] = hud_upload_qpic(wad, palette, n)
     }
     hud.loaded = true
     hud
@@ -181,11 +328,290 @@ pub fn hud_texture_ids(h: Hud, mut out: Vec<u32>) {
             out.push(h.anum_tex[i])
         }
     }
-    for i in 0..5u64 {
+    for i in 0..HUD_FACE_COUNT {
         if h.face_tex[i] != 0 {
             out.push(h.face_tex[i])
         }
     }
+    for i in 0..3u64 {
+        if h.armor_tex[i] != 0 {
+            out.push(h.armor_tex[i])
+        }
+    }
+    for i in 0..4u64 {
+        if h.ammo_tex[i] != 0 {
+            out.push(h.ammo_tex[i])
+        }
+    }
+    for i in 0..HUD_SLOT_COUNT {
+        if h.slot_tex[i] != 0 {
+            out.push(h.slot_tex[i])
+        }
+    }
+}
+
+//=============================================================================
+// HUD selection logic (pure functions, unit-tested)
+//=============================================================================
+
+/// Health tier face index (0 = face1 happiest .. 4 = face5).
+pub fn hud_face_tier(health: f32) -> u64 {
+    if health > 80.0 {
+        0
+    } else if health > 60.0 {
+        1
+    } else if health > 40.0 {
+        2
+    } else if health > 20.0 {
+        3
+    } else {
+        4
+    }
+}
+
+/// Invulnerability face blink phase: face_invul1 for even 0.1 s ticks,
+/// face_invul2 for odd (10 Hz clock on snapshot time, deterministic).
+pub fn hud_invuln_blink(time: f32) -> u64 {
+    let k = (time * 10.0).to_i32_sat()
+    if k % 2 == 0 {
+        0
+    } else {
+        1
+    }
+}
+
+/// Face category for the current state. Priority (after death):
+/// invis+invuln -> face_inv2, invis -> face_invis, quad -> face_quad,
+/// invuln -> face_invul1/2 blink, else pain face while recently hurt
+/// (damage_flash > 0), else the health-tier face. Dead (health <= 0) shows
+/// the max pain face (gfx.wad has no separate dead lump).
+pub fn hud_face_kind(health: f32, flags: PowerupFlags, damage_flash: f32, time: f32) -> FaceKind {
+    if health <= 0.0 {
+        return .Dead
+    }
+    if flags.invis {
+        if flags.invuln {
+            return .InvisInvul
+        }
+        return .Invis
+    }
+    if flags.quad {
+        return .Quad
+    }
+    if flags.invuln {
+        if hud_invuln_blink(time) == 0 {
+            return .Invul1
+        }
+        return .Invul2
+    }
+    if damage_flash > 0.0 {
+        return .Pain
+    }
+    return .Normal
+}
+
+/// Index into Hud.face_tex for `kind` (Normal/Pain pick the health tier;
+/// Dead is face_p5).
+pub fn hud_face_index(kind: FaceKind, health: f32) -> u64 {
+    match kind {
+        .Normal => hud_face_tier(health),
+        .Pain => HUD_FACE_PAIN + hud_face_tier(health),
+        .Invis => HUD_FACE_INVIS,
+        .Invul1 => HUD_FACE_INVUL1,
+        .Invul2 => HUD_FACE_INVUL2,
+        .InvisInvul => HUD_FACE_INV2,
+        .Quad => HUD_FACE_QUAD,
+        .Dead => HUD_FACE_PAIN + 4,
+    }
+}
+
+/// Face picture index used by draw_hud.
+pub fn hud_face_pick(health: f32, flags: PowerupFlags, damage_flash: f32, time: f32) -> u64 {
+    hud_face_index(hud_face_kind(health, flags, damage_flash, time), health)
+}
+
+/// Armor-class icon index into Hud.armor_tex (0 armor1 green, 1 armor2
+/// yellow, 2 armor3 red) from the IT_ARMOR* item bits; .None when the player
+/// has no armor or no class bit is set. Highest class wins if several bits
+/// are set.
+pub fn hud_armor_icon(items: f32, armor: f32) -> Option<u64> {
+    if armor <= 0.0 {
+        return .None
+    }
+    let bits = items.to_i64()
+    if (bits & HUD_IT_ARMOR3) != 0 {
+        return .Some(2)
+    }
+    if (bits & HUD_IT_ARMOR2) != 0 {
+        return .Some(1)
+    }
+    if (bits & HUD_IT_ARMOR1) != 0 {
+        return .Some(0)
+    }
+    .None
+}
+
+/// Ammo-type icon index into Hud.ammo_tex (0 shells, 1 nails, 2 rockets,
+/// 3 cells) from the current-weapon IT_* bit; .None for the axe (4096) or an
+/// unknown weapon.
+pub fn hud_ammo_icon(weapon: f32) -> Option<u64> {
+    let w = weapon.to_i64()
+    if w == HUD_IT_SHOTGUN || w == HUD_IT_SUPER_SHOTGUN {
+        return .Some(0)
+    }
+    if w == HUD_IT_NAILGUN || w == HUD_IT_SUPER_NAILGUN {
+        return .Some(1)
+    }
+    if w == HUD_IT_GRENADE || w == HUD_IT_ROCKET {
+        return .Some(2)
+    }
+    if w == HUD_IT_LIGHTNING || w == HUD_IT_SUPER_LIGHTNING {
+        return .Some(3)
+    }
+    .None
+}
+
+/// Key icon (0 = sb_key1 silver from IT_KEY1, 1 = sb_key2 gold from IT_KEY2).
+/// Only one 16px slot exists, so when both keys are held the gold key keeps
+/// the slot (deterministic; silver returns once gold is gone).
+pub fn hud_key_icon(items: f32) -> Option<u64> {
+    let bits = items.to_i64()
+    if (bits & HUD_IT_KEY2) != 0 {
+        return .Some(1)
+    }
+    if (bits & HUD_IT_KEY1) != 0 {
+        return .Some(0)
+    }
+    .None
+}
+
+/// 2 Hz phase for cycling several pictures through the single 16x16 slot
+/// (snapshot time; deterministic under --fixed-dt, frozen in menus/pause).
+pub fn hud_slot_phase(time: f32) -> u64 {
+    let t = (time * 2.0).to_i32_sat()
+    if t < 0 {
+        return 0
+    }
+    t.to_u64()
+}
+
+/// Active powerup slot index (HUD_SLOT_QUAD/INVULN/SUIT/INVIS). One active
+/// powerup holds the slot; several cycle at 2 Hz in V_CalcPowerupCshift
+/// priority order (quad, suit, invis, invuln).
+pub fn hud_powerup_slot(flags: PowerupFlags, time: f32) -> Option<u64> {
+    let n: u64 = 0
+    if flags.quad {
+        n += 1
+    }
+    if flags.biosuit {
+        n += 1
+    }
+    if flags.invis {
+        n += 1
+    }
+    if flags.invuln {
+        n += 1
+    }
+    if n == 0 {
+        return .None
+    }
+    let k = if n == 1 { 0 } else { hud_slot_phase(time) % n }
+    let seen: u64 = 0
+    let out: u64 = 0
+    if flags.quad {
+        if seen == k {
+            out = HUD_SLOT_QUAD
+        }
+        seen += 1
+    }
+    if flags.biosuit {
+        if seen == k {
+            out = HUD_SLOT_SUIT
+        }
+        seen += 1
+    }
+    if flags.invis {
+        if seen == k {
+            out = HUD_SLOT_INVIS
+        }
+        seen += 1
+    }
+    if flags.invuln {
+        if seen == k {
+            out = HUD_SLOT_INVULN
+        }
+        seen += 1
+    }
+    .Some(out)
+}
+
+/// Mission-pack sigil slot picture (HUD_SLOT_SIGIL1..4) from the rogue
+/// IT_SIGIL1..4 bits; cycles at 2 Hz when several. id1 never sets these.
+pub fn hud_sigil_icon(items: f32, time: f32) -> Option<u64> {
+    let bits = items.to_i64()
+    let n: u64 = 0
+    if (bits & HUD_IT_SIGIL1) != 0 {
+        n += 1
+    }
+    if (bits & HUD_IT_SIGIL2) != 0 {
+        n += 1
+    }
+    if (bits & HUD_IT_SIGIL3) != 0 {
+        n += 1
+    }
+    if (bits & HUD_IT_SIGIL4) != 0 {
+        n += 1
+    }
+    if n == 0 {
+        return .None
+    }
+    let k = if n == 1 { 0 } else { hud_slot_phase(time) % n }
+    let seen: u64 = 0
+    let out: u64 = 0
+    if (bits & HUD_IT_SIGIL1) != 0 {
+        if seen == k {
+            out = HUD_SLOT_SIGIL1
+        }
+        seen += 1
+    }
+    if (bits & HUD_IT_SIGIL2) != 0 {
+        if seen == k {
+            out = HUD_SLOT_SIGIL2
+        }
+        seen += 1
+    }
+    if (bits & HUD_IT_SIGIL3) != 0 {
+        if seen == k {
+            out = HUD_SLOT_SIGIL3
+        }
+        seen += 1
+    }
+    if (bits & HUD_IT_SIGIL4) != 0 {
+        if seen == k {
+            out = HUD_SLOT_SIGIL4
+        }
+        seen += 1
+    }
+    .Some(out)
+}
+
+/// Picture index into Hud.slot_tex for the single 16px slot: active powerup
+/// icons take the slot (cycling at 2 Hz when several, see hud_powerup_slot),
+/// else the key icon, else mission-pack sigils.
+pub fn hud_slot_index(flags: PowerupFlags, items: f32, time: f32) -> Option<u64> {
+    match hud_powerup_slot(flags, time) {
+        .Some(i) => {
+            return .Some(i)
+        }
+        .None => {}
+    }
+    match hud_key_icon(items) {
+        .Some(k) => {
+            return .Some(HUD_SLOT_KEY1 + k)
+        }
+        .None => {}
+    }
+    hud_sigil_icon(items, time)
 }
 
 //=============================================================================
@@ -258,28 +684,15 @@ priv fn hud_number(hud: Hud, value: f32, red: bool, nx: f32, ny: f32, scale: f32
     }
 }
 
-/// Health tier face index (0 = face1 happiest .. 4 = face5).
-pub fn hud_face_tier(health: f32) -> u64 {
-    if health > 80.0 {
-        0
-    } else if health > 60.0 {
-        1
-    } else if health > 40.0 {
-        2
-    } else if health > 20.0 {
-        3
-    } else {
-        4
-    }
-}
-
 /// Draw the in-game HUD over the 3D frame (call inside its own overlay pass):
 /// a small white centre crosshair plus the Quake status bar scaled to the
-/// drawable width at the bottom edge — sbar background, health face tier,
-/// health digits at native x=136 (red when <= 25), armor digits at x=24 (only
-/// when armor > 0) and ammo digits at x=248 (red when <= 10), exactly the
-/// Quake sbar.c positions at 320x24 native scale.
-pub fn draw_hud(hud: Hud, health: f32, armor: f32, ammo: f32, screen_w: i32, screen_h: i32, crosshair: bool) needs { Gl } {
+/// drawable width at the bottom edge — sbar background, armor-class icon
+/// (sb_armor1..3 at native 0,0) and armor digits at 24, face at 112 (health
+/// tier face1..5, pain face_p1..5 while damage_flash > 0, powerup faces
+/// invis/invul1/invul2/inv2/quad), health digits at 136 (red <= 25), ammo-type
+/// icon at 224, ammo digits at 248 (red <= 10), and the 16px key/powerup/sigil
+/// slot at native (208, 4) — the WinQuake/GLQuake sbar.c layout.
+pub fn draw_hud(hud: Hud, st: HudState, screen_w: i32, screen_h: i32, crosshair: bool) needs { Gl } {
     let sw = screen_w.to_f32()
     let sh = screen_h.to_f32()
     begin_2d_overlay()
@@ -300,27 +713,171 @@ pub fn draw_hud(hud: Hud, health: f32, armor: f32, ammo: f32, screen_w: i32, scr
         hud_solid_px(cx - half, cy + gap, cx + half, cy + gap + arm, sw, sh, 1.0, 1.0, 1.0, 0.7)
     }
 
+    let flags = PowerupFlags { god: st.godmode, biosuit: st.biosuit, quad: st.quad, invuln: st.invuln, invis: st.invis }
     if hud.loaded && hud.sbar_tex != 0 {
         let scale = sw / SBAR_W
         let bar_h = SBAR_H * scale
         let bar_y = sh - bar_h
         hud_draw_pic(hud.sbar_tex, 0.0, bar_y, sw, bar_h, sw, sh)
         // face
-        let tier = hud_face_tier(health)
-        hud_draw_pic(hud.face_tex[tier], 112.0 * scale, bar_y, 24.0 * scale, 24.0 * scale, sw, sh)
-        // health / armor / ammo at sbar.c positions (136 / 24 / 248, y 0)
-        hud_number(hud, health, health <= 25.0, 136.0, 0.0, scale, bar_y, sw, sh)
-        if armor > 0.0 {
-            hud_number(hud, armor, false, 24.0, 0.0, scale, bar_y, sw, sh)
+        let fi = hud_face_pick(st.health, flags, st.damage_flash, st.time)
+        hud_draw_pic(hud.face_tex[fi], HUD_FACE_X * scale, bar_y, 24.0 * scale, 24.0 * scale, sw, sh)
+        // health / armor / ammo digits at sbar.c positions (136 / 24 / 248)
+        hud_number(hud, st.health, st.health <= 25.0, HUD_HEALTH_NUM_X, 0.0, scale, bar_y, sw, sh)
+        if st.armor > 0.0 {
+            hud_number(hud, st.armor, false, HUD_ARMOR_NUM_X, 0.0, scale, bar_y, sw, sh)
+            match hud_armor_icon(st.items, st.armor) {
+                .Some(ai) => {
+                    hud_draw_pic(hud.armor_tex[ai], HUD_ARMOR_ICON_X * scale, bar_y, 24.0 * scale, 24.0 * scale, sw, sh)
+                }
+                .None => {}
+            }
         }
-        hud_number(hud, ammo, ammo <= 10.0, 248.0, 0.0, scale, bar_y, sw, sh)
+        // ammo-type icon (224,0) then ammo digits
+        match hud_ammo_icon(st.weapon) {
+            .Some(wi) => {
+                hud_draw_pic(hud.ammo_tex[wi], HUD_AMMO_ICON_X * scale, bar_y, 24.0 * scale, 24.0 * scale, sw, sh)
+            }
+            .None => {}
+        }
+        hud_number(hud, st.ammo, st.ammo <= 10.0, HUD_AMMO_NUM_X, 0.0, scale, bar_y, sw, sh)
+        // 16px key / powerup / sigil slot at native (208, 4); sigils are 8x16
+        match hud_slot_index(flags, st.items, st.time) {
+            .Some(si) => {
+                let iw: f32 = if si >= HUD_SLOT_SIGIL1 { 8.0 } else { 16.0 }
+                let ix = HUD_SLOT_X + (16.0 - iw) * 0.5
+                hud_draw_pic(hud.slot_tex[si], ix * scale, bar_y + HUD_SLOT_Y * scale, iw * scale, 16.0 * scale, sw, sh)
+            }
+            .None => {}
+        }
     }
     end_2d_overlay()
 }
+
+//=============================================================================
+// Tests
+//=============================================================================
 
 test "hud_math" {
     assert hud_face_tier(100.0) == 0 && hud_face_tier(81.0) == 0 && hud_face_tier(80.0) == 1
     assert hud_face_tier(61.0) == 1 && hud_face_tier(60.0) == 2 && hud_face_tier(41.0) == 2
     assert hud_face_tier(40.0) == 3 && hud_face_tier(21.0) == 3 && hud_face_tier(20.0) == 4
     assert hud_face_tier(0.0) == 4 && hud_face_tier(-10.0) == 4
+}
+
+test "hud_icons" {
+    // QC IT_* bit values (id1 defs.qc) — the snapshot.items bitmask source.
+    assert HUD_IT_SHOTGUN == 1 && HUD_IT_SUPER_SHOTGUN == 2
+    assert HUD_IT_NAILGUN == 4 && HUD_IT_SUPER_NAILGUN == 8
+    assert HUD_IT_GRENADE == 16 && HUD_IT_ROCKET == 32
+    assert HUD_IT_LIGHTNING == 64 && HUD_IT_SUPER_LIGHTNING == 128
+    assert HUD_IT_ARMOR1 == 8192 && HUD_IT_ARMOR2 == 16384 && HUD_IT_ARMOR3 == 32768
+    assert HUD_IT_KEY1 == 131072 && HUD_IT_KEY2 == 262144
+    assert HUD_IT_SIGIL1 == 8388608 && HUD_IT_SIGIL4 == 67108864
+    assert HUD_FACE_PAIN == 5 && HUD_FACE_QUAD == 14 && HUD_FACE_COUNT == 15
+    assert HUD_SLOT_KEY1 == 4 && HUD_SLOT_SIGIL1 == 6 && HUD_SLOT_COUNT == 10
+
+    // Armor-class icon from IT_ARMOR* bits, only while armor > 0.
+    assert hud_armor_icon(0.0, 50.0) is .None
+    assert hud_armor_icon(HUD_IT_ARMOR1.to_f32(), 0.0) is .None
+    assert hud_armor_icon(HUD_IT_ARMOR1.to_f32(), 50.0) is .Some(a1) && a1 == 0
+    assert hud_armor_icon(HUD_IT_ARMOR2.to_f32(), 50.0) is .Some(a2) && a2 == 1
+    assert hud_armor_icon(HUD_IT_ARMOR3.to_f32(), 50.0) is .Some(a3) && a3 == 2
+    let all_armor = (HUD_IT_ARMOR1 + HUD_IT_ARMOR2 + HUD_IT_ARMOR3).to_f32()
+    assert hud_armor_icon(all_armor, 100.0) is .Some(a4) && a4 == 2
+
+    // Ammo-type icon from the current-weapon bit.
+    assert hud_ammo_icon(1.0) is .Some(w1) && w1 == 0
+    assert hud_ammo_icon(2.0) is .Some(w2) && w2 == 0
+    assert hud_ammo_icon(4.0) is .Some(w3) && w3 == 1
+    assert hud_ammo_icon(8.0) is .Some(w4) && w4 == 1
+    assert hud_ammo_icon(16.0) is .Some(w5) && w5 == 2
+    assert hud_ammo_icon(32.0) is .Some(w6) && w6 == 2
+    assert hud_ammo_icon(64.0) is .Some(w7) && w7 == 3
+    assert hud_ammo_icon(128.0) is .Some(w8) && w8 == 3
+    assert hud_ammo_icon(4096.0) is .None
+    assert hud_ammo_icon(0.0) is .None
+
+    // Keys: silver sb_key1 (0), gold sb_key2 (1); gold keeps the slot.
+    assert hud_key_icon(0.0) is .None
+    assert hud_key_icon(HUD_IT_KEY1.to_f32()) is .Some(k1) && k1 == 0
+    assert hud_key_icon(HUD_IT_KEY2.to_f32()) is .Some(k2) && k2 == 1
+    assert hud_key_icon((HUD_IT_KEY1 + HUD_IT_KEY2).to_f32()) is .Some(k3) && k3 == 1
+
+    // Slot: powerups take the slot, cycling at 2 Hz when several; key
+    // otherwise; sigils last.
+    let none = PowerupFlags {}
+    assert hud_slot_index(none, 0.0, 0.0) is .None
+    assert hud_slot_index(none, HUD_IT_KEY1.to_f32(), 0.0) is .Some(s1) && s1 == HUD_SLOT_KEY1
+    assert hud_slot_index(none, HUD_IT_KEY2.to_f32(), 0.0) is .Some(s2) && s2 == HUD_SLOT_KEY2
+    let quad = PowerupFlags { quad: true }
+    assert hud_slot_index(quad, HUD_IT_KEY2.to_f32(), 0.0) is .Some(s3) && s3 == HUD_SLOT_QUAD
+    // Single powerup holds the slot regardless of time.
+    assert hud_slot_index(quad, 0.0, 9.7) is .Some(s4) && s4 == HUD_SLOT_QUAD
+    // All four: quad -> suit -> invis -> invuln at 2 Hz.
+    let all = PowerupFlags { biosuit: true, quad: true, invuln: true, invis: true }
+    assert hud_powerup_slot(all, 0.0) is .Some(p0) && p0 == HUD_SLOT_QUAD
+    assert hud_powerup_slot(all, 0.5) is .Some(p1) && p1 == HUD_SLOT_SUIT
+    assert hud_powerup_slot(all, 1.0) is .Some(p2) && p2 == HUD_SLOT_INVIS
+    assert hud_powerup_slot(all, 1.5) is .Some(p3) && p3 == HUD_SLOT_INVULN
+    assert hud_powerup_slot(all, 2.0) is .Some(p4) && p4 == HUD_SLOT_QUAD
+    // Two active: quad + invis alternate.
+    let qi = PowerupFlags { quad: true, invis: true }
+    assert hud_powerup_slot(qi, 0.0) is .Some(q0) && q0 == HUD_SLOT_QUAD
+    assert hud_powerup_slot(qi, 0.5) is .Some(q1) && q1 == HUD_SLOT_INVIS
+    assert hud_powerup_slot(qi, 1.0) is .Some(q2) && q2 == HUD_SLOT_QUAD
+    // Sigils (mission pack): one holds the slot, several cycle.
+    assert hud_slot_index(none, HUD_IT_SIGIL2.to_f32(), 0.0) is .Some(g2) && g2 == HUD_SLOT_SIGIL2
+    let two_sig = (HUD_IT_SIGIL1 + HUD_IT_SIGIL2).to_f32()
+    assert hud_slot_index(none, two_sig, 0.0) is .Some(g0) && g0 == HUD_SLOT_SIGIL1
+    assert hud_slot_index(none, two_sig, 0.5) is .Some(g1) && g1 == HUD_SLOT_SIGIL2
+    // Keys beat sigils.
+    let key_and_sig = (HUD_IT_KEY1 + HUD_IT_SIGIL1).to_f32()
+    assert hud_slot_index(none, key_and_sig, 0.0) is .Some(ks) && ks == HUD_SLOT_KEY1
+}
+
+test "hud_faces" {
+    let none = PowerupFlags {}
+    // Normal health tiers map to face1..5.
+    assert hud_face_pick(100.0, none, 0.0, 0.0) == 0
+    assert hud_face_pick(70.0, none, 0.0, 0.0) == 1
+    assert hud_face_pick(50.0, none, 0.0, 0.0) == 2
+    assert hud_face_pick(30.0, none, 0.0, 0.0) == 3
+    assert hud_face_pick(10.0, none, 0.0, 0.0) == 4
+    // Recently hurt (damage_flash > 0): face_p1..5 for the same tier.
+    assert hud_face_pick(100.0, none, 0.5, 0.0) == 5
+    assert hud_face_pick(10.0, none, 0.5, 0.0) == 9
+    // Dead: max pain face (face_p5), even while a powerup flag is set.
+    assert hud_face_pick(0.0, none, 0.0, 0.0) == 9
+    assert hud_face_pick(0.0, none, 0.5, 0.0) == 9
+    assert hud_face_pick(0.0, PowerupFlags { quad: true }, 0.0, 0.0) == 9
+    // Powerup faces override health/pain: invis+invuln -> face_inv2, invis ->
+    // face_invis, quad -> face_quad, invuln -> face_invul1/2 blink.
+    let iv = PowerupFlags { invis: true, invuln: true }
+    assert hud_face_pick(100.0, iv, 0.5, 0.0) == HUD_FACE_INV2
+    assert hud_face_pick(100.0, PowerupFlags { invis: true }, 0.5, 0.0) == HUD_FACE_INVIS
+    assert hud_face_pick(100.0, PowerupFlags { quad: true }, 0.5, 0.0) == HUD_FACE_QUAD
+    let inv = PowerupFlags { invuln: true }
+    assert hud_face_pick(100.0, inv, 0.0, 0.0) == HUD_FACE_INVUL1
+    assert hud_face_pick(100.0, inv, 0.0, 0.1) == HUD_FACE_INVUL2
+    assert hud_face_pick(100.0, inv, 0.0, 0.2) == HUD_FACE_INVUL1
+    assert hud_face_pick(5.0, inv, 0.5, 0.3) == HUD_FACE_INVUL2
+    // Priority: invis > quad > invuln.
+    assert hud_face_pick(100.0, PowerupFlags { quad: true, invuln: true }, 0.0, 0.0) == HUD_FACE_QUAD
+    assert hud_face_pick(100.0, PowerupFlags { quad: true, invis: true }, 0.0, 0.0) == HUD_FACE_INVIS
+    assert hud_invuln_blink(0.0) == 0 && hud_invuln_blink(0.1) == 1 && hud_invuln_blink(0.2) == 0
+    assert hud_invuln_blink(1.0) == 0 && hud_invuln_blink(1.1) == 1
+}
+
+test "hud_qpic_header" {
+    let empty: Vec<u8> = []
+    assert hud_qpic_dims(empty.view_of()) is .None
+    let short: Vec<u8> = [1, 2, 3]
+    assert hud_qpic_dims(short.view_of()) is .None
+    let zero: Vec<u8> = [0, 0, 0, 0, 24, 0, 0, 0]
+    assert hud_qpic_dims(zero.view_of()) is .None
+    let no_payload: Vec<u8> = [4, 0, 0, 0, 2, 0, 0, 0]
+    assert hud_qpic_dims(no_payload.view_of()) is .None
+    let full: Vec<u8> = [4, 0, 0, 0, 2, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8]
+    assert hud_qpic_dims(full.view_of()) is .Some(d) && d.0 == 4 && d.1 == 2
 }

@@ -21,7 +21,7 @@ included or downloaded. You need a copy of the game you already own.
 | ![Particles](docs/screenshots/fx-particles.jpg) | ![Turbulent water](docs/screenshots/water-turb.jpg) |
 | Temp-entity particles and lightning | Turbulent liquids |
 | ![Biosuit tint](docs/screenshots/tint-biosuit.jpg) | ![Damage tint](docs/screenshots/tint-damage.jpg) |
-| Biosuit tint + HUD status label | Damage screen shift |
+| Biosuit tint + HUD powerup icon | Damage screen shift |
 | ![Messages](docs/screenshots/messages.jpg) | ![Options](docs/screenshots/options.png) |
 | Centerprint / pickup text | Display mode, resolution, sensitivity |
 | ![Debug overlay](docs/screenshots/debug-overlay.png) | ![Console](docs/screenshots/console.png) |
@@ -41,7 +41,7 @@ and the QuakeC VM doesn't know anything about Quake.
 | `game/` (`bqgame`) | Server: entity spawn from BSP entities, `SV_ClientThink`/`SV_Physics`, touch/think/pusher/toss/step, entity AABB clipping + hitscan/damage, movers, save/load, changelevel parms, snapshot, console commands |
 | `engine/` (`bqengine`) | SDL2 + OpenGL binary: input, world/brush/alias/sprite/viewmodel renderer, per-pixel lightmaps + 64 lightstyles, dlights + occlusion + flashblend + entity-cast dlight shadows, anisotropic filtering, fixed-function GL + GLSL 1.20 liquid and per-pixel alias-lighting shaders (both with fixed-function fallback), HUD, Tab automap overlay, messages, menus, console, debug overlay, F12 screenshots, audio mixer |
 
-About 53k lines of Blood including tests, 275 tests, `blood check` and `blood lint` clean.
+About 53k lines of Blood including tests, 278 tests, `blood check` and `blood lint` clean.
 
 ## Build and run
 
@@ -191,7 +191,16 @@ The goal is to behave like id's GPL engine, not to reinvent it.
   bob + roll + punch, powerup/damage/bonus/contents screen shifts (`V_CalcBlend`), 10 Hz animation
   frame vertex blending, and 10 Hz entity origin + angle interpolation for alias, sprite, pickup and
   brush entities (keyed by edict id, snaps above 128 units or 90°).
-- Front end: HUD sbar (face, health, armor, ammo, red low-ammo/health), crosshair, centerprint and
+- Front end: HUD sbar at WinQuake/GLQuake `sbar.c` parity — armor-class icon (`sb_armor1..3`
+  from the `IT_ARMOR*` bits) + armor digits, health face (`face1..5` by health tier, `face_p1..5`
+  while hurt, `face_quad` / `face_invis` / `face_invul1..2` blink / `face_inv2` for
+  invis+invuln), health digits, ammo-type icon matching the equipped weapon
+  (`sb_shells/nails/rocket/cells`, none for the axe), ammo digits, and the 16×16 slot at native
+  x=208 for keys (`sb_key1` silver / `sb_key2` gold), powerup icons (`sb_invis/invuln/suit/quad`)
+  and mission-pack sigils (powerups take the slot and cycle at 2 Hz when several, else gold key,
+  else silver, else sigils); red low-ammo/health digits; the only status text label left above
+  the bar is the engine's extra `GOD` cheat indicator (the old BIOSUIT/QUAD/INVULN/INVIS text
+  labels were dropped — the sbar icons and faces replace them), crosshair, centerprint and
   sprint/bprint text, Tab automap overlay (Doom-style top-down floor plan built from the world BSP
   faces at map load: vertical walls that stand on a floor only — the air at each wall's base is
   probed downward for solid ground or a liquid surface, so ceiling beams/coffers, dome rims,

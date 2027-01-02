@@ -15,9 +15,11 @@
 // along with this program; if not, write to the Free Software
 // Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 //
-// R7c powerup / god-mode feedback: the Quake powerup colour shift turned into
-// a full-screen translucent tint (GLQuake R_PolyBlend, gl_rmain.c:718-745),
-// plus conchars HUD status labels above the status bar.
+// R7c/R22 powerup / god-mode feedback: the Quake powerup colour shift turned
+// into a full-screen translucent tint (GLQuake R_PolyBlend, gl_rmain.c:718-745).
+// Powerup state is shown on the sbar by faces and 16x16 icons (hud.blood); the
+// only conchars status label left above the bar is the engine's extra GOD
+// cheat indicator (no original icon).
 //
 // Colour shift values from V_CalcPowerupCshift (view.c:442-476):
 //   IT_QUAD            (0, 0, 255)   percent 30   -> blue
@@ -26,7 +28,9 @@
 //   IT_INVULNERABILITY (255,255,0)   percent 30   -> yellow (pentagram)
 // with C's else-if priority quad > suit > invis > invuln (only one powerup
 // shift at a time). God mode has no Quake cshift; engine addition: yellow
-// (255, 220, 0) at percent 30, layered first, plus a GOD label.
+// (255, 220, 0) at percent 30, layered first, plus a GOD label (the only
+// status text label left; BIOSUIT/QUAD/INVULN/INVIS are the sbar's powerup
+// icons/faces now).
 // Alpha follows V_CalcBlend (view.c:480-527): a2 = percent/255,
 // a = a + a2*(1 - a), colour = mix(colour, dest, a2/a), then scaled 1.6x and
 // clamped to 0.32 so the palette-shift strengths read as an alpha overlay, and
@@ -241,39 +245,22 @@ pub fn draw_tint(r: f32, g: f32, b: f32, a: f32) needs { Gl } {
     end_2d_overlay()
 }
 
-/// Names of the active status labels in draw order: GOD, BIOSUIT, QUAD,
-/// INVULN, INVIS.
+/// Names of the active status labels in draw order: GOD only. The powerup
+/// labels (BIOSUIT, QUAD, INVULN, INVIS) were dropped in R22 — the sbar shows
+/// those as powerup faces and 16x16 icons; GOD has no original Quake icon and
+/// stays as text.
 pub fn status_label_names(f: PowerupFlags) -> Vec<str> {
     let out: Vec<str> = []
     if f.god {
         out.push("GOD")
     }
-    if f.biosuit {
-        out.push("BIOSUIT")
-    }
-    if f.quad {
-        out.push("QUAD")
-    }
-    if f.invuln {
-        out.push("INVULN")
-    }
-    if f.invis {
-        out.push("INVIS")
-    }
     out
 }
 
-/// Label colour by label name: GOD yellow, BIOSUIT green, QUAD blue, INVULN
-/// gold, INVIS grey.
+/// Label colour by label name: GOD yellow (the only remaining label).
 pub fn status_label_rgb(name: str) -> (f32, f32, f32) {
     if name == "GOD" {
         (1.0, 0.9, 0.25)
-    } else if name == "BIOSUIT" {
-        (0.3, 1.0, 0.3)
-    } else if name == "QUAD" {
-        (0.45, 0.65, 1.0)
-    } else if name == "INVULN" {
-        (1.0, 0.8, 0.3)
     } else {
         (0.8, 0.8, 0.88)
     }
@@ -281,7 +268,8 @@ pub fn status_label_rgb(name: str) -> (f32, f32, f32) {
 
 /// Draw the active status labels in conchars just above the status bar (left
 /// aligned): a small dark backing quad + coloured text per label. `mesh` is a
-/// caller-owned scratch buffer. No-op when no flag is active.
+/// caller-owned scratch buffer. No-op when no flag is active (the only label
+/// now is GOD).
 pub fn draw_status_labels(font_tex: u32, f: PowerupFlags, screen_w: i32, screen_h: i32, mut mesh: Vec<f32>) needs { Gl } {
     let names = status_label_names(f)
     if names.len() == 0 {
@@ -430,14 +418,14 @@ test "powerup_status_labels" {
     assert status_label_names(PowerupFlags {}).len() == 0
     let a = status_label_names(PowerupFlags { god: true })
     assert a.len() == 1 && a[0] == "GOD"
-    let b = status_label_names(PowerupFlags { god: true, biosuit: true, invis: true })
-    assert b.len() == 3 && b[0] == "GOD" && b[1] == "BIOSUIT" && b[2] == "INVIS"
+    // R22: powerups no longer produce text labels (sbar faces + icons).
+    let b = status_label_names(PowerupFlags { biosuit: true, quad: true, invuln: true, invis: true })
+    assert b.len() == 0
     let all = status_label_names(PowerupFlags { god: true, biosuit: true, quad: true, invuln: true, invis: true })
-    assert all.len() == 5 && all[2] == "QUAD" && all[3] == "INVULN" && all[4] == "INVIS"
-    // Distinct label colours keyed by name (GOD yellow, BIOSUIT green, QUAD blue).
+    assert all.len() == 1 && all[0] == "GOD"
+    // GOD stays yellow; unknown names fall back to the default grey.
     let c0 = status_label_rgb("GOD")
+    assert c0.0 > c0.2
     let c1 = status_label_rgb("BIOSUIT")
-    let c2 = status_label_rgb("QUAD")
-    let c3 = status_label_rgb("INVIS")
-    assert c0.0 > c0.2 && c1.1 > c1.0 && c2.2 > c2.0 && c3.0 == c3.1
+    assert c1.0 == 0.8 && c1.1 == 0.8
 }

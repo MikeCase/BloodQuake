@@ -252,8 +252,9 @@ pub fn parse_play_look(s: str) -> Option<(f32, f32)> {
 }
 
 /// `--debug-powerups "god,biosuit,quad,invuln,invis"`: force the listed
-/// snapshot powerup flags on (tint + HUD label screenshots without needing the
-/// pickups); unlisted flags stay as the game filled them.
+/// snapshot powerup flags on (tint + sbar powerup faces/icons/label
+/// screenshots without needing the pickups); unlisted flags stay as the game
+/// filled them.
 pub fn apply_debug_powerups(mut s: Snapshot, spec: str) {
     let parts = spec.split(",")
     for i in 0..parts.len() {
@@ -1928,7 +1929,13 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
     out.push_str(" anums=")
     out.push_u64(count_nonzero10(hud.anum_tex))
     out.push_str(" faces=")
-    out.push_u64(count_nonzero5(hud.face_tex))
+    out.push_u64(count_nonzero15(hud.face_tex))
+    out.push_str(" armor=")
+    out.push_u64(count_nonzero3(hud.armor_tex))
+    out.push_str(" ammo=")
+    out.push_u64(count_nonzero4(hud.ammo_tex))
+    out.push_str(" slot=")
+    out.push_u64(count_nonzero10(hud.slot_tex))
     out.push_byte('\n')
     out.push_str("play view start: x=${snap.view.origin[0]} y=${snap.view.origin[1]} z=${snap.view.origin[2]} angles=(${snap.view.angles[0]}, ${snap.view.angles[1]}, ${snap.view.angles[2]})\n")
     if opts.play_input.len() > 0 {
@@ -3430,8 +3437,25 @@ pub fn run_play(window: SdlWindow, opts: Options, mut out: std.bytes.Bytes) -> L
         tm.tint += std.perf.now_ns() - t_tint0
         let t_hud0 = std.perf.now_ns()
         if screen == SCREEN_GAME || screen == MENU_PAUSE {
-            draw_hud(hud, snap.health, snap.armor, snap.currentammo, screen_w, screen_h, settings.crosshair)
+            let hud_state = HudState {
+                health: snap.health
+                armor: snap.armor
+                ammo: snap.currentammo
+                weapon: snap.weapon
+                items: snap.items
+                damage_flash: snap.damage_flash
+                time: snap.time
+                quad: snap.quad
+                invuln: snap.invuln
+                invis: snap.invis
+                biosuit: snap.biosuit
+                godmode: snap.godmode
+            }
+            draw_hud(hud, hud_state, screen_w, screen_h, settings.crosshair)
             if screen == SCREEN_GAME {
+                // Only the engine's extra GOD cheat label remains as text; the
+                // BIOSUIT/QUAD/INVULN/INVIS labels were replaced by the sbar
+                // powerup icons and faces.
                 draw_status_labels(hud.font_tex, pf, screen_w, screen_h, mut menu_mesh)
             }
         }
@@ -3719,9 +3743,29 @@ priv fn count_nonzero10(xs: [u32; 10]) -> u64 {
     n
 }
 
-priv fn count_nonzero5(xs: [u32; 5]) -> u64 {
+priv fn count_nonzero3(xs: [u32; 3]) -> u64 {
     let n: u64 = 0
-    for i in 0..5u64 {
+    for i in 0..3u64 {
+        if xs[i] != 0 {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn count_nonzero4(xs: [u32; 4]) -> u64 {
+    let n: u64 = 0
+    for i in 0..4u64 {
+        if xs[i] != 0 {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn count_nonzero15(xs: [u32; 15]) -> u64 {
+    let n: u64 = 0
+    for i in 0..15u64 {
         if xs[i] != 0 {
             n += 1
         }
