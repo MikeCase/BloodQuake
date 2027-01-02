@@ -12,18 +12,20 @@ included or downloaded. You need a copy of the game you already own.
 
 | | |
 |---|---|
-| ![HUD and pickups](docs/screenshots/hud.png) | ![Main menu](docs/screenshots/main-menu.png) |
-| HUD, crosshair, shotgun viewmodel | Main menu, skill select, Options |
+| ![HUD](docs/screenshots/hud.png) | ![Main menu](docs/screenshots/main-menu.png) |
+| HUD (sbar face, ammo icon), crosshair, shotgun viewmodel | Main menu, skill select, Options |
 | ![Lighting parity](docs/screenshots/spawn-e1m1.jpg) | ![Sky](docs/screenshots/sky.jpg) |
-| Per-pixel lightmaps, entity lighting, HUD | GLQuake two-layer scrolling sky |
+| Per-pixel lightmaps, baked AO, entity lighting, HUD | GLQuake two-layer scrolling sky |
 | ![Dlights](docs/screenshots/dlight-muzzle.jpg) | ![Alias tint](docs/screenshots/dlight-alias.jpg) |
-| Muzzle-flash dlight + flashblend halo | Coloured dlight tint on models |
-| ![Particles](docs/screenshots/fx-particles.jpg) | ![Turbulent water](docs/screenshots/water-turb.jpg) |
-| Temp-entity particles and lightning | Turbulent liquids |
+| Muzzle-flash dlight + flashblend halo | Coloured dlight on per-pixel lit models |
+| ![Particles](docs/screenshots/fx-particles.jpg) | ![Translucent water](docs/screenshots/water-turb.jpg) |
+| Temp-entity particles and lightning | Translucent shader liquid (water) |
 | ![Biosuit tint](docs/screenshots/tint-biosuit.jpg) | ![Damage tint](docs/screenshots/tint-damage.jpg) |
-| Biosuit tint + HUD powerup icon | Damage screen shift |
+| Biosuit tint + sbar powerup icon (no text label) | Damage screen shift + pain face |
 | ![Messages](docs/screenshots/messages.jpg) | ![Options](docs/screenshots/options.png) |
-| Centerprint / pickup text | Display mode, resolution, sensitivity |
+| Centerprint / pickup text | Sensitivity, display mode, resolution, VSync, Enhanced, Controls |
+| ![Enhanced page](docs/screenshots/enhanced.png) | ![Controls page](docs/screenshots/controls.png) |
+| Enhanced: live beyond-parity render toggles | Controls: rebindable actions |
 | ![Debug overlay](docs/screenshots/debug-overlay.png) | ![Console](docs/screenshots/console.png) |
 | F3 debug overlay | `~` console |
 | ![Automap](docs/screenshots/automap.png) | ![Automap zoom](docs/screenshots/automap-zoom.png) |
