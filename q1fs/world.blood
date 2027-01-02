@@ -12,9 +12,11 @@
 //     lightdata, transposed to pixel-major style-interleaved layout:
 //       samples[(y*width + x)*num_styles + j], j = style slot 0..num_styles-1.
 //     width = (extents[0]>>4)+1, height = (extents[1]>>4)+1.
-//     Skipped when lightofs == -1, styles[0] == 255, or the face is a special
-//     sky/turb surface (gl_rsurf.c GL_CreateSurfaceLightmap skips
-//     SURF_DRAWSKY|SURF_DRAWTURB).
+//     Only special sky/turb surfaces have no lightmap (gl_rsurf.c
+//     GL_CreateSurfaceLightmap skips SURF_DRAWSKY|SURF_DRAWTURB). A normal
+//     face with lightofs == -1 / styles[0] == 255 (NULL samples) still gets a
+//     grid with num_styles = 0 and samples = [] -> intensity 0 (BLACK), as
+//     GLQuake's R_BuildLightMap leaves blocklights at 0 for NULL samples.
 //   per-vertex lightmap coords (lu/lv): GLQuake's local atlas coord
 //     (gl_rsurf.c 1507-1528: s = (dot+off - texturemins + light_s*16 + 8)/16):
 //     relative to the face's lightmap block we emit
@@ -274,8 +276,16 @@ priv fn world_build_face_batches(
         let max_v = (tmax - 1).to_f32()
 
         // Face lightmap: shared by face number across world/submodel passes.
+        // Every kind-0 surface gets a lightmap grid, matching GLQuake:
+        // GL_CreateSurfaceLightmap allocates a block for every non-sky/non-turb
+        // surface and R_BuildLightMap (gl_rsurf.c:161-223) leaves blocklights
+        // at 0 when the face has no samples (lightofs == -1 / styles[0] == 255,
+        // i.e. `surf->samples == NULL`). Such faces are BLACK in Quake, not
+        // fullbright: they still own a texel grid (dlights can add to it) and
+        // their lu/lv are valid. `num_styles = 0`, `samples = []` is the
+        // no-data marker lm_eval_face evaluates to intensity 0, and AO skips.
         let lm_index: u32 = 0xFFFFFFFF
-        if kind == 0 && f.lightofs >= 0 && f.styles[0] != 255 {
+        if kind == 0 {
             match lm_map[fi] {
                 .Some(existing) => {
                     lm_index = existing
@@ -285,11 +295,15 @@ priv fn world_build_face_batches(
                     while ns < MAXLIGHTMAPS && f.styles[ns] != 255 {
                         ns += 1
                     }
-                    let need = smax * tmax * ns
-                    let off = f.lightofs.to_u64()
-                    if need > 0 && off <= bsp.lightdata.len() && need <= bsp.lightdata.len() - off {
-                        let surfsize = smax * tmax
-                        let samples: Vec<u8> = Vec.with_capacity(need)
+                    let surfsize = smax * tmax
+                    let need = surfsize * ns
+                    let has_data = ns > 0 && f.lightofs >= 0 && need > 0
+                        && f.lightofs.to_u64() <= bsp.lightdata.len()
+                        && need <= bsp.lightdata.len() - f.lightofs.to_u64()
+                    let cap: u64 = if has_data { need } else { 0 }
+                    let samples: Vec<u8> = Vec.with_capacity(cap)
+                    if has_data {
+                        let off = f.lightofs.to_u64()
                         // BSP layout is style-major; transpose to pixel-major:
                         // samples[(y*width + x)*num_styles + j].
                         for p in 0..surfsize {
@@ -297,21 +311,21 @@ priv fn world_build_face_batches(
                                 samples.push(bsp.lightdata[off + j * surfsize + p])
                             }
                         }
-                        let frame = world_lightmap_frame(bsp, f, tx)
-                        let id = lightmaps.len().to_u32()
-                        lightmaps.push(FaceLightmap {
-                            width: smax,
-                            height: tmax,
-                            styles: f.styles,
-                            num_styles: ns,
-                            samples,
-                            origin: frame.0,
-                            s_step: frame.1,
-                            t_step: frame.2,
-                        })
-                        lm_map[fi] = .Some(id)
-                        lm_index = id
                     }
+                    let frame = world_lightmap_frame(bsp, f, tx)
+                    let id = lightmaps.len().to_u32()
+                    lightmaps.push(FaceLightmap {
+                        width: smax,
+                        height: tmax,
+                        styles: f.styles,
+                        num_styles: if has_data { ns } else { 0 },
+                        samples,
+                        origin: frame.0,
+                        s_step: frame.1,
+                        t_step: frame.2,
+                    })
+                    lm_map[fi] = .Some(id)
+                    lm_index = id
                 }
             }
         }

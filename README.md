@@ -41,7 +41,7 @@ and the QuakeC VM doesn't know anything about Quake.
 | `game/` (`bqgame`) | Server: entity spawn from BSP entities, `SV_ClientThink`/`SV_Physics`, touch/think/pusher/toss/step, entity AABB clipping + hitscan/damage, movers, save/load, changelevel parms, snapshot, console commands |
 | `engine/` (`bqengine`) | SDL2 + OpenGL binary: input, world/brush/alias/sprite/viewmodel renderer, per-pixel lightmaps + 64 lightstyles, dlights + occlusion + flashblend + entity-cast dlight shadows, anisotropic filtering, fixed-function GL + GLSL 1.20 liquid and per-pixel alias-lighting shaders (both with fixed-function fallback), HUD, Tab automap overlay, messages, menus, console, debug overlay, F12 screenshots, audio mixer |
 
-About 50k lines of Blood including tests, 273 tests, `blood check` and `blood lint` clean.
+About 53k lines of Blood including tests, 275 tests, `blood check` and `blood lint` clean.
 
 ## Build and run
 
@@ -167,10 +167,13 @@ The goal is to behave like id's GPL engine, not to reinvent it.
   clipping so hitscan, melee and monster damage actually land, world+brush hull traces.
 - Game state: weapons/ammo/armor/items, pickups, powerup timers, and `SetChangeParms` inventory
   carry across `changelevel` (e1m1→e1m2 checked with identical items/ammo/health/armor).
-- Rendering: per-pixel lightmaps (4,563 faces on e1m1, RGB atlas, multitexture), baked world
-  ambient occlusion (hemisphere-traced per-luxel factor stored on each face, multiplied into the
-  base lightmap on every lightstyle rebuild, cached per map in `~/.cache/bloodquake/ao/`; on by
-  default, `--no-ao` turns it off), 64 animated
+- Rendering: per-pixel lightmaps (5,149 faces on e1m1 — 4,563 with baked samples plus 586 faces
+  that have no light data, which get a black texel grid exactly like GLQuake's `R_BuildLightMap`
+  does for NULL samples — RGB atlas, multitexture), baked world
+  ambient occlusion (hemisphere-traced per-luxel factor stored on each face, one hemisphere
+  rotation per face + a 3x3 binomial low-pass so factors vary smoothly across 16-unit texels,
+  multiplied into the base lightmap on every lightstyle rebuild, cached per map in
+  `~/.cache/bloodquake/ao/`; on by default, `--no-ao` turns it off), 64 animated
   lightstyles (`R_AnimateLight`/`R_BuildLightMap`), mipmapped linearly filtered textures with
   anisotropic filtering where the GL extension exists (up to 8×), GLQuake's two-layer scrolling
   sky, shader turbulent liquids (GLSL 1.20 on the original un-subdivided turb triangles: per-pixel
@@ -243,8 +246,10 @@ The goal is to behave like id's GPL engine, not to reinvent it.
   startup, `alias`/`unalias` with `$1`..`$9`/`$*` arguments, `wait` (defers the rest of the line to
   the next frame), `echo`. Every console command works from scripts.
 - Fixed along the way: the `EF_MUZZLEFLASH` latch (WinQuake's `SV_CleanupEnts`), deferred `setmodel`
-  bounds stomping a later `setsize`, lightmap bytes treated as palette indices, and missing
-  entity clipping.
+  bounds stomping a later `setsize`, lightmap bytes treated as palette indices, missing
+  entity clipping, and faces with no light data (`lightofs == -1` / `styles[0] == 255`) rendering
+  fullbright instead of black — 586 such faces in e1m1 and 672 in e1m2 were glowing at texture
+  brightness while every neighbour was dark (the "bright yellow step/arch side" report).
 
 **Missing, and why**
 

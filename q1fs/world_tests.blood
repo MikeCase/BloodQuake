@@ -218,7 +218,9 @@ test "quad face triangulates with expected UVs, lightmap ref, lu/lv and mips" {
     assert world.batches.len() == 2
     assert world.batches[0].texture == 0 && world.batches[0].kind == 0
     assert world.batches[1].texture == 1 && world.batches[1].kind == 0
-    assert world.lightmaps.len() == 1
+    // Every kind-0 face owns a lightmap grid: face0 has data, face1 (NULL
+    // samples: styles[0] 255 / lightofs -1) is a black grid (num_styles 0).
+    assert world.lightmaps.len() == 2
     let lm = world.lightmaps[0]
     assert lm.width == 2 && lm.height == 2
     assert lm.styles[0] == 0 && lm.styles[1] == 255
@@ -229,6 +231,11 @@ test "quad face triangulates with expected UVs, lightmap ref, lu/lv and mips" {
     assert lm.origin[0] == 0.0 && lm.origin[1] == 0.0 && lm.origin[2] == 0.0
     assert lm.s_step[0] == 16.0 && lm.s_step[1] == 0.0 && lm.s_step[2] == 0.0
     assert lm.t_step[0] == 0.0 && lm.t_step[1] == 16.0 && lm.t_step[2] == 0.0
+    let lm1 = world.lightmaps[1]
+    assert lm1.width == 2 && lm1.height == 2
+    assert lm1.num_styles == 0 && lm1.samples.len() == 0
+    assert lm1.styles[0] == 255
+    assert lm1.origin[0] == 0.0 && lm1.origin[1] == 0.0 && lm1.origin[2] == 0.0
 
     // Face 0 is a quad: fan (0,1,2) + (0,2,3) = 2 triangles = 6 vertices.
     let v = world.batches[0].vertices
@@ -261,13 +268,17 @@ test "quad face triangulates with expected UVs, lightmap ref, lu/lv and mips" {
     assert v[5].x == 0.0 && v[5].y == 16.0 && v[5].u == 0.0 && v[5].v == 1.0
     assert v[5].lm == 0 && v[5].lu == 0.5 && v[5].lv == 1.5
 
-    // Face 1: triangle with no lightmap (styles[0] == 255, lightofs -1) -> lm MAX.
+    // Face 1: triangle with no light data (styles[0] == 255, lightofs -1) ->
+    // its own black grid (index 1), valid texel-center lu/lv (GLQuake gives
+    // NULL-sample surfaces a normal lightmap block left at intensity 0).
     let v2 = world.batches[1].vertices
     assert v2.len() == 3
     assert v2[0].x == 0.0 && v2[1].x == 16.0 && v2[2].x == 16.0 && v2[2].y == 16.0
     assert v2[0].u == 0.0 && v2[1].u == 1.0 && v2[2].v == 1.0
-    assert v2[0].lm == 0xFFFFFFFF && v2[1].lm == 0xFFFFFFFF && v2[2].lm == 0xFFFFFFFF
-    assert v2[0].lu == 0.0 && v2[0].lv == 0.0
+    assert v2[0].lm == 1 && v2[1].lm == 1 && v2[2].lm == 1
+    assert v2[0].lu == 0.5 && v2[0].lv == 0.5
+    assert v2[1].lu == 1.5 && v2[1].lv == 0.5
+    assert v2[2].lu == 1.5 && v2[2].lv == 1.5
     assert v2[0].r == 255 && v2[0].g == 255 && v2[0].b == 255
     assert v2[1].r == 255 && v2[1].g == 255 && v2[1].b == 255
     assert v2[2].r == 255 && v2[2].g == 255 && v2[2].b == 255
@@ -289,8 +300,8 @@ test "faces sharing a texture accumulate into one batch" {
     assert v.len() == 9
     assert v[6].r == 255 && v[6].g == 255 && v[6].b == 255
     assert v[6].x == 0.0 && v[7].x == 16.0 && v[8].x == 16.0
-    assert v[0].lm == 0 && v[6].lm == 0xFFFFFFFF
-    assert world.lightmaps.len() == 1
+    assert v[0].lm == 0 && v[6].lm == 1
+    assert world.lightmaps.len() == 2
 }
 
 test "missing texture skips faces and yields no batches" {
@@ -307,7 +318,7 @@ test "missing texture skips faces and yields no batches" {
     assert world.lightmaps.len() == 0
 }
 
-test "lightofs -1 gives lm MAX and legacy white" {
+test "lightofs -1 gives a black grid, not lm MAX" {
     let raw = wt_quad_bsp()
     let face_ofs = wt_lump_ofs(raw, LUMP_FACES)
     // Face0 lightofs at +16 -> -1 (style0 remains 0).
@@ -315,11 +326,17 @@ test "lightofs -1 gives lm MAX and legacy white" {
     let bsp = Bsp.parse(std.bytes.Bytes.from_vec(patched))?
     let pal = wt_palette()?
     let world = build_world(bsp, pal)
-    assert world.lightmaps.len() == 0
+    // Both faces now have no light data -> two black grids (num_styles 0).
+    assert world.lightmaps.len() == 2
+    assert world.lightmaps[0].num_styles == 0 && world.lightmaps[0].samples.len() == 0
+    assert world.lightmaps[0].styles[0] == 0
+    assert world.lightmaps[0].width == 2 && world.lightmaps[0].height == 2
     let v = world.batches[0].vertices
     assert v.len() == 6
-    assert v[0].lm == 0xFFFFFFFF && v[0].lu == 0.0 && v[0].lv == 0.0
-    assert v[2].lm == 0xFFFFFFFF
+    // Still a real grid and valid lu/lv (0.5/0.5 at the vertex) — never the
+    // reserved white lm 0xFFFFFFFF, which would render the face fullbright.
+    assert v[0].lm == 0 && v[0].lu == 0.5 && v[0].lv == 0.5
+    assert v[2].lm == 0 && v[2].lu == 1.5 && v[2].lv == 1.5
     assert v[0].r == 255 && v[0].g == 255 && v[0].b == 255
     assert v[2].r == 255 && v[2].g == 255 && v[2].b == 255
 }
@@ -370,7 +387,7 @@ test "submodel batches reuse world textures and face ranges" {
     assert world.textures.len() == 2
     assert world.batches.len() == 2
     assert world.submodels.len() == 4
-    assert world.lightmaps.len() == 1
+    assert world.lightmaps.len() == 2
 
     // submodel 0 duplicates the whole world face range.
     assert world.submodels[0].batches.len() == 2
@@ -390,7 +407,7 @@ test "submodel batches reuse world textures and face ranges" {
     assert world.submodels[2].batches[0].texture == 1
     assert world.submodels[2].batches[0].vertices.len() == 3
     assert world.textures[1].name == "texb"
-    assert world.submodels[2].batches[0].vertices[0].lm == 0xFFFFFFFF
+    assert world.submodels[2].batches[0].vertices[0].lm == 1
 
     // submodel 3: zero faces -> empty batches.
     assert world.submodels[3].batches.len() == 0
@@ -416,7 +433,7 @@ priv fn wt_multistyle_bsp() -> Vec<u8> {
 test "multi-style lightmap transposes samples to pixel-major layout" {
     let bsp = Bsp.parse(std.bytes.Bytes.from_vec(wt_multistyle_bsp()))?
     let world = build_world(bsp, wt_palette()?)
-    assert world.lightmaps.len() == 1
+    assert world.lightmaps.len() == 2
     let lm = world.lightmaps[0]
     assert lm.width == 2 && lm.height == 2
     assert lm.styles[0] == 0 && lm.styles[1] == 1 && lm.styles[2] == 255 && lm.styles[3] == 255
@@ -447,8 +464,10 @@ test "sky and turb faces emit special batches with their own kind" {
     assert world.textures[0].name == "sky"
     assert world.textures[0].width == 16 && world.textures[0].height == 16
     assert world.textures[0].rgb.len() == 768 && world.textures[0].mips.len() == 4
-    // special surfaces get no lightmap (GL_CreateSurfaceLightmap skip)
-    assert world.lightmaps.len() == 0
+    // special surfaces get no lightmap (GL_CreateSurfaceLightmap skip); the
+    // non-special face1 still gets its (black, no-data) grid.
+    assert world.lightmaps.len() == 1
+    assert world.lightmaps[0].num_styles == 0
     assert world.batches[0].vertices[0].lm == 0xFFFFFFFF
 
     // turb: patch texa name to "*"
@@ -464,7 +483,8 @@ test "sky and turb faces emit special batches with their own kind" {
     assert world2.textures[0].name == "*"
     assert world2.textures[0].width == 16 && world2.textures[0].height == 16
     assert world2.textures[0].mips.len() == 4
-    assert world2.lightmaps.len() == 0
+    assert world2.lightmaps.len() == 1
+    assert world2.lightmaps[0].num_styles == 0
     assert world2.batches[0].vertices[0].lm == 0xFFFFFFFF
     assert world2.batches[0].vertices[0].lu == 0.0 && world2.batches[0].vertices[0].lv == 0.0
 }
@@ -496,7 +516,7 @@ priv fn wt_rotated_bsp() -> Vec<u8> {
 test "lightmap frame reconstructs world positions on a rotated face" {
     let bsp = Bsp.parse(std.bytes.Bytes.from_vec(wt_rotated_bsp()))?
     let world = build_world(bsp, wt_palette()?)
-    assert world.lightmaps.len() == 1
+    assert world.lightmaps.len() == 2
     let lm = world.lightmaps[0]
     let tx = bsp.texinfos[0]
     let pl = bsp.planes[0]

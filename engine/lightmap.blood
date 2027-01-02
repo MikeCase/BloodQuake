@@ -1059,6 +1059,50 @@ test "lm_dlight_fill" {
     assert setb.atlases[0].pixels[tb] == 255 && setb.atlases[0].pixels[tb + 1] == 255 && setb.atlases[0].pixels[tb + 2] == 231
 }
 
+test "lm_nodata_face_black_and_dlight" {
+    // R22 parity: a face with no light data (num_styles == 0, samples empty —
+    // GLQuake's surf->samples == NULL from lightofs == -1 / styles[0] == 255)
+    // evaluates to intensity 0 (BLACK), not fullbright. Its texel grid still
+    // exists: dlights add on top of the black base, and AO is not applied.
+    let lm = q1fs.FaceLightmap {
+        width: 2
+        height: 2
+        styles: [255, 255, 255, 255]
+        num_styles: 0
+        samples: []
+        origin: [0.0, 0.0, 0.0]
+        s_step: [16.0, 0.0, 0.0]
+        t_step: [0.0, 16.0, 0.0]
+    }
+    let lms: Vec<q1fs.FaceLightmap> = [lm]
+    let set = lm_build_set(lms.view_of())
+    let size = set.size
+    set.fill()
+    // Block at atlas (1,1)..(2,2): every texel 0 (black), gutters replicate 0.
+    assert set.atlases[0].pixels[(1 * size + 1) * 3] == 0
+    assert set.atlases[0].pixels[(2 * size + 2) * 3] == 0
+    assert set.atlases[0].pixels[(0 * size + 0) * 3] == 0
+    // White unlit texel (for vertices without a lightmap) is still white.
+    let wt = ((size - 1) * size + (size - 1)) * 3
+    assert set.atlases[0].pixels[wt] == 255 && set.atlases[0].pixels[wt + 2] == 255
+    // Style changes never touch it (num_styles 0 -> no style slots).
+    let f = set.faces[0]
+    assert !lm_face_uses_style(f, 1u64 << 0) && !lm_face_uses_style(f, 1u64 << 1)
+    set.styles.values[0] = 550
+    set.fill()
+    assert set.atlases[0].pixels[(1 * size + 1) * 3] == 0
+    set.styles.values[0] = 264
+    // A dlight at the origin adds (radius-dist)*2*colour on the black base:
+    // texel (0,0) at (0,0,0) -> (120, 100, 50) (R channel at the 120 cap).
+    let d = DlightState.new()
+    dl_spawn(mut d, 0.0, 0, [0.0, 0.0, 0.0], [1.0, 0.5, 0.25], 100.0, 10.0, 0.0, 0.0)
+    dl_advance(mut d, 0.0, 0.016)
+    set.fill_lit(d, 0.0, OcclCache.new())
+    let t00 = ((1 * size) + 1) * 3
+    assert set.atlases[0].pixels[t00] == 120 && set.atlases[0].pixels[t00 + 1] == 100 && set.atlases[0].pixels[t00 + 2] == 50
+    assert set.faces[0].lit
+}
+
 test "lm_partial_update_math" {
     // animate_mask reports exactly the styles whose value changed.
     let ls = LightStyles.new()

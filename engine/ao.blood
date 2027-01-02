@@ -6,10 +6,8 @@
 // through). For each lightmap texel the face plane position and outward normal
 // are reconstructed from the FaceLightmap frame (origin / s_step / t_step), and
 // a fixed cosine-weighted hemisphere of AO_SAMPLES directions (Fibonacci disk
-// projection, rotated per texel by a hash of (face,x,y) to turn the sample
-// pattern into fine dither instead of banding) is traced from pos + n*AO_BIAS
-// out to AO_DIST world units. A blocked ray means something solid was hit
-// (fraction < 1, not startsolid).
+// projection) is traced from pos + n*AO_BIAS out to AO_DIST world units. A
+// blocked ray means something solid was hit (fraction < 1, not startsolid).
 //
 //   occ    = blocked / samples
 //   factor = clamp(1 - AO_STRENGTH * occ, AO_FLOOR, 1.0)
@@ -17,7 +15,17 @@
 // so an open floor stays 1.0, a corner / pillar base / under-ledge recess
 // drops toward ~0.5-0.7 and nothing goes below AO_FLOOR (0.45): AO is a
 // multiplier on the baked lightmap, not a re-light (dark Quake rooms stay
-// readable). `lightmap.blood` stores the factors in LmFace.ao and multiplies
+// readable).
+//
+// R22 smoothness: the hemisphere is rotated by ONE phase per face (not per
+// texel — a per-texel hash phase turned the 12-sample threshold noise into
+// salt-and-pepper dither across adjacent 16-unit texels: risers showed
+// side-by-side factors of 0.45 and 1.0), and the raw factor grid is low-passed
+// with a 3x3 binomial kernel [1 2 1]/4 per axis (clamped at the face edges)
+// before quantising to bytes. AO is still a per-texel multiplier on the
+// lightmap, so GL_LINEAR magnifies the smoothed grid into a continuous
+// gradient instead of blocks. Faces without light data (num_styles == 0,
+// GLQuake's NULL samples -> black) get no AO. `lightmap.blood` stores the factors in LmFace.ao and multiplies
 // them into the base intensity inside lm_eval_face, so every lightstyle
 // rebuild re-applies AO; dynamic dlight adds are added after the multiply and
 // are NOT darkened.
@@ -35,7 +43,8 @@
 namespace bqengine
 
 /// Cache file format version (bump when the meaning of the payload changes).
-pub const AO_VERSION: u32 = 1
+/// v2: R22 — fixed per-face hemisphere rotation + 3x3 binomial low-pass.
+pub const AO_VERSION: u32 = 2
 /// Hemisphere directions traced per lightmap texel.
 pub const AO_SAMPLES: u64 = 12
 /// Occlusion strength: factor = 1 - AO_STRENGTH * blocked_fraction.
@@ -256,6 +265,49 @@ pub fn ao_ray_blocked(bsp: q1fs.Bsp, start: [f32; 3], dir: [f32; 3], dist: f32) 
     tr.fraction < 1.0 && !tr.startsolid
 }
 
+/// 3x3 binomial low-pass of a w*h factor grid (row-major, values 0..1):
+/// kernel [1 2 1]/4 along each axis, borders clamped to the edge texel
+/// (duplicating the edge preserves its value; no artificial edge darkening).
+/// Uniform grids are unchanged (weights sum to 16/16).
+pub fn ao_blur3x3(raw: [f32], w: u64, h: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(w * h)
+    if w == 0 || h == 0 || raw.len() < w * h {
+        return out
+    }
+    for y in 0..h {
+        for x in 0..w {
+            let acc: f32 = 0.0
+            for ky in 0..3u64 {
+                let yy = if ky == 0 {
+                    if y == 0 { 0 } else { y - 1 }
+                } else if ky == 1 {
+                    y
+                } else if y + 1 >= h {
+                    h - 1
+                } else {
+                    y + 1
+                }
+                let wy: f32 = if ky == 1 { 2.0 } else { 1.0 }
+                for kx in 0..3u64 {
+                    let xx = if kx == 0 {
+                        if x == 0 { 0 } else { x - 1 }
+                    } else if kx == 1 {
+                        x
+                    } else if x + 1 >= w {
+                        w - 1
+                    } else {
+                        x + 1
+                    }
+                    let wx: f32 = if kx == 1 { 2.0 } else { 1.0 }
+                    acc += raw[yy * w + xx] * wx * wy
+                }
+            }
+            out.push(acc * (1.0 / 16.0))
+        }
+    }
+    out
+}
+
 /// AO bytes for one face (w*h, row-major) at outward normal `n`.
 pub fn ao_compute_face(bsp: q1fs.Bsp, fi: u64, f: q1fs.FaceLightmap, n: [f32; 3], samples: u64) -> Vec<u8> {
     let w = f.width
@@ -271,10 +323,20 @@ pub fn ao_compute_face(bsp: q1fs.Bsp, fi: u64, f: q1fs.FaceLightmap, n: [f32; 3]
         n[2] * t1[0] - n[0] * t1[2],
         n[0] * t1[1] - n[1] * t1[0],
     ]
+    // R22: one hemisphere rotation per face (hash of the face index only), so
+    // the 12-direction pattern is identical for every texel of the face and
+    // neighbouring factors vary smoothly instead of per-texel dither.
+    let phase = ao_phase(fi, 0, 0)
     let dirs: Vec<[f32; 3]> = Vec.with_capacity(samples)
     for i in 0..samples {
-        dirs.push(ao_hemi_dir(i, samples))
+        let ld = ao_rotate_z(ao_hemi_dir(i, samples), phase)
+        dirs.push([
+            t1[0] * ld[0] + t2[0] * ld[1] + n[0] * ld[2],
+            t1[1] * ld[0] + t2[1] * ld[1] + n[1] * ld[2],
+            t1[2] * ld[0] + t2[2] * ld[1] + n[2] * ld[2],
+        ])
     }
+    let raw: Vec<f32> = Vec.with_capacity(w * h)
     for y in 0..h {
         let ty = y.to_f32()
         for x in 0..w {
@@ -282,19 +344,19 @@ pub fn ao_compute_face(bsp: q1fs.Bsp, fi: u64, f: q1fs.FaceLightmap, n: [f32; 3]
             let px = f.origin[0] + tx * f.s_step[0] + ty * f.t_step[0] + n[0] * AO_BIAS
             let py = f.origin[1] + tx * f.s_step[1] + ty * f.t_step[1] + n[1] * AO_BIAS
             let pz = f.origin[2] + tx * f.s_step[2] + ty * f.t_step[2] + n[2] * AO_BIAS
-            let phase = ao_phase(fi, x, y)
             let blocked: u64 = 0
             for i in 0..samples {
-                let ld = ao_rotate_z(dirs[i], phase)
-                let dx = t1[0] * ld[0] + t2[0] * ld[1] + n[0] * ld[2]
-                let dy = t1[1] * ld[0] + t2[1] * ld[1] + n[1] * ld[2]
-                let dz = t1[2] * ld[0] + t2[2] * ld[1] + n[2] * ld[2]
-                if ao_ray_blocked(bsp, [px, py, pz], [dx, dy, dz], AO_DIST) {
+                let d = dirs[i]
+                if ao_ray_blocked(bsp, [px, py, pz], [d[0], d[1], d[2]], AO_DIST) {
                     blocked += 1
                 }
             }
-            out.push(ao_factor_byte(ao_factor(blocked, samples, AO_STRENGTH, AO_FLOOR)))
+            raw.push(ao_factor(blocked, samples, AO_STRENGTH, AO_FLOOR))
         }
+    }
+    let smooth = ao_blur3x3(raw.view_of(), w, h)
+    for k in 0..smooth.len() {
+        out.push(ao_factor_byte(smooth[k]))
     }
     out
 }
@@ -312,7 +374,10 @@ pub fn ao_compute(bsp: q1fs.Bsp, lightmaps: [q1fs.FaceLightmap]) -> (Vec<Vec<u8>
         let w = f.width
         let h = f.height
         let n0 = ao_face_normal(f.s_step, f.t_step)
-        let valid = w > 0 && h > 0 && (n0[0] != 0.0 || n0[1] != 0.0 || n0[2] != 0.0)
+        // R22: faces with no light data (num_styles == 0, GLQuake NULL samples
+        // -> black) get no AO: AO only scales baked light, and skipping them
+        // keeps the bake and cache free of invisible factors.
+        let valid = w > 0 && h > 0 && f.num_styles > 0 && (n0[0] != 0.0 || n0[1] != 0.0 || n0[2] != 0.0)
         if !valid {
             out.push(Vec.new<u8>())
             continue
@@ -568,8 +633,14 @@ pub fn ao_cache_decode(data: [u8], lightmaps: [q1fs.FaceLightmap], checksum: u32
     }
     let payload_sum = ao_rd_u32(data, 32)
     let texels = ao_rd_u32(data, 36).to_u64()
+    // R22: faces without light data (num_styles == 0) carry no AO bytes in the
+    // payload (they are black; ao_compute skips them), so the expected payload
+    // size only counts faces that get a factor grid.
     let expect: u64 = 0
     for i in 0..nfaces {
+        if lightmaps[i].num_styles == 0 {
+            continue
+        }
         expect += lightmaps[i].width * lightmaps[i].height
     }
     if expect != texels {
@@ -588,8 +659,12 @@ pub fn ao_cache_decode(data: [u8], lightmaps: [q1fs.FaceLightmap], checksum: u32
     let out: Vec<Vec<u8>> = Vec.with_capacity(nfaces)
     let off: u64 = AO_CACHE_HEADER
     for i in 0..nfaces {
+        let v: Vec<u8> = Vec.with_capacity(lightmaps[i].width * lightmaps[i].height)
+        if lightmaps[i].num_styles == 0 {
+            out.push(v)
+            continue
+        }
         let n = lightmaps[i].width * lightmaps[i].height
-        let v: Vec<u8> = Vec.with_capacity(n)
         for k in 0..n {
             v.push(data[off + k])
         }
@@ -926,6 +1001,44 @@ test "ao_factor_monotone_and_clamp" {
     assert t[0] * nz[0] + t[1] * nz[1] + t[2] * nz[2] < 1.0e-4
     let tl = std.f32.sqrt(t[0] * t[0] + t[1] * t[1] + t[2] * t[2])
     assert tl > 0.9999 && tl < 1.0001
+}
+
+test "ao_blur3x3_math" {
+    // Uniform grid: unchanged (weights sum to 16/16).
+    let u: Vec<f32> = [0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7]
+    let ub = ao_blur3x3(u.view_of(), 3, 3)
+    assert ub.len() == 9
+    for k in 0..9u64 {
+        assert ub[k] > 0.6999 && ub[k] < 0.7001
+    }
+    // Single spike in the middle of a 3x3 grid spreads by 1-2-1 / 4 per axis:
+    // centre 4/16, edge-centres 2/16, corners 1/16.
+    let sp: Vec<f32> = [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]
+    let sb = ao_blur3x3(sp.view_of(), 3, 3)
+    assert sb[4] > 0.2499 && sb[4] < 0.2501
+    assert sb[1] > 0.1249 && sb[1] < 0.1251 && sb[3] > 0.1249 && sb[3] < 0.1251
+    assert sb[0] > 0.0624 && sb[0] < 0.0626 && sb[8] > 0.0624 && sb[8] < 0.0626
+    // Corner spike: border clamping replicates the edge texel (no extra
+    // darkening at the border): 9/16 at the corner, 3/16 edge-adjacent,
+    // 1/16 diagonal, 0 two texels away.
+    let cs: Vec<f32> = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let cb = ao_blur3x3(cs.view_of(), 3, 3)
+    assert cb[0] > 0.5624 && cb[0] < 0.5626
+    assert cb[1] > 0.1874 && cb[1] < 0.1876 && cb[3] > 0.1874 && cb[3] < 0.1876
+    assert cb[4] > 0.0624 && cb[4] < 0.0626
+    assert cb[8] < 0.0001
+    // A 1xN strip (Quake risers are 12x3 / 3x12): the single row is clamped
+    // (weights 4/16 on that row), smoothing along its length only:
+    // [1, 0, 0] -> [0.75, 0.25, 0].
+    let strip: Vec<f32> = [1.0, 0.0, 0.0]
+    let st = ao_blur3x3(strip.view_of(), 3, 1)
+    assert st.len() == 3
+    assert st[0] > 0.7499 && st[0] < 0.7501
+    assert st[1] > 0.2499 && st[1] < 0.2501 && st[2] < 0.0001
+    // Degenerate inputs are safe.
+    let empty: Vec<f32> = []
+    assert ao_blur3x3(empty.view_of(), 0, 0).len() == 0
+    assert ao_blur3x3(empty.view_of(), 3, 3).len() == 0
 }
 
 test "ao_cache_roundtrip" {

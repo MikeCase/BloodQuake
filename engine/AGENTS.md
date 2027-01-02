@@ -2557,3 +2557,118 @@ Run `blood check` and `blood test` after edits (both auto-sync disk).
   and the pause-menu hint line stay static default-key text after a rebind; a Console key that is
   also a typing character (e.g. M) closes the console when typed there (the bound key is the
   toggle); free-fly keeps its hardcoded keys; no CLI overrides for bindings.
+
+## Scars (blood 0.0.30, R22: lighting quality — NULL-sample faces were fullbright, AO speckle)
+
+- SYMPTOM (user, 1920x1080 play e1m2 exit chamber, 3 shots): "Bright yellow faces, Lighting
+  looks flat/blocky, also one step is extremely bright on its front face". Shot 1: a horizontal
+  bright yellow band on a staircase riser below the arch while the rest of the room was nearly
+  black. Shot 2: nose against the arch's left pillar — the pillar's side was saturated yellow/
+  orange, flat and blocky. Shot 3: a vertical bright strip on the right pillar's return face.
+  Raw shots mean luminance ~12-17/255; x3-brightened copies saturate the bad faces to yellow.
+- ROOT CAUSE 1 (parity bug, the bright faces): id1 has 586 normal world faces in e1m1 and 672 in
+  e1m2 with `lightofs == -1` and `styles[0] == 255` — no lightmap samples. GLQuake's
+  `GL_CreateSurfaceLightmap` (gl_rsurf.c:1572) allocates a lightmap block for EVERY non-sky/turb
+  surface and `R_BuildLightMap` (gl_rsurf.c:138-230) starts with `blocklights = 0`, runs the style
+  loop only `if (lightmap)` (NULL samples -> skipped), then stores `dest = 255 - t` (t = 0) and
+  blends with GL_ZERO/GL_ONE_MINUS_SRC_COLOR -> texel * 0 = black (intensity 0) (dlights still
+  add: `surf->dlightframe` path runs regardless). Our `q1fs/world.blood` skipped those faces when
+  picking a lightmap index, leaving `lm = 0xFFFFFFFF` -> vertices sampled the atlas's reserved
+  WHITE texel -> the face rendered at full texture brightness. Those faces are the bright step
+  riser and both arch pillars' side faces:
+  - bright step = face 4692 `wiz1_4` x=-352 y[-588,-420] z[392,408] (lightofs -1), a 3x12 grid
+    whose neighbours 4694/4696 have raw style-264 values 0..14 (black). 672/4463 = 15% of e1m2's
+    lit faces and 586/4563 = 13% of e1m1's were fullbright this way; e1m1 spawn had a tiny
+    distant `wswamp2_2` sliver (face 3757) glowing (72 px).
+  - arch pillar side (shot 2) = face 4861 `exit02_2` y=-660 x[-640,-608] z[456,584]; the same
+    face on the other pillar (4842, y=-328) is the shot-3 bright strip. Both lightofs -1. The
+    arch curve itself (wenter01 faces 289-298) is genuinely raw-bright in id1 (face 291 raw
+    124..233 -> 29/70 texels clamp at 255 with style 264) — reference formula, not a bug.
+  Evidence: raycast of every shot pixel against the BSP gave the face ids; evaluated grids from
+  the BSP lighting lump match the engine formula `(raw * 264) >> 7`; the engine's old
+  `--no-ao` A/B vs f415371 proves the changed pixels are exactly those faces.
+- FIX 1 (`q1fs/world.blood` world_build_face_batches): every kind-0 face gets a `FaceLightmap`.
+  With data: as before. Without (`lightofs < 0` / `styles[0] == 255` / out-of-range): grid
+  width/height + frame are still computed and a `FaceLightmap { num_styles: 0, samples: [] }` is
+  pushed, so vertices get a REAL lm index and texel-centre lu/lv; `lm_eval_face` -> `lm_texel_at`
+  with num_styles 0 returns 0 = BLACK; `lm_face_uses_style` never matches it, so style rebuilds
+  leave it alone; dlights still add on the black base (R_AddDynamicLights parity). The reserved
+  white texel stays for `lm == 0xFFFFFFFF` (sky/turb/synthetic demo batch). Face counts now
+  e1m1 5149 faces / 149110 texels (was 4563 / 138380), e1m2 5135 / 188813 (was 4463 / 172209);
+  still one 1024^2 atlas. `q1fs/world_tests.blood`: 7 tests updated to the new contract (face 1 of
+  the fixture now gets black grid index 1 with lu/lv 0.5/1.5; the "lightofs -1 gives lm MAX and
+  legacy white" test is now "lightofs -1 gives a black grid, not lm MAX"; sky/turb worlds have
+  lightmaps.len() == 1 for the non-special face). New engine test `lm_nodata_face_black_and_dlight`
+  (fill -> 0, style change stays 0, dlight adds (120,100,50) on the black base).
+- ROOT CAUSE 2 (AO blockiness): `ao_compute_face` rotated the 12-sample cosine hemisphere by a
+  per-texel hash phase (`ao_phase(fi,x,y)`). On 16-unit texels the sample threshold noise became
+  salt-and-pepper dither: e.g. riser 4698 had factors 115/255 next to 255/255 in the same row;
+  faces 4361/4694/4696/4638/4637 row 1 alternated 255,147,165,201,183... Under GL_LINEAR that
+  reads as blocky dark blobs on exactly the steps and pillar bases the user was looking at.
+  Metric over e1m2 (all factors): mean |adjacent-texel diff| 0.0699 -> 0.0340 (-51%), adjacent
+  jumps >= 30/255: 32998 -> 12507 (-62%), mean factor 0.885 -> 0.884 (contact darkening kept).
+- FIX 2 (`engine/ao.blood`): `AO_VERSION` 1 -> 2. One hemisphere rotation per face (`ao_phase(fi,
+  0, 0)`, rotated once, world-space dirs precomputed once per face) instead of per texel; raw
+  factors go through new pure `ao_blur3x3(raw, w, h)` ([1 2 1]/4 binomial per axis, borders
+  clamped to the edge texel so edges do not darken further; uniform grids unchanged) and are then
+  quantised. `ao_compute` skips faces with `num_styles == 0` (black faces get no AO bytes and no
+  traces: ao faces still 4563 e1m1 / 4463 e1m2, same luxel counts); `ao_cache_decode` computes its
+  expected payload over faces with `num_styles > 0` and returns an EMPTY vec for skipped faces
+  (payload size is unchanged, 172209 bytes e1m2). Old `.ao` caches are rejected by the version
+  field (verified: v1 file copied into a scratch cache dir -> "computed 256 ms" + rewritten; new
+  binary's e1m2 v2 cache payload 172209 bytes, md5 differs). `ao_layout_checksum` also changes
+  (face count 4463 -> 5135) so layout mismatches are caught as well. New test `ao_blur3x3_math`
+  (uniform preserved, spike 4/16 / 2/16 / 1/16, corner clamp 9/16 / 3/16 / 1/16, 3x1 strip
+  [1,0,0] -> [0.75,0.25,0], degenerate inputs). `ao_room_corner_vs_open_floor` unchanged and
+  passing (corner still < 230, edge between corner and open, mean 0.7..1).
+- PARITY: `--no-ao` vs f415371 (baseline worktree + hooks, same poses, 1920x1080, --fixed-dt
+  16.6667 --freeze-styles) differs ONLY on NULL-sample faces and only DARKER (no brighter px):
+  e1m1 spawn 72 px >10 (the distant wswamp2_2 sliver), e1m2 spawn 1 px, exit step view 104159 px
+  (the band), pillar view 554350 px (the side face). That is the parity fix itself, not an AO
+  change. AO-on vs AO-off delta: e1m1 spawn mean 31.75 -> 31.88 (before -> after, AO smoothing),
+  e1m2 spawn 27.15 -> 27.16, exit arch closeup (p4 pose) 100 px >6 (AO only touched by smoothing).
+- VERIFICATION (Xvfb :98 1920x1080, llvmpipe, --mute --fixed-dt 16.6667 --freeze-styles, all
+  glGetError 0; before = f415371 + temp --debug-pos hooks, after = clean HEAD):
+  - poses (temp hooks, removed): p1 = `--debug-pos "-250,-505,382,-4,180"` (matches user shot 1:
+    band was the 4692 riser), p2 = `"-620,-700,510,-10,80"` (matches shot 2: bright column = 4861),
+    p3 = `"-560,-290,470,-2,204"` (shot-3 style: bright strip = 4842), p4 = `"-450,-505,478,-4,180"`
+    (arch over steps control view, only 100 px changed).
+  - screenshots: `/tmp/opencode/light2/before/p{1,2,3,4}_e1m2.png` + `_b.png`, `e1m1_spawn`,
+    `e1m1_walk`, `e1m2_spawn`; `/tmp/opencode/light2/after/...` same names; diff heatmaps
+    `/tmp/opencode/light2/diff_{p1,p2,p3,p4,e1m1_spawn,e1m1_walk,e1m2_spawn}.png`;
+    `--no-ao` pair `/tmp/opencode/light2/noao_{before,after}/` + `diff_noao_e1m1_spawn.png`.
+    after p1: the bright band is gone (step front is black like its neighbours), no new seams,
+    arch/steps read coherently; p2: pillar side is black (GLQuake-accurate), lit arch + room
+    unchanged; p4 control: unchanged. e1m1 spawn/walk and e1m2 spawn look unchanged apart from
+    slightly smoother AO.
+  - dlights on black faces: p1 pose + `--debug-dlight 100 --no-flashblend` lights the 4692 riser
+    band (band region mean rgb (1.9,1.4,0) -> (30.6,27.7,0), dl_faces=139, glGetError 0).
+  - live styles: e1m2 200 frames, no --freeze-styles: style_changes=21 rebuilds=3 style_faces=20
+    style1 264<->288, glGetError 0 (black faces are not in any style's face set).
+  - AO live toggle from `--no-ao` start: `--console-cmd "ao on"` -> `ao: baked (... cached 1 ms)`,
+    ao summary cache=hit, glGetError 0.
+  - clean build reproduces the hooked-binary captures byte-identically for e1m1 spawn / walk /
+    e1m2 spawn (md5 equal), so the temp hooks changed nothing about rendering.
+  - GPU sanity (DP-3 `--window-pos 3840,0`, RTX 4060, e1m2 300 frames walk+fire, no screenshot):
+    `lightmaps: faces=5135 ... rebuilds=36 style_changes=26`, 121 fps vsync, glGetError 0.
+  - gates: workspace `blood check` ok, `blood lint` 0 findings, `blood test --engine native`
+    275/275, `(cd engine && blood build)` ok, `clang --target=x86_64-pc-windows-msvc
+    -fsyntax-only -Wall -Wextra -Werror engine/gl_loader_win.c` clean (untouched, no new GL calls).
+- WHAT IS STILL RAW DATA (not bugs): the arch front faces (wenter01 289-298) saturate at 255
+  because id1's lightmap samples are 124..233 there (29/70 texels of face 291 clamp) — the
+  reference formula does the same. Broad 16-unit lightmap gradients up close are smooth (GL_LINEAR)
+  but low-frequency; close-up faces with 64x64 textures magnified (exit02_2) look soft — texture
+  resolution, not lighting. Beyond-parity ideas NOT implemented: bicubic lightmap upsampling,
+  gamma/brightness, higher-res lightmap bake.
+- FRICTION: (1) `--debug-teleport` onto the exit trigger with bq_link_edict right after load or
+  after a step fires touch functions while self is not set up -> `qc error in touch:
+  VmError.AssignmentToWorld` and the doors never open; the pillar/steps shots don't need the
+  doors open (black interior), so use `--debug-pos` only and move the player edict to the camera
+  each tick so it never stands in the trigger. (2) The freefly "Trigger"/"EXIT" walls inside the
+  arch are trigger brush submodels; use play mode for the user's views. (3) Camera pitch in
+  freefly/`--debug-pos` is Quake (negative = up); a raycast helper must pass +pitch as "up" or it
+  will identify the wrong step face (the first pass hit face 4694 and looked like a texture bug
+  because the ray was 8 deg low). (4) When adding faces to `lightmaps`, any cache/count consumer
+  that assumes every face has samples breaks (`ao_cache_decode`'s expected payload) — check
+  face-count assumptions in tests and cache code. (5) e1m1/e1m2 `.ao` caches from older builds
+  must be invalidated; AO_VERSION 2 does it, and the layout checksum change covers layout edits.
